@@ -1,7 +1,7 @@
 """Shared fixtures for backend tests."""
 import os
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 # Set test env vars before importing backend modules
 os.environ.setdefault("LAKEBASE_DNS", "test-host")

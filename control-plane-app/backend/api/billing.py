@@ -10,7 +10,7 @@ account admins are unrestricted; workspace admins see only the workspaces
 they administer; everyone else sees empty results. This must stay in sync
 with the identical filtering in ``workspaces.py`` / ``agents.py``.
 """
-from typing import Optional, Dict, Any, List
+from typing import Optional, Dict, Any
 from fastapi import APIRouter, Depends, Query
 from backend.utils.auth import get_current_user, UserInfo
 from backend.utils.access_scope import get_allowed_workspace_ids, resolve_scope
@@ -24,7 +24,6 @@ from backend.services.billing_service import (
     get_current_workspace_id,
     get_available_workspaces,
     get_cache_status,
-    maybe_refresh_async,
     get_all_page_data,
     get_cost_by_user,
 )

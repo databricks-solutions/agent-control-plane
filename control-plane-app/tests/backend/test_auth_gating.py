@@ -6,7 +6,6 @@ Covers:
   • Mutation endpoints gated behind require_admin (403 for non-admins).
   • Unknown /api paths return a real JSON 404, not the SPA HTML with 200.
 """
-from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException

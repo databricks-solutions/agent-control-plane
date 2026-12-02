@@ -17,7 +17,7 @@ def get_all_agents(
     if active_only:
         query += " WHERE is_active = TRUE"
     query += " ORDER BY name"
-    
+
     results = execute_query(query)
     return [AgentListOut(**dict(row)) for row in results]
 
@@ -109,7 +109,7 @@ def update_agent(agent_id: str, update_data: AgentUpdate) -> bool:
     """Update an agent."""
     updates = []
     params = []
-    
+
     if update_data.name is not None:
         updates.append("name = %s")
         params.append(update_data.name)
@@ -128,19 +128,19 @@ def update_agent(agent_id: str, update_data: AgentUpdate) -> bool:
     if update_data.config is not None:
         updates.append("config = %s::jsonb")
         params.append(json.dumps(update_data.config))
-    
+
     if not updates:
         return False
-    
+
     updates.append("updated_at = CURRENT_TIMESTAMP")
     params.append(agent_id)
-    
+
     query = f"""
         UPDATE agent_registry
         SET {', '.join(updates)}
         WHERE agent_id = %s
     """
-    
+
     rowcount = execute_update(query, tuple(params))
     return rowcount > 0
 

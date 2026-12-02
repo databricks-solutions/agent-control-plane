@@ -3,7 +3,7 @@
 All write endpoints require workspace-admin privileges (OBO auth).
 Read endpoints require any authenticated user.
 """
-from fastapi import APIRouter, Query, HTTPException, Depends, Request
+from fastapi import APIRouter, Query, HTTPException, Depends
 from pydantic import BaseModel
 from typing import Dict, Any, List, Optional
 from backend.services.access_service import (

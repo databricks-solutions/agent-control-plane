@@ -2,7 +2,6 @@
 from fastapi import APIRouter, HTTPException, Query, Depends, Request
 from pydantic import BaseModel
 from typing import Optional, List
-from backend.config import settings
 from backend.services import gateway_service, gateway_insights_service
 from backend.utils.auth import get_current_user, require_admin, require_account_admin, UserInfo, _is_sp_fallback
 from backend.utils.access_scope import get_allowed_workspace_ids

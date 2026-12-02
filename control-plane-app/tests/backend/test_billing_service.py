@@ -214,7 +214,7 @@ class TestPageDataScoping:
     def _scoped_reads(self, cur):
         return [(s, p) for s, p in cur.log
                 if any(t in s for t in ("billing_gateway_cost_daily", "uag_usage_daily_fact", "billing_product_daily"))
-                and not s.split()[0] in ("SAVEPOINT", "RELEASE", "ROLLBACK")]
+                and s.split()[0] not in ("SAVEPOINT", "RELEASE", "ROLLBACK")]
 
     def test_scoped_caller_filters_every_workspace_keyed_read(self):
         cur = _FakeCursor(_happy_routes())
