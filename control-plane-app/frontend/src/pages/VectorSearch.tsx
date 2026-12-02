@@ -34,6 +34,7 @@ import {
 import { apiClient } from '@/api/client'
 import { RefreshButton } from '@/components/RefreshButton'
 import { AccessPanel, AccessToggle } from '@/components/AccessPanel'
+import { WorkspaceTrendChart } from '@/components/WorkspaceTrendChart'
 import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
@@ -198,7 +199,9 @@ function SortIcon({ sortCol, sortDir, col }: { sortCol: string; sortDir: 'asc' |
 function OverviewTab({ days, setDays, selectedWsIds }: { days: number; setDays: (d: number) => void; selectedWsIds: string[] }) {
   const { data: overview, isLoading: overviewLoading } = useKnowledgeBasesOverview(days)
   const { data: costTrend, isLoading: trendLoading } = useKnowledgeBasesCostTrend(days)
-  const { data: kbTopWsDaily } = useKBTopWorkspacesDaily(days)
+  const [kbPlotWs, setKbPlotWs] = useState<string[]>([])
+  const { data: kbTopWsDaily } = useKBTopWorkspacesDaily(days, kbPlotWs)
+  const { data: wsDir } = useWorkspaceDirectory()
 
   const [owSortCol, setOwSortCol] = useState<string>('total_cost')
   const [owSortDir, setOwSortDir] = useState<'asc' | 'desc'>('desc')
@@ -289,20 +292,6 @@ function OverviewTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
     return sortedOwWorkspaces.slice(start, start + owPageSize)
   }, [sortedOwWorkspaces, owPage, owPageSize])
 
-  // Pivot top workspace daily data
-  const topWsDailyData = useMemo(() => {
-    const raw = kbTopWsDaily || []
-    const byDate: Record<string, Record<string, number>> = {}
-    const wsIds = new Set<string>()
-    for (const row of raw) {
-      const d = row.usage_date || ''
-      const ws = String(row.workspace_id || '').substring(0, 12)
-      wsIds.add(ws)
-      if (!byDate[d]) byDate[d] = { date: d } as any
-      byDate[d][ws] = Number(row.total_cost_usd || 0)
-    }
-    return { data: Object.values(byDate).sort((a: any, b: any) => (a.date > b.date ? 1 : -1)), workspaces: Array.from(wsIds) }
-  }, [kbTopWsDaily])
 
   if (isLoading) {
     return (
@@ -374,28 +363,15 @@ function OverviewTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
         </CardContent>
       </Card>
 
-      {/* Daily Cost — Top 5 Workspaces */}
-      <Card>
-        <CardHeader><CardTitle className="text-base">Daily Cost — Top 5 Workspaces</CardTitle></CardHeader>
-        <CardContent>
-          {topWsDailyData.data.length === 0 ? (
-            <div className="text-center py-12 text-gray-400">No data</div>
-          ) : (
-            <ResponsiveContainer width="100%" height={300}>
-              <LineChart data={topWsDailyData.data}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="date" tick={{ fontSize: 11 }} />
-                <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => `$${v >= 1000 ? (v/1000).toFixed(0) + 'k' : v.toFixed(0)}`} />
-                <Tooltip formatter={(v: number) => [`$${v.toFixed(2)}`, '']} />
-                <Legend />
-                {topWsDailyData.workspaces.map((ws, i) => (
-                  <Line key={ws} type="monotone" dataKey={ws} stroke={WS_COLORS[i % WS_COLORS.length]} strokeWidth={2} dot={false} name={ws} />
-                ))}
-              </LineChart>
-            </ResponsiveContainer>
-          )}
-        </CardContent>
-      </Card>
+      {/* Daily cost per workspace — pick which workspaces to plot (default: top 5) */}
+      <WorkspaceTrendChart
+        title="Daily Cost by Workspace"
+        points={((kbTopWsDaily) || []).map((r: any) => ({ date: String(r.usage_date || ''), workspace_id: String(r.workspace_id || ''), cost: Number(r.total_cost_usd || 0) }))}
+        candidates={topWorkspaces.map((w: any) => ({ workspace_id: w.workspace_id, total: w.total_cost }))}
+        selected={kbPlotWs}
+        onSelect={setKbPlotWs}
+        wsDir={wsDir}
+      />
 
       {/* Top Workspaces table */}
       <Card>
@@ -984,7 +960,9 @@ function VectorSearchTab({ days, setDays, selectedWsIds }: { days: number; setDa
   const { data, isLoading: pageLoading } = useVectorSearchPageData(days)
   const { data: indexDetails, isLoading: idxLoading } = useVectorSearchIndexDetails()
   const { data: healthHistory } = useVectorSearchHealthHistory(days)
-  const { data: vsTopWsDaily } = useVSTopWorkspacesDaily(days)
+  const [vsPlotWs, setVsPlotWs] = useState<string[]>([])
+  const { data: vsTopWsDaily } = useVSTopWorkspacesDaily(days, vsPlotWs)
+  const { data: vsWsDir } = useWorkspaceDirectory()
   const [indexAccess, setIndexAccess] = useState<string | null>(null)
 
   const [sortCol, setSortCol] = useState<string>('total_cost_usd')
@@ -1040,20 +1018,6 @@ function VectorSearchTab({ days, setDays, selectedWsIds }: { days: number; setDa
     setWsPage(0)
   }
 
-  // Pivot VS top workspace daily data
-  const vsTopWsDailyData = useMemo(() => {
-    const raw = vsTopWsDaily || []
-    const byDate: Record<string, Record<string, number>> = {}
-    const wsIds = new Set<string>()
-    for (const row of raw) {
-      const d = row.usage_date || ''
-      const ws = String(row.workspace_id || '').substring(0, 12)
-      wsIds.add(ws)
-      if (!byDate[d]) byDate[d] = { date: d } as any
-      byDate[d][ws] = Number(row.total_cost_usd || 0)
-    }
-    return { data: Object.values(byDate).sort((a: any, b: any) => (a.date > b.date ? 1 : -1)), workspaces: Array.from(wsIds) }
-  }, [vsTopWsDaily])
 
   // Filter workspaces by selected workspace
   const filteredVsWorkspaces = useMemo(() => {
@@ -1147,28 +1111,15 @@ function VectorSearchTab({ days, setDays, selectedWsIds }: { days: number; setDa
         </CardContent>
       </Card>
 
-      {/* Daily VS Cost — Top 5 Workspaces */}
-      <Card>
-        <CardHeader><CardTitle className="text-base">Daily VS Cost — Top 5 Workspaces</CardTitle></CardHeader>
-        <CardContent>
-          {vsTopWsDailyData.data.length === 0 ? (
-            <div className="text-center py-12 text-gray-400">No data</div>
-          ) : (
-            <ResponsiveContainer width="100%" height={300}>
-              <LineChart data={vsTopWsDailyData.data}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="date" tick={{ fontSize: 11 }} />
-                <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => `$${v >= 1000 ? (v/1000).toFixed(0) + 'k' : v.toFixed(0)}`} />
-                <Tooltip formatter={(v: number) => [`$${v.toFixed(2)}`, '']} />
-                <Legend />
-                {vsTopWsDailyData.workspaces.map((ws, i) => (
-                  <Line key={ws} type="monotone" dataKey={ws} stroke={WS_COLORS[i % WS_COLORS.length]} strokeWidth={2} dot={false} name={ws} />
-                ))}
-              </LineChart>
-            </ResponsiveContainer>
-          )}
-        </CardContent>
-      </Card>
+      {/* Daily Vector Search cost per workspace — pick which to plot (default: top 5) */}
+      <WorkspaceTrendChart
+        title="Daily Vector Search Cost by Workspace"
+        points={((vsTopWsDaily) || []).map((r: any) => ({ date: String(r.usage_date || ''), workspace_id: String(r.workspace_id || ''), cost: Number(r.total_cost_usd || 0) }))}
+        candidates={costByWorkspace.map((w: any) => ({ workspace_id: String(w.workspace_id || ''), total: Number(w.total_cost_usd || 0) }))}
+        selected={vsPlotWs}
+        onSelect={setVsPlotWs}
+        wsDir={vsWsDir}
+      />
 
       {/* All Workspaces table */}
       <Card>
@@ -1394,7 +1345,8 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
   const { data: instances, isLoading: instancesLoading } = useLakebaseInstances()
   const { data: costByWorkspace, isLoading: wsByWsLoading } = useLakebaseCostByWorkspace(days)
   const { data: costByType } = useLakebaseCostByType(days)
-  const { data: lbTopWsDaily } = useLBTopWorkspacesDaily(days)
+  const [lbPlotWs, setLbPlotWs] = useState<string[]>([])
+  const { data: lbTopWsDaily } = useLBTopWorkspacesDaily(days, lbPlotWs)
   const { data: wsDir } = useWorkspaceDirectory()
   const [lbAccess, setLbAccess] = useState<string | null>(null)
 
@@ -1479,20 +1431,6 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
     setWsPage(0)
   }
 
-  // Pivot LB top workspace daily data
-  const lbTopWsDailyData = useMemo(() => {
-    const raw = lbTopWsDaily || []
-    const byDate: Record<string, Record<string, number>> = {}
-    const wsIds = new Set<string>()
-    for (const row of raw) {
-      const d = row.usage_date || ''
-      const ws = String(row.workspace_id || '').substring(0, 12)
-      wsIds.add(ws)
-      if (!byDate[d]) byDate[d] = { date: d } as any
-      byDate[d][ws] = Number(row.total_cost_usd || 0)
-    }
-    return { data: Object.values(byDate).sort((a: any, b: any) => (a.date > b.date ? 1 : -1)), workspaces: Array.from(wsIds) }
-  }, [lbTopWsDaily])
 
   // Filter workspaces by selected workspace
   // Filter by the page's workspace selection, then paginate (always).
@@ -1576,28 +1514,15 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
         </CardContent>
       </Card>
 
-      {/* Daily Lakebase Cost — Top 5 Workspaces */}
-      <Card>
-        <CardHeader><CardTitle className="text-base">Daily Lakebase Cost — Top 5 Workspaces</CardTitle></CardHeader>
-        <CardContent>
-          {lbTopWsDailyData.data.length === 0 ? (
-            <div className="text-center py-12 text-gray-400">No data</div>
-          ) : (
-            <ResponsiveContainer width="100%" height={300}>
-              <LineChart data={lbTopWsDailyData.data}>
-                <CartesianGrid strokeDasharray="3 3" />
-                <XAxis dataKey="date" tick={{ fontSize: 11 }} />
-                <YAxis tick={{ fontSize: 11 }} tickFormatter={(v) => `$${v >= 1000 ? (v/1000).toFixed(0) + 'k' : v.toFixed(0)}`} />
-                <Tooltip formatter={(v: number) => [`$${v.toFixed(2)}`, '']} />
-                <Legend />
-                {lbTopWsDailyData.workspaces.map((ws, i) => (
-                  <Line key={ws} type="monotone" dataKey={ws} stroke={WS_COLORS[i % WS_COLORS.length]} strokeWidth={2} dot={false} name={ws} />
-                ))}
-              </LineChart>
-            </ResponsiveContainer>
-          )}
-        </CardContent>
-      </Card>
+      {/* Daily Lakebase cost per workspace — pick which to plot (default: top 5) */}
+      <WorkspaceTrendChart
+        title="Daily Lakebase Cost by Workspace"
+        points={((lbTopWsDaily) || []).map((r: any) => ({ date: String(r.usage_date || ''), workspace_id: String(r.workspace_id || ''), cost: Number(r.total_cost_usd || 0) }))}
+        candidates={safeCostByWorkspace.map((w: any) => ({ workspace_id: String(w.workspace_id || ''), total: Number(w.total_cost_usd || 0) }))}
+        selected={lbPlotWs}
+        onSelect={setLbPlotWs}
+        wsDir={wsDir}
+      />
 
       {/* Per-project cost (LAKEBASE usage tagged with project_id) */}
       <LakebaseProjectCostCard days={days} wsIds={selectedWsIds} />

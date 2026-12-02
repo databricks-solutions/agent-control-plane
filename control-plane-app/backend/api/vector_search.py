@@ -10,6 +10,12 @@ router = APIRouter(prefix="/vector-search", tags=["vector-search"],
                    dependencies=[Depends(get_current_user)])
 
 
+
+def _ids(csv: Optional[str]) -> Optional[List[str]]:
+    """Comma-separated workspace ids → list (None when empty)."""
+    out = [x.strip() for x in (csv or "").split(",") if x.strip()]
+    return out or None
+
 @router.get("/page-data")
 def page_data(days: int = Query(30, ge=1, le=365), user: UserInfo = Depends(get_current_user)):
     """All Vector Search data in one request for the page, scoped to the
@@ -140,21 +146,39 @@ def combined_overview(days: int = Query(30, ge=1, le=365), user: UserInfo = Depe
 
 
 @router.get("/combined/top-workspaces-daily")
-def combined_top_workspaces_daily(days: int = Query(30, ge=1, le=365), user: UserInfo = Depends(get_current_user)):
+def combined_top_workspaces_daily(
+    days: int = Query(30, ge=1, le=365),
+    workspace_ids: Optional[str] = Query(None, description="Comma-separated workspaces to plot (default: top 5)"),
+    user: UserInfo = Depends(get_current_user),
+):
     """Daily cost trend for top 5 workspaces (combined VS + Lakebase)."""
-    return vector_search_service.get_top_workspaces_daily_trend(days, allowed_workspace_ids=get_allowed_workspace_ids(user))
+    return vector_search_service.get_top_workspaces_daily_trend(
+        days, allowed_workspace_ids=get_allowed_workspace_ids(user), workspace_ids=_ids(workspace_ids),
+    )
 
 
 @router.get("/cost/top-workspaces-daily")
-def vs_top_workspaces_daily(days: int = Query(30, ge=1, le=365), user: UserInfo = Depends(get_current_user)):
+def vs_top_workspaces_daily(
+    days: int = Query(30, ge=1, le=365),
+    workspace_ids: Optional[str] = Query(None, description="Comma-separated workspaces to plot (default: top 5)"),
+    user: UserInfo = Depends(get_current_user),
+):
     """Daily VS cost for top 5 workspaces."""
-    return vector_search_service.get_vs_top_workspaces_daily(days, allowed_workspace_ids=get_allowed_workspace_ids(user))
+    return vector_search_service.get_vs_top_workspaces_daily(
+        days, allowed_workspace_ids=get_allowed_workspace_ids(user), workspace_ids=_ids(workspace_ids),
+    )
 
 
 @router.get("/lakebase/cost/top-workspaces-daily")
-def lb_top_workspaces_daily(days: int = Query(30, ge=1, le=365), user: UserInfo = Depends(get_current_user)):
+def lb_top_workspaces_daily(
+    days: int = Query(30, ge=1, le=365),
+    workspace_ids: Optional[str] = Query(None, description="Comma-separated workspaces to plot (default: top 5)"),
+    user: UserInfo = Depends(get_current_user),
+):
     """Daily Lakebase cost for top 5 workspaces."""
-    return vector_search_service.get_lb_top_workspaces_daily(days, allowed_workspace_ids=get_allowed_workspace_ids(user))
+    return vector_search_service.get_lb_top_workspaces_daily(
+        days, allowed_workspace_ids=get_allowed_workspace_ids(user), workspace_ids=_ids(workspace_ids),
+    )
 
 
 @router.get("/combined/cost-trend")
