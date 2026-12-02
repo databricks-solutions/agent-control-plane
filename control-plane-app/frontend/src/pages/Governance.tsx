@@ -248,7 +248,7 @@ function OverviewTab({ data, loading }: { data?: BillingPageData; loading: boole
           format="number"
         />
         <KpiCard
-          title="Avg Daily Cost"
+          title="Avg Daily Model Spend"
           value={loading ? '…' : fmtCost(avgDailyCost)}
         />
       </div>

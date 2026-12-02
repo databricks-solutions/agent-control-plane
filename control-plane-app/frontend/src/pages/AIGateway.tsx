@@ -890,7 +890,7 @@ function ServicesSection() {
               <span role="tooltip" className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 hidden w-80 rounded-lg border border-gray-200 bg-white p-3 text-left text-[11px] font-normal leading-relaxed text-gray-600 shadow-lg group-hover:block group-focus-within:block dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300">
                 Every Unity Gateway service in Unity Catalog — model, MCP, model-provider and agent services —
                 with its owner, rate limits, inference table and routing (discovered by the workflow), plus
-                7-day traffic from <code>system.ai_gateway.usage</code>. UC grants are read live. Read-only.
+                7-day traffic from <code>system.ai_gateway.usage</code>. Expand a service to see and change who can use it (as you).
               </span>
             </span>
             {data?.as_of && <span className="ml-auto text-[10px] font-normal text-gray-400 dark:text-gray-500">as of {formatAsOf(data.as_of)}</span>}
@@ -1617,6 +1617,7 @@ function RequestTagCoverageCard() {
 
 function MigrationReadinessPanel() {
   const { data, isLoading } = useLegacyTraffic()
+  const { data: wsDir } = useWorkspaceDirectory()
   const { sort, toggle } = useSort<string>('request_count', 'desc')
   const [page, setPage] = useState(0)
   const [pageSize, setPageSize] = useState(10)
@@ -1683,7 +1684,7 @@ function MigrationReadinessPanel() {
                           <tr key={`${e.workspace_id}/${e.endpoint_name}`} className="border-b border-gray-100 dark:border-gray-700/50 align-top">
                             <td className="py-1.5 px-2 font-mono text-xs">
                               <div className="truncate max-w-[240px]" title={e.endpoint_name}>{e.endpoint_name}</div>
-                              <div className="text-[10px] text-gray-400">ws:{e.workspace_id}</div>
+                              <div className="text-[10px] text-gray-400" title={e.workspace_id}>{workspaceOption(String(e.workspace_id), wsDir).label}</div>
                             </td>
                             <td className="py-1.5 px-2">
                               <Badge variant={e.is_pay_per_token ? 'warning' : 'default'} className="text-[10px]">

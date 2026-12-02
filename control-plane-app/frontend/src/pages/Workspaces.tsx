@@ -8,7 +8,7 @@ import {
   useBillingCacheStatus,
   useCurrentUser,
   useToolsOverview,
-  useGatewayPageData,
+  useGatewayServices,
   useDiscoveryStatus,
   useSyncAgents,
   useSyncTools,
@@ -460,7 +460,7 @@ function SharedWorkspaceTab({ currentWsId }: { currentWsId: string | null }) {
   const queryClient = useQueryClient()
 
   const { data: toolsOverview } = useToolsOverview({ enabled: seesDeploy })
-  const { data: gatewayPage } = useGatewayPageData({ enabled: seesDeploy })
+  const { data: gwServices } = useGatewayServices()
   const { data: discoveryStatus } = useDiscoveryStatus()
 
   const syncAgents = useSyncAgents()
@@ -470,7 +470,6 @@ function SharedWorkspaceTab({ currentWsId }: { currentWsId: string | null }) {
   const refreshGateway = useRefreshGateway()
   const refreshOps = useRefreshOperations()
 
-  const gwOverview = gatewayPage?.overview || {}
 
   return (
     <div className="space-y-6">
@@ -507,13 +506,13 @@ function SharedWorkspaceTab({ currentWsId }: { currentWsId: string | null }) {
             </Card>
             <Card>
               <CardHeader className="flex flex-row items-center justify-between space-y-0 pb-2">
-                <CardTitle className="text-sm font-medium dark:text-gray-300">Live Gateway</CardTitle>
+                <CardTitle className="text-sm font-medium dark:text-gray-300">Unity Gateway services</CardTitle>
                 <Server className="w-4 h-4 text-gray-400" />
               </CardHeader>
               <CardContent className="space-y-2">
-                <p className="text-2xl font-semibold dark:text-gray-100">{gwOverview.total_endpoints ?? 0}</p>
+                <p className="text-2xl font-semibold dark:text-gray-100">{(gwServices?.totals?.services ?? 0).toLocaleString()}</p>
                 <p className="text-xs text-gray-500 dark:text-gray-400">
-                  {gwOverview.ready_endpoints ?? 0} ready · {gwOverview.gateway_enabled ?? 0} with endpoint AI Gateway config
+                  {(gwServices?.totals?.by_type?.MODEL_SERVICE ?? 0).toLocaleString()} model · {(gwServices?.totals?.by_type?.MCP_SERVICE ?? 0).toLocaleString()} MCP · {(gwServices?.totals?.with_traffic ?? 0).toLocaleString()} with traffic (7d)
                 </p>
                 <Link to="/ai-gateway" className="inline-flex items-center gap-1 text-xs text-db-red hover:underline">
                   Open Unity Gateway <ChevronRight className="w-3 h-3" />
@@ -564,7 +563,7 @@ function SharedWorkspaceTab({ currentWsId }: { currentWsId: string | null }) {
           <SharedJobCard
             title="Gateway / Operations cache"
             description="Clear in-memory live caches so the next request fetches fresh home-workspace status."
-            lastSynced={gatewayPage?.last_refreshed ?? null}
+            lastSynced={gwServices?.as_of ?? null}
             isPending={refreshGateway.isPending || refreshOps.isPending}
             onRun={() => {
               refreshGateway.mutate()
@@ -757,7 +756,7 @@ function WorkspaceDetail({
       {services.length > 0 && (
         <Card>
           <CardHeader>
-            <CardTitle className="text-sm font-medium dark:text-gray-300">Unity Gateway services by cost ({services.length})</CardTitle>
+            <CardTitle className="text-sm font-medium dark:text-gray-300">Unity Gateway services by model spend ({services.length})</CardTitle>
           </CardHeader>
           <CardContent>
             <div className="overflow-x-auto">
@@ -1164,7 +1163,7 @@ function TopServicesTab({ data }: { data: WorkspacePageData | undefined }) {
       <Card>
         <CardHeader>
           <CardTitle className="text-sm font-medium dark:text-gray-300">
-            Top 10 Unity Gateway services by cost (all workspaces)
+            Top 10 Unity Gateway services by model spend (all workspaces)
           </CardTitle>
           <p className="text-[11px] text-gray-400 dark:text-gray-500">
             Cost is list-price $ attributed to a service through its gateway endpoints. Requests come from the gateway usage fact (last 30 days).
