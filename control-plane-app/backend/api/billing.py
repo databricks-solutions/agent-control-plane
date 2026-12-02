@@ -12,8 +12,8 @@ with the identical filtering in ``workspaces.py`` / ``agents.py``.
 """
 from typing import Optional, Dict, Any, List
 from fastapi import APIRouter, Depends, Query
-from backend.utils.auth import get_current_user, require_admin, UserInfo
-from backend.utils.access_scope import resolve_scope
+from backend.utils.auth import get_current_user, UserInfo
+from backend.utils.access_scope import get_allowed_workspace_ids, resolve_scope
 from backend.services.billing_service import (
     get_serving_cost_summary,
     get_serving_cost_trend,
@@ -24,7 +24,6 @@ from backend.services.billing_service import (
     get_current_workspace_id,
     get_available_workspaces,
     get_cache_status,
-    force_refresh_async,
     maybe_refresh_async,
     get_all_page_data,
     get_cost_by_user,
@@ -59,6 +58,7 @@ def page_data(
 
 
 # ── cache management ─────────────────────────────────────────────
+# No refresh endpoint: billing is recomputed by workflows/09_discover_billing.
 
 @router.get("/cache/status")
 def cache_status(user: UserInfo = Depends(get_current_user)) -> Dict[str, Any]:
@@ -73,17 +73,6 @@ def cache_status(user: UserInfo = Depends(get_current_user)) -> Dict[str, Any]:
         }
         return {"is_refreshing": status.get("is_refreshing", False), "caches": caches}
     return status
-
-
-@router.post("/cache/refresh")
-def cache_refresh(days: int = Query(default=90, ge=1, le=365), user: UserInfo = Depends(require_admin)):
-    """Kick off a background cache refresh from system tables (non-blocking).
-
-    The refresh runs in a daemon thread.  Poll ``GET /billing/cache/status``
-    to check progress (``is_refreshing`` flag).
-    """
-    force_refresh_async(days)
-    return {"status": "accepted", "message": "Refresh started in background"}
 
 
 # ── workspace helpers ────────────────────────────────────────────
@@ -111,11 +100,22 @@ def list_workspaces(
 def serving_summary(
     days: int = Query(default=30, ge=1, le=365),
     workspace_id: Optional[str] = Query(default=None),
+    workspace_ids: Optional[str] = Query(
+        default=None,
+        description="Comma-separated workspace ids (multi-select); overrides workspace_id.",
+    ),
     user: UserInfo = Depends(get_current_user),
 ):
-    """Cost summary for model-serving endpoints."""
-    allowed = resolve_scope(user, workspace_id)
-    return get_serving_cost_summary(days, workspace_id=workspace_id, allowed_workspace_ids=allowed)
+    """v1 cost summary for ALL model-serving endpoints (non-gateway included).
+
+    Legacy AI Gateway surface only. The service intersects the requested
+    selection with the caller's raw scope (``get_allowed_workspace_ids``), so
+    a multi-select cannot widen access.
+    """
+    ids = [w for w in (workspace_ids.split(",") if workspace_ids else []) if w]
+    requested = ids or workspace_id
+    allowed = get_allowed_workspace_ids(user)
+    return get_serving_cost_summary(days, workspace_id=requested, allowed_workspace_ids=allowed)
 
 
 @router.get("/serving/trend")
@@ -179,7 +179,6 @@ def cost_by_user(
     workspace_id: Optional[str] = Query(default=None),
     user: UserInfo = Depends(get_current_user),
 ):
-    """Top users by cost. Prefers ACTUAL Unity Gateway v2 attribution and
-    falls back to the token-share estimate; response ``source`` says which."""
+    """Top users by Unity Gateway cost (platform attribution, identity_metadata.run_by)."""
     allowed = resolve_scope(user, workspace_id)
     return get_cost_by_user(days, workspace_id=workspace_id, allowed_workspace_ids=allowed)

@@ -1435,28 +1435,35 @@ export function useSearchPrincipals(query: string, type?: string) {
 
 // ── Billing / Cost (cached in Lakebase) ─────────────────────────
 
-/** Shape returned by /billing/page-data composite endpoint */
+/** Shape returned by /billing/page-data composite endpoint.
+ *  Cost is Unity Gateway-attributed only (billing_gateway_cost_daily); tokens come
+ *  from uag_usage_daily_fact (30-day window). Non-gateway serving spend is not here. */
 export interface BillingPageData {
   current_workspace_id: string | null
-  cache_status: { is_refreshing: boolean; caches: Record<string, { last_refreshed: string | null; rows_loaded: number }> }
+  cache_status: { is_refreshing: boolean; caches: Record<string, { last_refreshed: string | null; rows_loaded?: number }> }
+  /** Workspaces with gateway cost in the window (picker source) */
   workspaces: Array<{ workspace_id: string; total_dbus: string; endpoint_count: string }>
-  summary: any
+  /** Gateway totals: total_cost_usd, total_dbus, endpoint_count (distinct gateway endpoints) */
+  summary: { total_cost_usd?: number; total_dbus?: number; endpoint_count?: number }
+  /** Daily gateway cost: day, total_dbus, total_cost_usd */
   trend: any[]
+  /** Gateway cost by SKU: sku_name, total_dbus, total_cost_usd */
   by_sku: any[]
+  /** Gateway requests + tokens per UC service: service_name, service_type, request_count, total_*_tokens, avg_*_tokens */
   tokens: any[]
+  /** Gateway requests + tokens per day: day, request_count, total_input_tokens, total_output_tokens */
   daily_tokens: any[]
+  /** Gateway requests + tokens per requester type (no per-user identity in the gateway fact) */
+  tokens_by_requester: any[]
+  /** All-product cost (neutral; includes non-gateway spend) */
   products: any[]
+  /** Gateway cost per user (run_by): user_identity, total_dbus, total_cost_usd */
   cost_by_user: any[]
-  /** "actual" = Unity Gateway per-user attribution; "estimate" = token-share split */
-  cost_by_user_source: 'actual' | 'estimate'
-  tokens_by_user: any[]
-  /** MODEL_SERVING $ attributed by custom_tag (window aggregate, workspace-agnostic) */
-  cost_by_tag: CostByTagRow[]
-  /** Actual $ for external LLMs (OpenAI, Foundry, …) routed through the Unity Gateway */
+  /** External LLM spend routed through the Unity Gateway (account-wide; suppressed when scoped) */
   external_model_spend: ExternalModelSpendRow[]
-  /** Gateway-attributed serving $ per Unity Gateway service (billing endpoint_id → service) */
+  /** Gateway-attributed cost per UC service (endpoint_id → uag_endpoint_service_map) */
   cost_by_service: ServiceCostRow[]
-  /** Gateway-attributed serving $ per user × service (top 100) */
+  /** Gateway-attributed cost per user × service (top 100) */
   cost_by_user_service: UserServiceCostRow[]
 }
 
@@ -1513,11 +1520,9 @@ export function useBillingPageData(days = 30, workspaceIds?: string[] | null) {
         by_sku: [],
         tokens: [],
         daily_tokens: [],
+        tokens_by_requester: [],
         products: [],
         cost_by_user: [],
-        cost_by_user_source: 'estimate',
-        tokens_by_user: [],
-        cost_by_tag: [],
         external_model_spend: [],
         cost_by_service: [],
         cost_by_user_service: [],
@@ -1532,26 +1537,7 @@ export function useBillingCacheStatus() {
     queryKey: ['billing', 'cache-status'],
     queryFn: async () => {
       const { data } = await apiClient.get('/billing/cache/status')
-      return data as { is_refreshing: boolean; caches: Record<string, { last_refreshed: string | null; rows_loaded: number }> }
-    },
-    refetchInterval: 10_000, // poll while refresh running
-  })
-}
-
-export function useBillingRefresh() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: async (days: number = 90) => {
-      // The POST is a no-op since refresh moved to the discovery workflow
-      // (workflows/09_discover_billing). The button now means "re-pull from
-      // Lakebase" — the workflow may have written new rows since page load.
-      const { data } = await apiClient.post('/billing/cache/refresh', null, { params: { days } })
-      return data
-    },
-    onSuccess: () => {
-      // Invalidate ALL billing queries so the UI re-pulls Lakebase data.
-      // Matches any query whose key starts with ['billing', ...].
-      queryClient.invalidateQueries({ queryKey: ['billing'] })
+      return data as { is_refreshing: boolean; caches: Record<string, { last_refreshed: string | null; rows_loaded?: number }> }
     },
   })
 }
@@ -1629,26 +1615,28 @@ export function useUserAnalyticsPageData(days = 30) {
 
 export interface WorkspaceKpis {
   total_workspaces: number
-  total_serving_cost: number
+  /** Unity Gateway-attributed cost (billing_gateway_cost_daily) */
+  total_gateway_cost: number
   total_all_product_cost: number
   total_agents: number
   total_requests: number
-  total_endpoints: number
+  /** Distinct gateway endpoints summed across workspaces */
+  total_gateway_endpoints: number
   cost_change_pct: number
 }
 
 export interface WorkspaceSummary {
   workspace_id: string
-  serving_cost: number
-  serving_dbus: number
-  endpoint_count: number
+  gateway_cost: number
+  gateway_dbus: number
+  gateway_endpoint_count: number
   total_requests: number
   total_input_tokens: number
   total_output_tokens: number
   agent_count: number
   agent_type_count: number
   total_all_product_cost: number
-  prev_serving_cost: number
+  prev_gateway_cost: number
 }
 
 export interface WorkspacePageData {
@@ -1657,7 +1645,15 @@ export interface WorkspacePageData {
   workspace_summaries: WorkspaceSummary[]
   cost_trend: Array<{ day: string; workspace_id: string; cost: number }>
   agent_type_breakdown: Array<{ workspace_id: string; agent_type: string; count: number }>
-  top_endpoints: Array<{ workspace_id: string; endpoint_name: string; total_cost: number; total_dbus: number }>
+  /** Unity Gateway services per workspace: cost (endpoint map) + requests (gateway fact) */
+  top_services: Array<{
+    workspace_id: string
+    service_name: string
+    service_type: string | null
+    total_cost: number
+    total_dbus: number
+    requests: number
+  }>
   products_by_workspace: Array<{ workspace_id: string; billing_origin_product: string; total_cost: number }>
   all_agents: Array<{
     workspace_id: string
@@ -2232,4 +2228,28 @@ export async function genieGetQueryResult(
   } catch {
     return null
   }
+}
+
+// ── v3 cost views (Governance / Workspaces) ──
+
+/** v1 cost for ALL model-serving endpoints (gateway or not) — Legacy AI Gateway surface only. */
+export interface ServingEndpointCostSummary {
+  total_cost_usd: number
+  total_dbus: number
+  endpoint_count: number
+  cost_by_endpoint: Record<string, number>
+  dbus_by_endpoint: Record<string, number>
+}
+
+/** Per-endpoint serving cost from billing_serving_daily (v1). Scoped server-side by the caller's access. */
+export function useServingEndpointCost(days = 30, workspaceIds?: string[] | null) {
+  return useQuery({
+    queryKey: ['billing', 'serving-endpoint-cost', days, (workspaceIds || []).join(',')],
+    queryFn: async () => {
+      const params: Record<string, string | number> = { days }
+      if (workspaceIds && workspaceIds.length) params.workspace_ids = workspaceIds.join(',')
+      const { data } = await apiClient.get('/billing/serving/summary', { params })
+      return data as ServingEndpointCostSummary
+    },
+  })
 }
