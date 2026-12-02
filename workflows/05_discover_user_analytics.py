@@ -2,10 +2,14 @@
 # MAGIC %md
 # MAGIC # User Analytics Discovery Job
 # MAGIC
-# MAGIC Queries `system.ai_gateway.usage` plus the `system.serving.endpoint_usage`
-# MAGIC rows the gateway did not log, and writes results to Delta tables for Lakebase sync.
+# MAGIC Queries `system.ai_gateway.usage` (Unity Gateway v3 traffic only) for user activity
+# MAGIC and the heatmap, and writes results to Delta tables for Lakebase sync.
 # MAGIC
-# MAGIC **Data flow:** system.ai_gateway.usage + system.serving.endpoint_usage → Delta tables → Lakebase (sync task)
+# MAGIC v1 (`system.serving.endpoint_usage`) is deliberately NOT read here: the user-activity
+# MAGIC views are v3-only. If the gateway table is unreadable, or a query fails, the previous
+# MAGIC snapshot is kept rather than overwritten with empty data.
+# MAGIC
+# MAGIC **Data flow:** system.ai_gateway.usage → Delta tables → Lakebase (sync task)
 
 # COMMAND ----------
 
@@ -108,10 +112,11 @@ def _all_chunks(resp: dict) -> list:
 
 
 def _execute_sql(sql):
-    """Execute SQL via SQL Statements API."""
+    """Execute SQL via SQL Statements API. Returns the rows, or None when the query
+    FAILED — callers keep the previous snapshot on None instead of writing empty."""
     if not WAREHOUSE_ID:
         print("  No warehouse ID — cannot query system tables")
-        return []
+        return None
     w = WorkspaceClient()
     body = {
         "warehouse_id": WAREHOUSE_ID,
@@ -124,7 +129,7 @@ def _execute_sql(sql):
         resp = w.api_client.do("POST", "/api/2.0/sql/statements", body=body)
     except Exception as exc:
         print(f"  SQL failed: {exc}")
-        return []
+        return None
 
     status = resp.get("status", {}).get("state", "")
     sid = resp.get("statement_id", "")
@@ -141,7 +146,7 @@ def _execute_sql(sql):
     if status != "SUCCEEDED":
         err = resp.get("status", {}).get("error", {})
         print(f"  SQL {status}: {err.get('message', '')[:200]}")
-        return []
+        return None
     cols = [c["name"] for c in resp.get("manifest", {}).get("schema", {}).get("columns", [])]
     return [dict(zip(cols, row)) for row in _all_chunks(resp)]
 
@@ -170,57 +175,48 @@ def _gateway_usage_readable() -> bool:
         ok = resp.get("status", {}).get("state") == "SUCCEEDED"
         if not ok:
             err = resp.get("status", {}).get("error", {}).get("message", "")
-            print(f"  ⚠️  system.ai_gateway.usage not readable ({err[:160]}) — counting endpoint_usage only")
+            print(f"  ⚠️  system.ai_gateway.usage not readable ({err[:160]}) — keeping previous user-analytics snapshot")
         return ok
     except Exception as exc:
-        print(f"  ⚠️  system.ai_gateway.usage probe failed ({exc}) — counting endpoint_usage only")
+        print(f"  ⚠️  system.ai_gateway.usage probe failed ({exc}) — keeping previous user-analytics snapshot")
         return False
 
 
 GATEWAY_USAGE_READABLE = _gateway_usage_readable()
 
 
-def _model_requests_cte(since: str) -> str:
-    """WITH clause defining `model_requests`: one row per model call since `since`.
+def _gateway_requests_cte(since: str) -> str:
+    """WITH clause defining `model_requests`: one row per Unity Gateway model call since `since`.
 
-    system.ai_gateway.usage logs every call through Unity Gateway, including the
-    system.ai.* model services and ai_query retries that endpoint_usage misses.
-    endpoint_usage adds the traffic that bypasses the gateway; its rows whose
-    request id the gateway also logged are dropped, so nothing counts twice.
-
-    If the gateway table isn't readable, falls back to endpoint_usage alone (the
-    pre-gateway behaviour) rather than failing. Gateway rows without an
-    endpoint_name are excluded (endpoint_name is a key column downstream).
-    """
-    eu = f"""
-        SELECT u.request_time, u.workspace_id, se.endpoint_name, u.requester,
-               u.input_token_count AS input_tokens, u.output_token_count AS output_tokens, u.status_code
-        FROM system.serving.endpoint_usage u
-        JOIN system.serving.served_entities se
-            ON u.served_entity_id = se.served_entity_id
-        {{anti}}
-        WHERE u.request_time >= {since}"""
-    if not GATEWAY_USAGE_READABLE:
-        return f"""
-    WITH model_requests AS ({eu.format(anti="")}
-    )
+    Gateway-only (system.ai_gateway.usage, v3). No system.serving.endpoint_usage arm —
+    user activity and the heatmap are v3 views; v1 traffic lives on the Legacy tab only.
+    MCP tool calls (no tokens) and rows without an endpoint_name are excluded.
     """
     return f"""
-    WITH gw AS (
-        SELECT request_id, event_time AS request_time, workspace_id, endpoint_name,
-               requester, input_tokens, output_tokens, status_code
+    WITH model_requests AS (
+        SELECT event_time AS request_time, workspace_id, endpoint_name, requester,
+               input_tokens, output_tokens, status_code
         FROM system.ai_gateway.usage
         WHERE event_time >= {since}
           AND service_type IS DISTINCT FROM 'MCP_SERVICE'  -- tool calls, no tokens
           AND endpoint_name IS NOT NULL
-    ),
-    model_requests AS (
-        SELECT request_time, workspace_id, endpoint_name, requester,
-               input_tokens, output_tokens, status_code
-        FROM gw
-        UNION ALL{eu.format(anti="LEFT ANTI JOIN gw ON gw.request_id = u.databricks_request_id")}
     )
     """
+
+
+def _write_or_keep(table: str, schema, rows, to_tuple):
+    """`rows` None → query failed or gateway unreadable: keep the previous snapshot
+    (on a first run, create the empty table so downstream sync finds it). `rows` [] →
+    the query succeeded with no data, so write an empty table (truthful)."""
+    if rows is None:
+        if spark.catalog.tableExists(table):
+            print(f"  ↺ no fresh data — keeping previous snapshot of {table}")
+            return None
+        rows = []
+    data = [to_tuple(r) for r in rows]
+    spark.createDataFrame(data, schema).write.mode("overwrite").saveAsTable(table)
+    print(f"✅ Wrote {len(data)} rows to {table}")
+    return len(data)
 
 # COMMAND ----------
 
@@ -231,44 +227,51 @@ def _model_requests_cte(since: str) -> str:
 
 now = datetime.now(timezone.utc)
 
-print("▸ Querying system.ai_gateway.usage + endpoint_usage for daily user activity ...")
-daily_rows = _execute_sql(_model_requests_cte("date_sub(current_date(), 90)") + """
-    SELECT
-        CAST(DATE(u.request_time) AS STRING) AS usage_date,
-        u.requester,
-        u.endpoint_name,
-        COUNT(*) AS request_count,
-        COALESCE(SUM(u.input_tokens + u.output_tokens), 0) AS total_tokens
-    FROM model_requests u
-    WHERE u.requester IS NOT NULL
-    GROUP BY DATE(u.request_time), u.requester, u.endpoint_name
-""")
-print(f"  ✅ {len(daily_rows)} daily user activity rows")
+# Without a readable gateway table there is nothing v3 to aggregate: skip the queries
+# and keep the previous snapshots (no endpoint_usage fallback).
+if GATEWAY_USAGE_READABLE:
+    print("▸ Querying system.ai_gateway.usage for daily user activity ...")
+    daily_rows = _execute_sql(_gateway_requests_cte("date_sub(current_date(), 90)") + """
+        SELECT
+            CAST(DATE(u.request_time) AS STRING) AS usage_date,
+            u.requester,
+            u.endpoint_name,
+            COUNT(*) AS request_count,
+            COALESCE(SUM(u.input_tokens + u.output_tokens), 0) AS total_tokens
+        FROM model_requests u
+        WHERE u.requester IS NOT NULL
+        GROUP BY DATE(u.request_time), u.requester, u.endpoint_name
+    """)
+    print(f"  {'✅ ' + str(len(daily_rows)) + ' daily user activity rows' if daily_rows is not None else '⚠️  daily query failed'}")
+else:
+    daily_rows = None
 
 # COMMAND ----------
 
-print("▸ Querying heatmap data ...")
-heatmap_rows_30 = _execute_sql(_model_requests_cte("date_sub(current_date(), 30)") + """
-    SELECT
-        DAYOFWEEK(request_time) - 1 AS dow,
-        HOUR(request_time) AS hour,
-        COUNT(*) AS request_count
-    FROM model_requests
-    WHERE requester IS NOT NULL
-    GROUP BY DAYOFWEEK(request_time), HOUR(request_time)
-""")
-print(f"  ✅ {len(heatmap_rows_30)} heatmap buckets (30d)")
-
-heatmap_rows_90 = _execute_sql(_model_requests_cte("date_sub(current_date(), 90)") + """
-    SELECT
-        DAYOFWEEK(request_time) - 1 AS dow,
-        HOUR(request_time) AS hour,
-        COUNT(*) AS request_count
-    FROM model_requests
-    WHERE requester IS NOT NULL
-    GROUP BY DAYOFWEEK(request_time), HOUR(request_time)
-""")
-print(f"  ✅ {len(heatmap_rows_90)} heatmap buckets (90d)")
+if GATEWAY_USAGE_READABLE:
+    print("▸ Querying heatmap data ...")
+    heatmap_rows_30 = _execute_sql(_gateway_requests_cte("date_sub(current_date(), 30)") + """
+        SELECT
+            DAYOFWEEK(request_time) - 1 AS dow,
+            HOUR(request_time) AS hour,
+            COUNT(*) AS request_count
+        FROM model_requests
+        WHERE requester IS NOT NULL
+        GROUP BY DAYOFWEEK(request_time), HOUR(request_time)
+    """)
+    heatmap_rows_90 = _execute_sql(_gateway_requests_cte("date_sub(current_date(), 90)") + """
+        SELECT
+            DAYOFWEEK(request_time) - 1 AS dow,
+            HOUR(request_time) AS hour,
+            COUNT(*) AS request_count
+        FROM model_requests
+        WHERE requester IS NOT NULL
+        GROUP BY DAYOFWEEK(request_time), HOUR(request_time)
+    """)
+    print(f"  heatmap buckets: 30d={'failed' if heatmap_rows_30 is None else len(heatmap_rows_30)}, "
+          f"90d={'failed' if heatmap_rows_90 is None else len(heatmap_rows_90)}")
+else:
+    heatmap_rows_30 = heatmap_rows_90 = None
 
 # COMMAND ----------
 
@@ -277,41 +280,36 @@ print(f"  ✅ {len(heatmap_rows_90)} heatmap buckets (90d)")
 
 # COMMAND ----------
 
-# Write daily activity
-if daily_rows:
-    rows = [(
+n_daily = _write_or_keep(
+    UA_DAILY_TABLE, UA_DAILY_SCHEMA, daily_rows,
+    lambda r: (
         r.get("usage_date", ""),
         r.get("requester", ""),
         r.get("endpoint_name", ""),
         int(r.get("request_count") or 0),
         int(r.get("total_tokens") or 0),
         now,
-    ) for r in daily_rows]
-    df = spark.createDataFrame(rows, UA_DAILY_SCHEMA)
-    df.write.mode("overwrite").saveAsTable(UA_DAILY_TABLE)
-    print(f"✅ Wrote {len(rows)} rows to {UA_DAILY_TABLE}")
-else:
-    spark.createDataFrame([], UA_DAILY_SCHEMA).write.mode("overwrite").saveAsTable(UA_DAILY_TABLE)
-    print("ℹ️  No daily data — empty table written")
+    ),
+)
 
 # COMMAND ----------
 
-# Write heatmap (combine 30d and 90d)
-heatmap_all = []
-for r in heatmap_rows_30:
-    heatmap_all.append((int(r.get("dow") or 0), int(r.get("hour") or 0),
-                        int(r.get("request_count") or 0), 30, now))
-for r in heatmap_rows_90:
-    heatmap_all.append((int(r.get("dow") or 0), int(r.get("hour") or 0),
-                        int(r.get("request_count") or 0), 90, now))
-
-if heatmap_all:
-    df = spark.createDataFrame(heatmap_all, UA_HEATMAP_SCHEMA)
-    df.write.mode("overwrite").saveAsTable(UA_HEATMAP_TABLE)
-    print(f"✅ Wrote {len(heatmap_all)} rows to {UA_HEATMAP_TABLE}")
+# Heatmap: 30d and 90d buckets share one table (period_days column). Both must be
+# available to write; otherwise keep the previous snapshot as a whole.
+if heatmap_rows_30 is None or heatmap_rows_90 is None:
+    heatmap_all = None
 else:
-    spark.createDataFrame([], UA_HEATMAP_SCHEMA).write.mode("overwrite").saveAsTable(UA_HEATMAP_TABLE)
-    print("ℹ️  No heatmap data — empty table written")
+    heatmap_all = [
+        (int(r.get("dow") or 0), int(r.get("hour") or 0), int(r.get("request_count") or 0), 30)
+        for r in heatmap_rows_30
+    ] + [
+        (int(r.get("dow") or 0), int(r.get("hour") or 0), int(r.get("request_count") or 0), 90)
+        for r in heatmap_rows_90
+    ]
+n_heatmap = _write_or_keep(
+    UA_HEATMAP_TABLE, UA_HEATMAP_SCHEMA, heatmap_all,
+    lambda r: (r[0], r[1], r[2], r[3], now),
+)
 
 # COMMAND ----------
 
@@ -322,9 +320,11 @@ else:
 
 result = {
     "status": "success",
-    "daily_rows": len(daily_rows),
-    "heatmap_30d": len(heatmap_rows_30),
-    "heatmap_90d": len(heatmap_rows_90),
+    "gateway_readable": GATEWAY_USAGE_READABLE,
+    "daily_rows": n_daily,            # None = previous snapshot kept
+    "heatmap_rows": n_heatmap,        # None = previous snapshot kept
+    "heatmap_30d": len(heatmap_rows_30) if heatmap_rows_30 is not None else None,
+    "heatmap_90d": len(heatmap_rows_90) if heatmap_rows_90 is not None else None,
     "discovered_at": now.isoformat(),
 }
 print(json.dumps(result, indent=2))

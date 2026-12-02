@@ -75,50 +75,67 @@ GENIE_SHARE_GROUP = (dbutils.widgets.get("genie_share_group") or "").strip()
 
 SPACE_TITLE = "Agent Control Plane Analytics"
 SPACE_DESCRIPTION = (
-    "Natural-language interface to the Agent Control Plane's aggregated data: "
-    "agents, users, usage, observability, billing, and knowledge bases. "
-    "Tables are refreshed every 30 min by the ACP discovery workflow."
+    "Natural-language interface to Unity Gateway (v3) usage and spend: services, users, "
+    "tokens, cost by service and tag, and coding agents. Also agents, observability and "
+    "knowledge bases. Tables are refreshed every 30 min by the ACP discovery workflow."
 )
 INSTRUCTIONS = """\
 This space queries the Agent Control Plane's analytical Delta tables in {catalog}.{schema}.
-Data is refreshed every ~30 minutes by a discovery workflow.
+Data is refreshed every ~30 minutes by a discovery workflow. Usage and spend are Unity Gateway (v3)
+traffic: UC services (models, MCP servers, providers, agents) routed through the gateway.
 system.billing.usage data lags ~24h on the platform side; downstream tables inherit that lag.
 
 KEY CONVENTIONS:
-- Unity Gateway (UC services) tables — prefer these for model / MCP / AI-service questions:
-    gateway_services_inventory  every UC service (model, MCP, provider, agent): owner, rate limits, inference table, routing
-    uag_service_usage           7-day traffic per service: requests, errors, 429s, users, tokens, p95 latency
-    uag_usage_summary           per gateway endpoint usage incl. cached tokens and latency percentiles
-    uag_usage_timeseries_daily  daily gateway requests / tokens
-    billing_user_cost_daily     ACTUAL $ per user (Unity Gateway-attributed, run_by) per endpoint per day
-    billing_external_model_spend  actual $ for external models (OpenAI, Bedrock, Foundry, ...) via the gateway
-- gateway_usage_daily / user_analytics_daily hold ALL model traffic per endpoint and user:
-  Unity Gateway calls (system.ai_gateway.usage, incl. ai_query retries) plus serving-endpoint
-  calls the gateway didn't log. Gateway endpoints are named by UC service (system.ai.<model>),
-  serving endpoints by endpoint name (databricks-<model>), so one model can appear under both.
-- billing_serving_daily is the source for $ MODEL-SERVING cost per serving endpoint.
-- billing_product_daily is the source for $ ALL-PRODUCT cost (Model Serving, Jobs, SQL, Vector Search, ...).
+- Services: gateway_services_inventory lists every Unity Gateway service (model, MCP, provider, agent)
+  with owner, rate limits, inference table and routing. uag_service_usage is 7-day traffic per service:
+  requests, errors, 429s, unique users, tokens, p95 latency.
+- Usage: uag_usage_daily_fact is the filterable daily fact (30d) by service, destination model,
+  requester type, source and API type. uag_usage_timeseries_daily is the daily requests / tokens series.
+  uag_usage_summary is per gateway endpoint, incl. cached tokens and latency percentiles.
+- Users: user_analytics_daily and user_analytics_heatmap show who called which gateway endpoint and when
+  (requester, requests, tokens). user_analytics_heatmap is day-of-week x hour.
+- Tokens and coding agents: uag_token_efficiency is per destination model x coding agent (30d):
+  requests, input / output tokens, reasoning tokens, cache read / creation tokens, unique users.
+  coding_agent = '' means the traffic did not come from a coding agent.
+- Cost: billing_gateway_cost_daily is ACTUAL $ per day x gateway endpoint x SKU x user (run_by).
+  billing_user_cost_daily is the per-user $ view. uag_service_unit_cost gives $ per 1M tokens and per
+  1k requests per service. uag_cost_by_service_tag rolls service cost up by service tag (team, project, ...).
+  billing_external_model_spend is actual $ for external models (OpenAI, Bedrock, Foundry, ...) via the gateway.
+  billing_product_daily is ALL-PRODUCT $ and is only for cross-product context.
 - usage_date is a DATE; trends should bucket by usage_date or DATE_TRUNC.
-When asked about cost per user, model or AI service, prefer billing_user_cost_daily / uag_service_usage;
-per serving endpoint use billing_serving_daily; cross-product use billing_product_daily.
-For per-service tokens/requests prefer uag_service_usage / uag_usage_summary; gateway_usage_daily covers all model traffic per endpoint and user.
+When asked about a service, prefer uag_service_usage; for cost per service use uag_service_unit_cost or
+uag_cost_by_service_tag; for cost per user use billing_user_cost_daily; for tokens by model or coding agent
+use uag_token_efficiency; for daily trends use uag_usage_timeseries_daily or uag_usage_daily_fact.
 """
+# Curated Unity Gateway (v3) tables. v1 (per-serving-endpoint) tables are intentionally absent:
+# they feed the Legacy AI Gateway tab only.
+#
+# NOTE: create-once. An already-created space keeps the table list and instructions it was
+# created with; this list only applies when the space is first provisioned (or re-created after
+# a 404). Existing spaces must be updated by hand in the Genie UI, or by deleting the cached
+# genie_space_id so this task creates a fresh one.
 _CURATED_TABLES = [
-    "discovered_agents", "gateway_usage_daily", "user_analytics_daily", "user_analytics_heatmap",
+    "discovered_agents", "user_analytics_daily", "user_analytics_heatmap",
     "observability_traces", "vector_search_endpoints", "vector_search_indexes", "kb_billing_daily",
-    "lakebase_instances", "billing_serving_daily", "billing_product_daily",
+    "lakebase_instances", "billing_product_daily",
     # Unity Gateway (UC services) — v3
-    "gateway_services_inventory", "uag_service_usage", "uag_usage_summary", "uag_usage_timeseries_daily", "billing_user_cost_daily", "billing_external_model_spend",
+    "gateway_services_inventory", "uag_service_usage", "uag_usage_summary", "uag_usage_timeseries_daily",
+    "uag_usage_daily_fact", "uag_token_efficiency", "uag_service_unit_cost", "uag_cost_by_service_tag",
+    "billing_gateway_cost_daily", "billing_user_cost_daily", "billing_external_model_spend",
 ]
 SAMPLE_QUESTIONS = [
-    "How many agents are deployed per workspace, broken down by type?",
-    "Top 10 users by token consumption this week",
-    "Top 5 endpoints by Model Serving cost last week",
-    "Total Databricks spend last month vs this month, broken down by product",
-    "List serving endpoints with zero requests in the past 14 days",
-    "Endpoints with the highest trace error rate in the last 24h",
-    "What's the cost per 1000 tokens for each Model Serving endpoint?",
+    "Which Unity Gateway services had the most requests in the last 7 days?",
+    "Top 10 users by token consumption this week across all gateway services",
+    "Which services had the highest error or 429 rate in the past 7 days?",
     "Daily active users over the past 30 days",
+    "Compare total tokens this month vs last month, broken down by destination model",
+    "Which coding agents generate the most reasoning tokens, and what share is cache reads?",
+    "Top 5 services by attributed cost last week",
+    "Total gateway spend last month by service tag (team, project, cost_center)",
+    "What is the cost per 1M tokens for each service?",
+    "Which users spent the most through the gateway this month?",
+    "Show me the daily gateway cost trend by SKU over the past 30 days",
+    "How much external model spend (OpenAI, Bedrock, Foundry) did we incur last month, by model?",
 ]
 
 

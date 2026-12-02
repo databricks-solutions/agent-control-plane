@@ -1065,204 +1065,6 @@ print(f"✅ Upserted {trace_detail_count} trace details (from Delta)")
 
 # COMMAND ----------
 
-# MAGIC %md
-# MAGIC ## Phase 2c: Sync Unity Gateway / Inference Logs (Tier 2a, Delta → Lakebase)
-
-# COMMAND ----------
-
-GATEWAY_LOGS_DELTA = f"{CATALOG}.{SCHEMA}.gateway_inference_logs"
-gw_log_count = 0
-
-print(f"▸ Reading inference logs from Delta: {GATEWAY_LOGS_DELTA} ...")
-try:
-    gw_logs_df = spark.read.table(GATEWAY_LOGS_DELTA)
-    gw_log_delta_count = gw_logs_df.count()
-    print(f"  ✅ {gw_log_delta_count} inference-log rows in Delta")
-    gw_log_rows = gw_logs_df.collect()
-except Exception as exc:
-    print(f"  ⚠️  Could not read inference logs Delta: {exc}")
-    gw_log_rows = []
-    gw_log_delta_count = 0
-
-# Ensure Lakebase target table
-with obs_conn.cursor() as cur:
-    cur.execute("""
-        CREATE TABLE IF NOT EXISTS gateway_inference_logs (
-            request_id          TEXT NOT NULL,
-            source_table        TEXT NOT NULL,
-            client_request_id   TEXT,
-            request_time        TIMESTAMP WITH TIME ZONE,
-            status_code         INTEGER,
-            execution_ms        BIGINT,
-            request_payload     TEXT,
-            response_payload    TEXT,
-            request_size_bytes  BIGINT,
-            response_size_bytes BIGINT,
-            served_entity_id    TEXT,
-            requester           TEXT,
-            last_synced         TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-            PRIMARY KEY (source_table, request_id)
-        )
-    """)
-    # Extracted-payload columns — populated at sync time by parsing the JSON
-    # payload bodies. Best-effort across vendor shapes (OpenAI/Anthropic/etc.).
-    # Each ALTER runs in its own savepoint so a single column failure
-    # doesn't poison the surrounding transaction (psycopg2 does not auto-
-    # rollback on caught exceptions, and any subsequent statement on the
-    # same cursor would otherwise hit InFailedSqlTransaction).
-    for col_ddl in (
-        "ALTER TABLE gateway_inference_logs ADD COLUMN IF NOT EXISTS model TEXT",
-        "ALTER TABLE gateway_inference_logs ADD COLUMN IF NOT EXISTS input_tokens BIGINT",
-        "ALTER TABLE gateway_inference_logs ADD COLUMN IF NOT EXISTS output_tokens BIGINT",
-        "ALTER TABLE gateway_inference_logs ADD COLUMN IF NOT EXISTS total_tokens BIGINT",
-        "ALTER TABLE gateway_inference_logs ADD COLUMN IF NOT EXISTS finish_reason TEXT",
-        "ALTER TABLE gateway_inference_logs ADD COLUMN IF NOT EXISTS tool_call_count INTEGER",
-    ):
-        try:
-            cur.execute("SAVEPOINT gw_col_sp")
-            cur.execute(col_ddl)
-            cur.execute("RELEASE SAVEPOINT gw_col_sp")
-        except Exception as e:
-            try: cur.execute("ROLLBACK TO SAVEPOINT gw_col_sp")
-            except Exception: pass
-            print(f"  gw col DDL warn: {e}")
-    # CREATE INDEX IF NOT EXISTS still requires table ownership in PG, even
-    # when the index already exists. Wrap each in a savepoint so a non-owner
-    # workflow run doesn't fail when the indexes were pre-created (typically
-    # by the app's startup ensure_*_table() helpers running as the SP).
-    for idx_ddl in (
-        "CREATE INDEX IF NOT EXISTS idx_gil_time   ON gateway_inference_logs (request_time DESC)",
-        "CREATE INDEX IF NOT EXISTS idx_gil_source ON gateway_inference_logs (source_table)",
-        "CREATE INDEX IF NOT EXISTS idx_gil_status ON gateway_inference_logs (status_code)",
-        "CREATE INDEX IF NOT EXISTS idx_gil_model  ON gateway_inference_logs (model)",
-    ):
-        try:
-            cur.execute("SAVEPOINT gw_idx_sp")
-            cur.execute(idx_ddl)
-            cur.execute("RELEASE SAVEPOINT gw_idx_sp")
-        except Exception as e:
-            try: cur.execute("ROLLBACK TO SAVEPOINT gw_idx_sp")
-            except Exception: pass
-            print(f"  gw idx DDL warn: {e}")
-    obs_conn.commit()
-
-
-def _parse_gateway_payload(req_raw: str, resp_raw: str) -> dict:
-    """Best-effort extraction of model + token usage + finish reason.
-
-    Handles OpenAI-style (`response.model`, `response.usage.{prompt,completion,total}_tokens`)
-    and Anthropic-passthrough variants (`completion_tokens` ↔ `output_tokens`).
-    Returns dict with keys: model, input_tokens, output_tokens, total_tokens,
-    finish_reason, tool_call_count. Any field missing is None.
-    """
-    out = {"model": None, "input_tokens": None, "output_tokens": None,
-           "total_tokens": None, "finish_reason": None, "tool_call_count": None}
-    try:
-        rj = json.loads(req_raw) if req_raw else {}
-    except Exception:
-        rj = {}
-    try:
-        sj = json.loads(resp_raw) if resp_raw else {}
-    except Exception:
-        sj = {}
-    # Model: response.model > request.model
-    out["model"] = sj.get("model") or rj.get("model")
-    # Usage: support both OpenAI shape and Anthropic-passthrough shape
-    usage = sj.get("usage") or {}
-    if isinstance(usage, dict):
-        out["input_tokens"]  = usage.get("prompt_tokens") or usage.get("input_tokens")
-        out["output_tokens"] = usage.get("completion_tokens") or usage.get("output_tokens")
-        out["total_tokens"]  = usage.get("total_tokens")
-        if out["total_tokens"] is None and (out["input_tokens"] or out["output_tokens"]):
-            out["total_tokens"] = (out["input_tokens"] or 0) + (out["output_tokens"] or 0)
-    # Finish reason + tool call count from first choice
-    choices = sj.get("choices")
-    if isinstance(choices, list) and choices:
-        c0 = choices[0] or {}
-        out["finish_reason"] = c0.get("finish_reason")
-        msg = c0.get("message") or {}
-        tcs = msg.get("tool_calls") or []
-        if isinstance(tcs, list):
-            out["tool_call_count"] = len(tcs)
-    return out
-
-if gw_log_rows:
-    # Dedupe on the ON CONFLICT key (source_table, request_id) BEFORE the batch
-    # upsert. A single execute_values command must not carry the same conflict key
-    # twice, or Postgres raises CardinalityViolation ("ON CONFLICT DO UPDATE cannot
-    # affect row a second time"). The source inference-log tables can legitimately
-    # surface a request_id more than once per table, so collapse to one row per key,
-    # keeping the latest by request_time (string-coerced compare is None-safe and
-    # ISO-sortable).
-    by_key = {}
-    for r in gw_log_rows:
-        rid = r.request_id
-        src = r.source_table
-        if not rid or not src:
-            continue
-        parsed = _parse_gateway_payload(r.request_payload or "", r.response_payload or "")
-        row = (
-            rid, src,
-            r.client_request_id,
-            r.request_time,
-            int(r.status_code) if r.status_code is not None else None,
-            int(r.execution_ms) if r.execution_ms is not None else None,
-            r.request_payload,
-            r.response_payload,
-            int(r.request_size_bytes) if r.request_size_bytes is not None else None,
-            int(r.response_size_bytes) if r.response_size_bytes is not None else None,
-            r.served_entity_id,
-            r.requester,
-            parsed["model"],
-            parsed["input_tokens"],
-            parsed["output_tokens"],
-            parsed["total_tokens"],
-            parsed["finish_reason"],
-            parsed["tool_call_count"],
-            now,
-        )
-        key = (src, rid)
-        prev = by_key.get(key)
-        if prev is None or str(row[3] or "") >= str(prev[3] or ""):
-            by_key[key] = row
-    values = list(by_key.values())
-    if values:
-        with obs_conn.cursor() as cur:
-            execute_values(
-                cur,
-                """INSERT INTO gateway_inference_logs
-                   (request_id, source_table, client_request_id, request_time,
-                    status_code, execution_ms, request_payload, response_payload,
-                    request_size_bytes, response_size_bytes, served_entity_id,
-                    requester, model, input_tokens, output_tokens, total_tokens,
-                    finish_reason, tool_call_count, last_synced)
-                   VALUES %s
-                   ON CONFLICT (source_table, request_id) DO UPDATE SET
-                       client_request_id = EXCLUDED.client_request_id,
-                       request_time = EXCLUDED.request_time,
-                       status_code = EXCLUDED.status_code,
-                       execution_ms = EXCLUDED.execution_ms,
-                       request_payload = EXCLUDED.request_payload,
-                       response_payload = EXCLUDED.response_payload,
-                       request_size_bytes = EXCLUDED.request_size_bytes,
-                       response_size_bytes = EXCLUDED.response_size_bytes,
-                       served_entity_id = EXCLUDED.served_entity_id,
-                       requester = EXCLUDED.requester,
-                       model = EXCLUDED.model,
-                       input_tokens = EXCLUDED.input_tokens,
-                       output_tokens = EXCLUDED.output_tokens,
-                       total_tokens = EXCLUDED.total_tokens,
-                       finish_reason = EXCLUDED.finish_reason,
-                       tool_call_count = EXCLUDED.tool_call_count,
-                       last_synced = EXCLUDED.last_synced""",
-                values, page_size=200,
-            )
-            obs_conn.commit()
-            gw_log_count = len(values)
-print(f"✅ Upserted {gw_log_count} gateway inference-log rows (from Delta, payload-enriched)")
-
-# COMMAND ----------
-
 # Sync agent_tool_usage (TOOL/RETRIEVER span rollup from 07_discover_uc_otel_traces).
 TOOL_USAGE_DELTA = f"{CATALOG}.{SCHEMA}.agent_tool_usage"
 atu_count = 0
@@ -2491,10 +2293,67 @@ _PARITY = [
     ("uag_skill_users", f"""CREATE TABLE IF NOT EXISTS uag_skill_users (
         skill_name TEXT NOT NULL, user_name TEXT, loads BIGINT DEFAULT 0, last_used TEXT, {_TS})""",
      ["skill_name", "user_name", "loads", "last_used", "discovered_at"]),
+    ("uag_token_efficiency", f"""CREATE TABLE IF NOT EXISTS uag_token_efficiency (
+        model TEXT NOT NULL, coding_agent TEXT NOT NULL, requests BIGINT DEFAULT 0, input_tokens BIGINT DEFAULT 0,
+        output_tokens BIGINT DEFAULT 0, reasoning_tokens BIGINT DEFAULT 0, cache_read_tokens BIGINT DEFAULT 0,
+        cache_creation_tokens BIGINT DEFAULT 0, unique_users BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (model, coding_agent))""",
+     ["model", "coding_agent", "requests", "input_tokens", "output_tokens", "reasoning_tokens",
+      "cache_read_tokens", "cache_creation_tokens", "unique_users", "discovered_at"]),
+    ("uag_request_tag_coverage", f"""CREATE TABLE IF NOT EXISTS uag_request_tag_coverage (
+        service_name TEXT NOT NULL, service_type TEXT NOT NULL DEFAULT '', requests BIGINT DEFAULT 0,
+        tagged_requests BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (service_name, service_type))""",
+     ["service_name", "service_type", "requests", "tagged_requests", "discovered_at"]),
+    ("uag_request_tag_keys", f"""CREATE TABLE IF NOT EXISTS uag_request_tag_keys (
+        tag_key TEXT NOT NULL, requests BIGINT DEFAULT 0, services BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (tag_key))""",
+     ["tag_key", "requests", "services", "discovered_at"]),
 ]
 parity_sync_counts = {}
 for _tbl, _ddl, _cols in _PARITY:
     parity_sync_counts[_tbl] = _mirror(f"{CATALOG}.{SCHEMA}.{_tbl}", _tbl, _ddl, _cols)
+
+# Migration-readiness / billing tables added with the Unity Gateway v3-only pass.
+# Sync via the same _mirror helper (must run before uag_conn.close()).
+gw_cost_daily_count = _mirror(
+    f"{CATALOG}.{SCHEMA}.billing_gateway_cost_daily", "billing_gateway_cost_daily",
+    """CREATE TABLE IF NOT EXISTS billing_gateway_cost_daily (
+        usage_date     DATE          NOT NULL,
+        workspace_id   TEXT          NOT NULL,
+        endpoint_id    TEXT          NOT NULL,
+        sku_name       TEXT          NOT NULL DEFAULT '',
+        run_by         TEXT          NOT NULL DEFAULT 'unknown',
+        total_dbus     NUMERIC(18,4) NOT NULL DEFAULT 0,
+        total_cost_usd NUMERIC(18,4) NOT NULL DEFAULT 0,
+        discovered_at  TIMESTAMP WITH TIME ZONE,
+        last_synced    TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        PRIMARY KEY (usage_date, workspace_id, endpoint_id, sku_name, run_by))""",
+    ["usage_date", "workspace_id", "endpoint_id", "sku_name", "run_by", "total_dbus", "total_cost_usd",
+     "discovered_at"],
+)
+
+# Legacy (v1) traffic the gateway did NOT log, last 30d — migration-readiness panel
+# on the Legacy AI Gateway tab. Written by 06_discover_gateway_usage.
+legacy_traffic_count = _mirror(
+    f"{CATALOG}.{SCHEMA}.legacy_endpoint_traffic", "legacy_endpoint_traffic",
+    """CREATE TABLE IF NOT EXISTS legacy_endpoint_traffic (
+        workspace_id     TEXT    NOT NULL,
+        endpoint_name    TEXT    NOT NULL,
+        requester        TEXT    NOT NULL DEFAULT 'unknown',
+        request_count    BIGINT  NOT NULL DEFAULT 0,
+        input_tokens     BIGINT  NOT NULL DEFAULT 0,
+        output_tokens    BIGINT  NOT NULL DEFAULT 0,
+        first_seen       TEXT,
+        last_seen        TEXT,
+        is_pay_per_token BOOLEAN NOT NULL DEFAULT FALSE,
+        gateway_readable BOOLEAN,
+        discovered_at    TIMESTAMP WITH TIME ZONE,
+        last_synced      TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        PRIMARY KEY (workspace_id, endpoint_name, requester))""",
+    ["workspace_id", "endpoint_name", "requester", "request_count", "input_tokens", "output_tokens",
+     "first_seen", "last_seen", "is_pay_per_token", "gateway_readable", "discovered_at"],
+)
 try:
     with uag_conn.cursor() as cur:
         cur.execute("CREATE INDEX IF NOT EXISTS idx_uudf_date ON uag_usage_daily_fact (usage_date)")
@@ -3185,8 +3044,6 @@ result = {
     "traces_from_delta_uc_otel": delta_uc_trace_count,
     "trace_details_from_delta_default": delta_detail_count,
     "trace_details_from_delta_uc_otel": delta_uc_detail_count,
-    "gateway_inference_logs": gw_log_count,
-    "gateway_inference_logs_from_delta": gw_log_delta_count,
     "vs_endpoints": vs_ep_count,
     "vs_indexes": vs_idx_count,
     "lakebase_instances": lb_inst_count,

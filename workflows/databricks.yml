@@ -32,12 +32,6 @@ variables:
   enable_cross_workspace_rest_fanout:
     default: "false"
     description: "Tier 3 prototype (parked). When 'true', the observability discovery task fans out MLflow REST calls across all workspaces using SP creds. Off by default — destination workspaces reject these calls today (HTTP 403 cert validation). Cross-workspace observability is served by UC SQL paths instead (Tier 2)."
-  gateway_log_retention_days:
-    default: "30"
-    description: "Time window (days) for Unity Gateway / inference-log payload caching."
-  gateway_log_max_rows_per_table:
-    default: "10000"
-    description: "Per-source-table cap on rows pulled per inference-log discovery run."
   billing_retention_days:
     default: "90"
     description: "Time window (days) for billing data caching. Pulled from system.billing.usage (~24h platform lag)."
@@ -159,20 +153,6 @@ resources:
               trace_retention_days: ${var.trace_retention_days}
           environment_key: default
 
-        - task_key: discover_gateway_inference_logs
-          # Absorb transient failures (UC 429 rate limits on system tables, serverless pip blips).
-          max_retries: 2
-          min_retry_interval_millis: 120000
-          description: "Discover Unity Gateway / Model Serving inference-log payload tables account-wide via SQL (Tier 2a) → Delta"
-          notebook_task:
-            notebook_path: ./08_discover_gateway_inference_logs.py
-            base_parameters:
-              catalog: ${var.catalog}
-              schema: ${var.schema}
-              retention_days: ${var.gateway_log_retention_days}
-              max_rows_per_table: ${var.gateway_log_max_rows_per_table}
-          environment_key: default
-
         - task_key: discover_billing
           # Absorb transient failures (UC 429 rate limits on system tables, serverless pip blips).
           max_retries: 2
@@ -265,7 +245,6 @@ resources:
             - task_key: discover_user_analytics
             - task_key: discover_gateway_usage
             - task_key: discover_uc_otel_traces
-            - task_key: discover_gateway_inference_logs
             - task_key: discover_billing
             - task_key: discover_ai_gateway_usage
             - task_key: discover_budgets
