@@ -631,9 +631,10 @@ except IncompleteBillingDownload:
     # Partial/failed download must fail the task (see Query 5).
     raise
 except Exception as exc:
-    # Missing v2 attribution fields on this account → degrade to empty (see Query 5).
-    gw_cost_rows = []
-    print(f"  ⚠️  gateway cost query unavailable (ai_gateway attribution not present?): {exc}")
+    # Failed query → None: keep the previous snapshot rather than blanking every
+    # Governance / Workspaces cost view (first run with no table → empty table).
+    gw_cost_rows = None
+    print(f"  ⚠️  gateway cost query failed — keeping previous snapshot if any: {exc}")
 
 # COMMAND ----------
 
@@ -713,9 +714,12 @@ if gw_cost_rows:
              _dec(r.get("total_dbus"), 4), _dec(r.get("total_cost_usd"), 4), now)
             for r in gw_cost_rows]
     spark.createDataFrame(rows, GATEWAY_COST_SCHEMA).write.mode("overwrite").saveAsTable(GATEWAY_COST_TABLE)
+    print(f"✅ Wrote {len(gw_cost_rows)} rows to {GATEWAY_COST_TABLE}")
+elif gw_cost_rows is None and spark.catalog.tableExists(GATEWAY_COST_TABLE):
+    print(f"  ↺ keeping previous snapshot of {GATEWAY_COST_TABLE}")
 else:
     spark.createDataFrame([], GATEWAY_COST_SCHEMA).write.mode("overwrite").saveAsTable(GATEWAY_COST_TABLE)
-print(f"✅ Wrote {len(gw_cost_rows)} rows to {GATEWAY_COST_TABLE}")
+    print(f"ℹ️  0 rows — empty {GATEWAY_COST_TABLE} written")
 
 # COMMAND ----------
 
@@ -828,7 +832,7 @@ result = {
     "product_rows": len(product_rows),
     "user_endpoint_rows": len(user_ep_rows),
     "user_cost_rows": len(user_cost_rows),
-    "gateway_cost_rows": len(gw_cost_rows),
+    "gateway_cost_rows": len(gw_cost_rows) if gw_cost_rows is not None else "kept_previous",
     "tag_cost_rows": len(tag_cost_rows),
     "ext_spend_rows": len(ext_spend_rows),
     "retention_days": RETENTION_DAYS,

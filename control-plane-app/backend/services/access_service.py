@@ -436,16 +436,19 @@ def get_resource_permissions(
     from backend.services import grants_service
     if resource_type in grants_service.UC_KINDS:
         body = grants_service.get_grants(resource_type, resource_name, user_token)
-        return [
-            {
-                "principal": g.get("principal", ""),
-                "principal_type": _classify_principal_type(g.get("principal", "")),
-                "permission": str(priv),
-                "inherited": False,
-            }
-            for g in body.get("grants") or []
-            for priv in g.get("privileges") or []
-        ]
+        rows: List[Dict[str, Any]] = []
+        for g in body.get("grants") or []:
+            who = g.get("principal", "")
+            ptype = _classify_principal_type(who)
+            for priv in g.get("privileges") or []:
+                rows.append({"principal": who, "principal_type": ptype,
+                             "permission": str(priv), "inherited": False})
+            # Access that comes from a catalog / schema grant still counts as access.
+            for inh in g.get("inherited") or []:
+                rows.append({"principal": who, "principal_type": ptype,
+                             "permission": str(inh.get("privilege", "")), "inherited": True,
+                             "inherited_from": inh.get("from", "")})
+        return rows
     if resource_type == "serving_endpoint":
         return _list_serving_endpoint_permissions(resource_name)
     return _list_uc_grants(resource_type, resource_name)
@@ -592,6 +595,14 @@ def get_all_principals(days: int = 30) -> List[Dict[str, Any]]:
                     "resource_type": kind,
                     "resource_name": full_name,
                     "permission": str(priv),
+                })
+            # Inherited (catalog / schema) grants are access too — label them so.
+            for inh in g.get("inherited") or []:
+                _entry(name)["resources"].append({
+                    "resource_type": kind,
+                    "resource_name": full_name,
+                    "permission": f"{inh.get('privilege', '')} (inherited from {inh.get('from', 'parent')})",
+                    "inherited": True,
                 })
 
     # 2. Requesters of gateway-routed traffic.

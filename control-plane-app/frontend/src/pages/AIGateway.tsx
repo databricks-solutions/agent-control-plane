@@ -50,7 +50,7 @@ import {
   useRequestTagCoverage,
   type RequestTagServiceRow,
 } from '@/api/hooks'
-import OperationsTab from './Agents'
+import { OperationsTab } from './Agents'
 import OperationsRTPage from './OperationsRT'
 import { useSearchParams } from 'react-router-dom'
 import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
