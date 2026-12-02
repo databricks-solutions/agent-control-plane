@@ -1010,7 +1010,7 @@ export default function AdminPage() {
                         <td className="py-2.5 text-right font-medium">{fmtNumber(u.request_count)}</td>
                         <td className="py-2.5 text-right">{u.agents_used}</td>
                         <td className="py-2.5 text-right">{fmtNumber(u.total_tokens)}</td>
-                        <td className="py-2.5 text-right" title={u.total_cost == null ? 'No Unity Gateway-attributed spend (legacy endpoint traffic is not attributed per user)' : undefined}>{u.total_cost == null ? '—' : fmtCost(u.total_cost)}</td>
+                        <td className="py-2.5 text-right" title={u.total_cost == null ? 'No model spend via Unity Gateway (legacy endpoint traffic is not attributed per user)' : undefined}>{u.total_cost == null ? '—' : fmtCost(u.total_cost)}</td>
                         <td className="py-2.5 text-xs text-gray-500 dark:text-gray-400">{u.last_active ? new Date(u.last_active).toLocaleDateString() : '—'}</td>
                         <td className="py-2.5"><div className="flex flex-wrap gap-1">{u.agent_list.slice(0, 3).map((a: string) => (<Badge key={a} variant="default" className="text-xs">{a}</Badge>))}{u.agent_list.length > 3 && (<Badge variant="info" className="text-xs">+{u.agent_list.length - 3}</Badge>)}</div></td>
                       </tr>

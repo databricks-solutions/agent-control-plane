@@ -3,7 +3,7 @@
 Architecture:
   • Daily-grain billing tables are populated by ``workflows/09_discover_billing``
     → Delta → ``02_sync_to_lakebase`` mirror:
-      billing_gateway_cost_daily   – Unity Gateway cost only (MODEL_SERVING rows
+      billing_gateway_cost_daily   – model spend via Unity Gateway (MODEL_SERVING rows
                                      with usage_metadata.ai_gateway.endpoint_id),
                                      by workspace/endpoint/SKU/run_by. This is the
                                      "AI cost" source for every page outside Legacy.
@@ -404,7 +404,7 @@ def get_available_workspaces(
     days: int = 90,
     allowed_workspace_ids: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Workspaces with Unity Gateway cost in the window (the workspace picker list).
+    """Workspaces with model spend via Unity Gateway in the window (the workspace picker list).
 
     ``allowed_workspace_ids``: None = no restriction (account admin);
     [] = no access, returns []; [ids...] = restrict to those workspaces.
@@ -599,10 +599,10 @@ def get_serving_daily_tokens(
     )
 
 
-# ── Unity Gateway cost (v3) ──────────────────────────────────────
+# ── model spend via Unity Gateway (v3) ──────────────────────────────────────
 #
 # ``billing_gateway_cost_daily`` (workflow 09 → 02_sync) holds MODEL_SERVING billing
-# rows that carry ``usage_metadata.ai_gateway.endpoint_id``: Unity Gateway spend only.
+# rows that carry ``usage_metadata.ai_gateway.endpoint_id``: model spend for gateway-routed traffic (not a gateway fee).
 # Every Governance / Workspaces read below is built over that table. Non-gateway
 # serving spend stays on the v1 functions above (Legacy tab) and billing_product_daily.
 #
@@ -632,7 +632,7 @@ def get_cost_by_user(
     workspace_id: Optional[str] = None,
     allowed_workspace_ids: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Top users by Unity Gateway cost (billing_gateway_cost_daily grouped by run_by)."""
+    """Top users by model spend via Unity Gateway (billing_gateway_cost_daily grouped by run_by)."""
     try:
         ws_ids = _resolve_ws_ids(workspace_id, allowed_workspace_ids)
     except _NoAccess:
@@ -769,13 +769,13 @@ def get_all_page_data(
 
     scoped = ws_ids is not None
     base: tuple = (days, ws_ids) if scoped else (days,)
-    ws_g = "AND workspace_id = ANY(%s)" if scoped else ""     # gateway cost / products / fact
+    ws_g = "AND workspace_id = ANY(%s)" if scoped else ""     # model spend (via Unity Gateway) / products / fact
     ws_gu = "AND u.workspace_id = ANY(%s)" if scoped else ""  # aliased twin for JOIN queries
 
     with DatabasePool.get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
 
-        # 1. workspaces picker — gateway-attributed cost per workspace (scoped).
+        # 1. workspaces picker — model spend via Unity Gateway per workspace (scoped).
         workspaces = savepoint_query(cur, "sp_gw_ws", f"""
             SELECT workspace_id,
                    SUM(total_dbus)::NUMERIC(18,2)        AS total_dbus,
@@ -792,7 +792,7 @@ def get_all_page_data(
             FROM billing_gateway_cost_daily
             WHERE usage_date >= CURRENT_DATE - %s {ws_g}""", base, "gateway summary")
 
-        # 3. gateway cost trend (daily)
+        # 3. model spend (via Unity Gateway) trend (daily)
         trend = savepoint_query(cur, "sp_gw_trend", f"""
             SELECT usage_date::TEXT                          AS day,
                    SUM(total_dbus)::NUMERIC(18,2)            AS total_dbus,
@@ -801,7 +801,7 @@ def get_all_page_data(
             WHERE usage_date >= CURRENT_DATE - %s {ws_g}
             GROUP BY usage_date ORDER BY usage_date""", base, "gateway trend")
 
-        # 4. gateway cost by SKU
+        # 4. model spend (via Unity Gateway) by SKU
         by_sku = savepoint_query(cur, "sp_gw_sku", f"""
             SELECT sku_name,
                    SUM(total_dbus)::NUMERIC(18,2)            AS total_dbus,
@@ -857,7 +857,7 @@ def get_all_page_data(
         )
         products = [dict(r) for r in cur.fetchall()]
 
-        # 9. gateway cost by user (platform attribution: identity_metadata.run_by)
+        # 9. model spend (via Unity Gateway) by user (platform attribution: identity_metadata.run_by)
         cost_by_user = savepoint_query(cur, "sp_gw_user", f"""
             SELECT run_by AS user_identity,
                    SUM(total_dbus)::NUMERIC(18,2)     AS total_dbus,
@@ -866,7 +866,7 @@ def get_all_page_data(
             WHERE usage_date >= CURRENT_DATE - %s {ws_g}
             GROUP BY run_by ORDER BY total_cost_usd DESC LIMIT 25""", base, "gateway cost by user")
 
-        # 10. gateway cost per UC service (endpoint_id → uag_endpoint_service_map)
+        # 10. model spend (via Unity Gateway) per UC service (endpoint_id → uag_endpoint_service_map)
         cost_by_service = savepoint_query(cur, "sp_gw_svc", f"""
             SELECT m.service_name, MAX(m.service_type) AS service_type,
                    SUM(u.total_dbus)::NUMERIC(18,2)     AS total_dbus,
@@ -877,7 +877,7 @@ def get_all_page_data(
             WHERE u.usage_date >= CURRENT_DATE - %s {ws_gu}
             GROUP BY m.service_name ORDER BY total_cost_usd DESC LIMIT 50""", base, "gateway cost by service")
 
-        # 11. gateway cost per user × service
+        # 11. model spend (via Unity Gateway) per user × service
         cost_by_user_service = savepoint_query(cur, "sp_gw_usvc", f"""
             SELECT u.run_by AS user_identity, m.service_name,
                    SUM(u.total_cost_usd)::NUMERIC(18,2) AS total_cost_usd

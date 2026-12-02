@@ -44,8 +44,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 - **Unity Gateway data everywhere except the Legacy tab.** Pages outside Unity Gateway ›
   Legacy AI Gateway no longer read per-serving-endpoint (v1) data:
-  - Governance cost, cost by user and workspace costs are **gateway-attributed** serving
-    cost (`billing_gateway_cost_daily`); token usage comes from Unity Gateway usage.
+  - Governance cost, cost by user and workspace costs are **model spend via Unity
+    Gateway** — serving cost for gateway-routed traffic (`billing_gateway_cost_daily`).
+    Unity Gateway itself only bills inference-table and trace ingestion, so this is the
+    cost of the models it routes to, not a gateway fee. Token usage comes from Unity
+    Gateway usage.
     Non-gateway serving spend stays visible in All Products and on the Legacy tab.
   - Governance "By Serving Endpoint" and the Agents "Model Usage" / "Operations" tabs
     moved to the Legacy tab. "Cost by Tag" (serving-endpoint tags) was removed — spend

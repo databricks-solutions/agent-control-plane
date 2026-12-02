@@ -8,7 +8,7 @@ import { DB_CHART } from '@/lib/brand'
 import { Server } from 'lucide-react'
 
 /* Legacy (v1) per-endpoint serving cost. Covers every MODEL_SERVING endpoint,
- * including non-gateway ones, so it is NOT Unity Gateway cost. Mount it on the
+ * including non-gateway ones, so it is NOT limited to Unity Gateway traffic. Mount it on the
  * Unity Gateway › Legacy AI Gateway tab only. Data: billing_serving_daily via
  * GET /billing/serving/summary, scoped server-side to the caller's workspaces. */
 
@@ -63,7 +63,7 @@ export function ServingEndpointCostSection({ days = 30, workspaceIds }: ServingE
         </h3>
         <p className="text-xs text-gray-500 dark:text-gray-400 mt-1">
           Model-serving spend per endpoint over the last {days} days, including endpoints that do not route through
-          Unity Gateway. Gateway-attributed cost is on the Governance page.
+          Unity Gateway. Model spend via Unity Gateway is on the Governance page.
         </p>
       </div>
 

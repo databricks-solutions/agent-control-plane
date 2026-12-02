@@ -1,4 +1,4 @@
-"""Multi-Workspace Federation — aggregate Unity Gateway cost, usage and agent data
+"""Multi-Workspace Federation — aggregate model spend via Unity Gateway, usage and agent data
 per workspace from the Lakebase cache.
 
 Cost is gateway-attributed only (``billing_gateway_cost_daily``). Requests and
@@ -60,9 +60,9 @@ def get_workspaces_page_data(
     """Return all data the Workspaces page needs in a single DB round-trip.
 
     Includes:
-      • workspace_summaries — one row per workspace: Unity Gateway cost (+ prior
+      • workspace_summaries — one row per workspace: model spend via Unity Gateway (+ prior
         window for the trend), gateway endpoints, requests/tokens, agents, products
-      • cost_trend — daily Unity Gateway cost per workspace (top 5 workspaces)
+      • cost_trend — daily model spend via Unity Gateway per workspace (top 5 workspaces)
       • agent_type_breakdown — agent counts by type per workspace
       • top_services — Unity Gateway services per workspace (cost + requests)
 
@@ -90,7 +90,7 @@ def get_workspaces_page_data(
     with DatabasePool.get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
 
-        # 1. Unity Gateway cost per workspace (current window)
+        # 1. model spend via Unity Gateway per workspace (current window)
         cost_rows = savepoint_query(cur, "sp_ws_cost", f"""
             SELECT workspace_id,
                    SUM(total_cost_usd)::NUMERIC(18,2)     AS gateway_cost,
@@ -100,7 +100,7 @@ def get_workspaces_page_data(
             WHERE usage_date >= CURRENT_DATE - %s {ws}
             GROUP BY workspace_id""", base, "workspace gateway cost")
 
-        # 2. Unity Gateway cost per workspace (prior window, for the trend arrow)
+        # 2. model spend via Unity Gateway per workspace (prior window, for the trend arrow)
         prev_base: tuple = (days, days, allowed_workspace_ids) if restricted else (days, days)
         prev_rows = savepoint_query(cur, "sp_ws_prev", f"""
             SELECT workspace_id,
@@ -188,7 +188,7 @@ def get_workspaces_page_data(
             reverse=True,
         )
 
-        # 6. Daily Unity Gateway cost trend for the top 5 workspaces
+        # 6. Daily model spend via Unity Gateway trend for the top 5 workspaces
         top_ws_ids = [s["workspace_id"] for s in summaries[:5] if s.get("workspace_id")]
         trend: List[Dict[str, Any]] = []
         if top_ws_ids:

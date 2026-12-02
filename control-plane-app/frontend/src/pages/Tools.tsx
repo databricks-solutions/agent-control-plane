@@ -563,8 +563,8 @@ function SkillsSection({ query }: { query: string }) {
         <KpiCard title="Bundle Fetches" value={all.reduce((t, s) => t + Number(s.bundle_fetches || 0), 0)} format="number" />
         <KpiCard title="Adopting Users" value={users.length} format="number" />
       </div>
-      <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-        <Card className="lg:col-span-2">
+      <div>
+        <Card>
           <CardHeader>
             <CardTitle className="text-base">Skills by Adoption</CardTitle>
             <p className="text-[11px] text-gray-400 dark:text-gray-500">From the audit log (service <code>aiGatewaySkills</code>), last 30 days.</p>
@@ -593,17 +593,6 @@ function SkillsSection({ query }: { query: string }) {
               </tbody>
             </table>
             <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader><CardTitle className="text-base">Activity by User</CardTitle></CardHeader>
-          <CardContent className="space-y-1.5">
-            {users.slice(0, 15).map((u) => (
-              <div key={u.user_name} className="flex justify-between gap-2 text-sm">
-                <span className="truncate" title={u.user_name}>{u.user_name}</span>
-                <span className="tabular-nums text-gray-500 dark:text-gray-400">{u.loads} loads · {u.skills} skill{u.skills === 1 ? '' : 's'}</span>
-              </div>
-            ))}
           </CardContent>
         </Card>
       </div>

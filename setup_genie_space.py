@@ -73,7 +73,9 @@ KEY CONVENTIONS:
 - Tokens and coding agents: uag_token_efficiency is per destination model x coding agent (30d):
   requests, input / output tokens, reasoning tokens, cache read / creation tokens, unique users.
   coding_agent = '' means the traffic did not come from a coding agent.
-- Cost: billing_gateway_cost_daily is ACTUAL $ per day x gateway endpoint x SKU x user (run_by).
+- Cost: billing_gateway_cost_daily is ACTUAL model spend ($) for traffic routed through Unity Gateway,
+  per day x gateway endpoint x SKU x user (run_by). It is the cost of the models served, not a gateway fee:
+  Unity Gateway itself only bills inference-table and trace ingestion.
   billing_user_cost_daily is the per-user $ view. uag_service_unit_cost gives $ per 1M tokens and per
   1k requests per service. uag_cost_by_service_tag rolls service cost up by service tag (team, project, ...).
   billing_external_model_spend is actual $ for external models (OpenAI, Bedrock, Foundry, ...) via the gateway.
@@ -110,11 +112,11 @@ SAMPLE_QUESTIONS = [
     "Daily active users over the past 30 days",
     "Compare total tokens this month vs last month, broken down by destination model",
     "Which coding agents generate the most reasoning tokens, and what share is cache reads?",
-    "Top 5 services by attributed cost last week",
-    "Total gateway spend last month by service tag (team, project, cost_center)",
+    "Top 5 services by model spend last week",
+    "Total model spend via Unity Gateway last month by service tag (team, project, cost_center)",
     "What is the cost per 1M tokens for each service?",
-    "Which users spent the most through the gateway this month?",
-    "Show me the daily gateway cost trend by SKU over the past 30 days",
+    "Which users had the highest model spend via Unity Gateway this month?",
+    "Show me the daily model spend trend by SKU over the past 30 days",
     "How much external model spend (OpenAI, Bedrock, Foundry) did we incur last month, by model?",
 ]
 

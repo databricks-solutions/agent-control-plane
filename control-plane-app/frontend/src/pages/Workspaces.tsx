@@ -274,7 +274,7 @@ export default function WorkspacesPage() {
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
           <KpiCard title="Workspaces" value={kpis.total_workspaces} />
           <KpiCard
-            title="Gateway Cost"
+            title="Model Spend"
             value={kpis.total_gateway_cost}
             format="currency"
             trend={
@@ -301,7 +301,7 @@ export default function WorkspacesPage() {
             <Card>
               <CardHeader>
                 <CardTitle className="text-sm font-medium dark:text-gray-300">
-                  Daily Unity Gateway Cost — Top {trendWsIds.length} Workspaces
+                  Daily Model Spend via Unity Gateway — Top {trendWsIds.length} Workspaces
                 </CardTitle>
               </CardHeader>
               <CardContent>
@@ -365,7 +365,7 @@ export default function WorkspacesPage() {
                   <thead>
                     <tr className="border-b dark:border-gray-700 text-left">
                       <SortableHeader label="Workspace ID" sortKey="workspace_id" current={wsSort} onToggle={wsToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                      <SortableHeader label="Gateway Cost" sortKey="gateway_cost" current={wsSort} onToggle={wsToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
+                      <SortableHeader label="Model Spend" sortKey="gateway_cost" current={wsSort} onToggle={wsToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
                       <SortableHeader label="Trend" sortKey="trend" current={wsSort} onToggle={wsToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
                       <SortableHeader label="Total Cost" sortKey="total_cost" current={wsSort} onToggle={wsToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
                       <SortableHeader label="Agents" sortKey="agents" current={wsSort} onToggle={wsToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
@@ -696,7 +696,7 @@ function WorkspaceDetail({
       {/* KPI row */}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
         <KpiCard
-          title="Gateway Cost"
+          title="Model Spend"
           value={Number(s.gateway_cost)}
           format="currency"
           trend={{ value: delta.pct, direction: delta.dir }}
@@ -898,10 +898,10 @@ function CostBreakdownTab({ data }: { data: WorkspacePageData | undefined }) {
 
   return (
     <div className="space-y-6">
-      {/* Bar: Unity Gateway cost per workspace */}
+      {/* Bar: model spend via Unity Gateway per workspace */}
       <Card>
         <CardHeader>
-          <CardTitle className="text-sm font-medium dark:text-gray-300">Unity Gateway Cost by Workspace</CardTitle>
+          <CardTitle className="text-sm font-medium dark:text-gray-300">Model Spend via Unity Gateway by Workspace</CardTitle>
         </CardHeader>
         <CardContent>
           {wsCosts.length > 0 ? (
@@ -937,7 +937,7 @@ function CostBreakdownTab({ data }: { data: WorkspacePageData | undefined }) {
               <thead>
                 <tr className="border-b dark:border-gray-700">
                   <SortableHeader label="Workspace ID" sortKey="workspace_id" current={costSort} onToggle={costToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  <SortableHeader label="Gateway Cost" sortKey="gateway" current={costSort} onToggle={costToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
+                  <SortableHeader label="Model Spend" sortKey="gateway" current={costSort} onToggle={costToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
                   <SortableHeader label="Total Cost" sortKey="total" current={costSort} onToggle={costToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
                   <SortableHeader label="DBUs" sortKey="dbus" current={costSort} onToggle={costToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
                 </tr>

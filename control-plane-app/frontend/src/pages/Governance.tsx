@@ -135,7 +135,7 @@ export default function GovernancePage() {
         <div>
           <h2 className="text-2xl font-bold text-gray-900 dark:text-gray-100">Governance</h2>
           <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-            Unity Gateway cost and token usage. Cost is gateway-attributed serving spend only.
+            Model spend and token usage for traffic routed through Unity Gateway. Unity Gateway itself only bills inference-table and trace ingestion; the spend here is the models it routes to.
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -235,7 +235,7 @@ function OverviewTab({ data, loading }: { data?: BillingPageData; loading: boole
       {/* KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KpiCard
-          title="Unity Gateway Cost"
+          title="Model Spend via Unity Gateway"
           value={loading ? '…' : fmtCost(summary?.total_cost_usd || 0)}
         />
         <KpiCard
@@ -257,7 +257,7 @@ function OverviewTab({ data, loading }: { data?: BillingPageData; loading: boole
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">Daily Unity Gateway Cost ($)</CardTitle>
+            <CardTitle className="text-base">Daily Model Spend via Unity Gateway ($)</CardTitle>
           </CardHeader>
           <CardContent>
             {costTrend.length ? (
@@ -344,7 +344,7 @@ function CostByUserSection({ costByUser }: { costByUser: any[] }) {
       <Card>
         <CardHeader>
           <CardTitle className="text-base flex items-center gap-2">
-            <Users className="w-4 h-4 text-blue-600" /> Top Users by Unity Gateway Cost
+            <Users className="w-4 h-4 text-blue-600" /> Top Users by Model Spend
           </CardTitle>
           <p className="text-[11px] text-gray-400 dark:text-gray-500">
             Attributed to the identity that ran each gateway request (<code>identity_metadata.run_by</code>).
@@ -513,7 +513,7 @@ function ServiceCostTab({ data }: { data?: BillingPageData }) {
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <KpiCard title="Gateway-Attributed Cost" value={fmtCost(total)} />
+        <KpiCard title="Model Spend via Unity Gateway" value={fmtCost(total)} />
         <KpiCard title="Services Billed" value={rows.length} format="number" />
         <KpiCard title="Top Service Share" value={total ? `${Math.round((sorted[0]?.cost || 0) / total * 100)}%` : '—'} />
       </div>
