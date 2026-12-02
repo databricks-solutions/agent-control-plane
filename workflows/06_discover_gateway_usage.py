@@ -5,6 +5,9 @@
 # MAGIC Queries `system.ai_gateway.usage` plus the `system.serving.endpoint_usage`
 # MAGIC rows the gateway did not log, and writes results to Delta tables for Lakebase sync.
 # MAGIC
+# MAGIC **Tables written:** `gateway_usage_daily`, `gateway_usage_hourly` (all model traffic, Legacy tab) and
+# MAGIC `legacy_endpoint_traffic` (v1 `endpoint_usage` rows the gateway did NOT log, 30d — migration-readiness panel).
+# MAGIC
 # MAGIC **Data flow:** system.ai_gateway.usage + system.serving.endpoint_usage → Delta tables → Lakebase (sync task)
 
 # COMMAND ----------
@@ -22,7 +25,7 @@ from typing import Any, Dict, List
 from databricks.sdk import WorkspaceClient
 from pyspark.sql import SparkSession
 from pyspark.sql.types import (
-    StructType, StructField, StringType, LongType, IntegerType, TimestampType,
+    StructType, StructField, StringType, LongType, IntegerType, BooleanType, TimestampType,
 )
 
 spark = SparkSession.builder.getOrCreate()
@@ -49,8 +52,9 @@ spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.{SCHEMA}")
 
 GW_USAGE_DAILY_TABLE = f"{CATALOG}.{SCHEMA}.gateway_usage_daily"
 GW_USAGE_HOURLY_TABLE = f"{CATALOG}.{SCHEMA}.gateway_usage_hourly"
+LEGACY_TRAFFIC_TABLE = f"{CATALOG}.{SCHEMA}.legacy_endpoint_traffic"
 
-print(f"Target tables: {GW_USAGE_DAILY_TABLE}, {GW_USAGE_HOURLY_TABLE}")
+print(f"Target tables: {GW_USAGE_DAILY_TABLE}, {GW_USAGE_HOURLY_TABLE}, {LEGACY_TRAFFIC_TABLE}")
 
 # COMMAND ----------
 
@@ -81,6 +85,22 @@ GW_HOURLY_SCHEMA = StructType([
     StructField("rate_limited_count", LongType(), True),
     StructField("discovered_at", TimestampType(), False),
 ])
+
+# v1 traffic the gateway did not log (30d). One row per workspace x endpoint x requester.
+LEGACY_TRAFFIC_SCHEMA = StructType([
+    StructField("workspace_id", StringType(), False),
+    StructField("endpoint_name", StringType(), False),
+    StructField("requester", StringType(), False),
+    StructField("request_count", LongType(), True),
+    StructField("input_tokens", LongType(), True),
+    StructField("output_tokens", LongType(), True),
+    StructField("first_seen", StringType(), True),
+    StructField("last_seen", StringType(), True),
+    StructField("is_pay_per_token", BooleanType(), True),
+    StructField("gateway_readable", BooleanType(), True),
+    StructField("discovered_at", TimestampType(), False),
+])
+LEGACY_TRAFFIC_CAP = 5000  # top rows by request_count; the panel is a ranking, not an export
 
 # COMMAND ----------
 
@@ -113,9 +133,11 @@ def _all_chunks(resp: dict) -> list:
 
 
 def _execute_sql(sql):
+    """Rows of a SUCCEEDED statement, or None when it FAILED (callers keep the previous
+    snapshot on None rather than writing an empty table)."""
     if not WAREHOUSE_ID:
         print("  No warehouse ID")
-        return []
+        return None
     w = WorkspaceClient()
     body = {"warehouse_id": WAREHOUSE_ID, "statement": sql,
             "wait_timeout": "50s", "disposition": "INLINE", "format": "JSON_ARRAY"}
@@ -123,7 +145,7 @@ def _execute_sql(sql):
         resp = w.api_client.do("POST", "/api/2.0/sql/statements", body=body)
     except Exception as exc:
         print(f"  SQL failed: {exc}")
-        return []
+        return None
     status = resp.get("status", {}).get("state", "")
     sid = resp.get("statement_id", "")
     if status in ("PENDING", "RUNNING") and sid:
@@ -139,7 +161,7 @@ def _execute_sql(sql):
     if status != "SUCCEEDED":
         err = resp.get("status", {}).get("error", {})
         print(f"  SQL {status}: {err.get('message', '')[:200]}")
-        return []
+        return None
     cols = [c["name"] for c in resp.get("manifest", {}).get("schema", {}).get("columns", [])]
     return [dict(zip(cols, row)) for row in _all_chunks(resp)]
 
@@ -220,6 +242,30 @@ def _model_requests_cte(since: str) -> str:
     )
     """
 
+
+def _legacy_traffic_sql(since: str) -> str:
+    """v1 endpoint_usage rows whose request id the gateway did NOT log (the v1 arm of
+    _model_requests_cte, with the same anti-join). If the gateway table is unreadable
+    there is no anti-join, so all v1 traffic counts as legacy."""
+    ctes = []
+    anti = ""
+    if GATEWAY_USAGE_READABLE:
+        ctes.append(f"""gw AS (
+        SELECT request_id FROM system.ai_gateway.usage
+        WHERE event_time >= {since}
+          AND service_type IS DISTINCT FROM 'MCP_SERVICE'  -- tool calls, no tokens
+          AND endpoint_name IS NOT NULL)""")
+        anti = "LEFT ANTI JOIN gw ON gw.request_id = u.databricks_request_id"
+    ctes.append(f"""legacy AS (
+        SELECT u.workspace_id, se.endpoint_name, u.requester, u.request_time,
+               u.input_token_count, u.output_token_count
+        FROM system.serving.endpoint_usage u
+        JOIN system.serving.served_entities se
+            ON u.served_entity_id = se.served_entity_id
+        {anti}
+        WHERE u.request_time >= {since})""")
+    return "WITH " + ",\n    ".join(ctes)
+
 # COMMAND ----------
 
 # MAGIC %md
@@ -231,7 +277,7 @@ now = datetime.now(timezone.utc)
 
 # Daily per-endpoint, per-user usage
 print("▸ Querying system.ai_gateway.usage + endpoint_usage for daily gateway usage ...")
-daily_rows = _execute_sql(_model_requests_cte("date_sub(current_date(), 90)") + """
+daily_rows = (_execute_sql(_model_requests_cte("date_sub(current_date(), 90)") + """
     SELECT
         CAST(DATE(u.request_time) AS STRING) AS usage_date,
         u.endpoint_name,
@@ -243,14 +289,14 @@ daily_rows = _execute_sql(_model_requests_cte("date_sub(current_date(), 90)") + 
         SUM(CASE WHEN u.status_code = 429 THEN 1 ELSE 0 END) AS rate_limited_count
     FROM model_requests u
     GROUP BY DATE(u.request_time), u.endpoint_name, u.requester
-""")
+""") or [])
 print(f"  ✅ {len(daily_rows)} daily usage rows")
 
 # COMMAND ----------
 
 # Hourly per-endpoint usage (last 7 days for time series)
 print("▸ Querying hourly usage (last 7 days) ...")
-hourly_rows = _execute_sql(_model_requests_cte("date_sub(current_date(), 7)") + """
+hourly_rows = (_execute_sql(_model_requests_cte("date_sub(current_date(), 7)") + """
     SELECT
         CAST(DATE_TRUNC('HOUR', u.request_time) AS STRING) AS hour,
         u.endpoint_name,
@@ -262,8 +308,36 @@ hourly_rows = _execute_sql(_model_requests_cte("date_sub(current_date(), 7)") + 
     FROM model_requests u
     GROUP BY DATE_TRUNC('HOUR', u.request_time), u.endpoint_name
     ORDER BY hour
-""")
+""") or [])
 print(f"  ✅ {len(hourly_rows)} hourly usage rows")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Legacy (v1) traffic the gateway did not log, last 30 days
+# MAGIC Feeds the migration-readiness panel on the Legacy AI Gateway tab. Not a
+# MAGIC Unity Gateway view: it lists the callers/endpoints still on serving endpoints.
+
+# COMMAND ----------
+
+print(f"▸ Querying legacy endpoint traffic (v1 not logged by gateway, 30d; gateway_readable={GATEWAY_USAGE_READABLE}) …")
+legacy_rows = _execute_sql(_legacy_traffic_sql("date_sub(current_date(), 30)") + f"""
+    SELECT
+        COALESCE(workspace_id, '')                  AS workspace_id,
+        endpoint_name,
+        COALESCE(requester, 'unknown')              AS requester,
+        COUNT(*)                                    AS request_count,
+        COALESCE(SUM(input_token_count), 0)         AS input_tokens,
+        COALESCE(SUM(output_token_count), 0)        AS output_tokens,
+        CAST(MIN(request_time) AS STRING)           AS first_seen,
+        CAST(MAX(request_time) AS STRING)           AS last_seen
+    FROM legacy
+    WHERE endpoint_name IS NOT NULL
+    GROUP BY COALESCE(workspace_id, ''), endpoint_name, COALESCE(requester, 'unknown')
+    ORDER BY request_count DESC
+    LIMIT {LEGACY_TRAFFIC_CAP}
+""")
+print(f"  {'✅ ' + str(len(legacy_rows)) + ' legacy traffic rows' if legacy_rows is not None else '⚠️  legacy traffic query failed'}")
 
 # COMMAND ----------
 
@@ -296,10 +370,30 @@ else:
 
 # COMMAND ----------
 
+# Legacy traffic: a failed query keeps the previous snapshot (never blank the panel).
+if legacy_rows is None and spark.catalog.tableExists(LEGACY_TRAFFIC_TABLE):
+    print(f"  ↺ legacy traffic query failed — keeping previous snapshot of {LEGACY_TRAFFIC_TABLE}")
+    legacy_count = None
+else:
+    _legacy = legacy_rows or []
+    rows = [(r.get("workspace_id", "") or "", r.get("endpoint_name", "") or "",
+             r.get("requester", "") or "unknown",
+             int(r.get("request_count") or 0), int(r.get("input_tokens") or 0),
+             int(r.get("output_tokens") or 0), r.get("first_seen"), r.get("last_seen"),
+             (r.get("endpoint_name") or "").startswith("databricks-"),
+             GATEWAY_USAGE_READABLE, now)
+            for r in _legacy]
+    spark.createDataFrame(rows, LEGACY_TRAFFIC_SCHEMA).write.mode("overwrite") \
+        .option("overwriteSchema", "true").saveAsTable(LEGACY_TRAFFIC_TABLE)
+    legacy_count = len(rows)
+    print(f"✅ Wrote {legacy_count} rows to {LEGACY_TRAFFIC_TABLE}")
+
 result = {
     "status": "success",
-    "daily_rows": len(daily_rows),
-    "hourly_rows": len(hourly_rows),
+    "daily_rows": len(daily_rows or []),
+    "hourly_rows": len(hourly_rows or []),
+    "legacy_traffic_rows": legacy_count,   # None = previous snapshot kept
+    "gateway_readable": GATEWAY_USAGE_READABLE,
     "discovered_at": now.isoformat(),
 }
 print(json.dumps(result, indent=2))

@@ -11,6 +11,7 @@
 # MAGIC - `billing_token_daily` — token usage by date × workspace × endpoint
 # MAGIC - `billing_product_daily` — all-product costs by date × workspace × product
 # MAGIC - `billing_user_endpoint_daily` — per-user token usage by date × workspace × endpoint
+# MAGIC - `billing_gateway_cost_daily` — gateway-attributed MODEL_SERVING cost by date × workspace × endpoint_id × SKU × run_by (Unity Gateway v3 only)
 # MAGIC
 # MAGIC Replaces the in-app refresh that used to run on app startup in
 # MAGIC `backend/services/billing_service.py`. The app now only reads.
@@ -77,6 +78,7 @@ USER_EP_TABLE  = f"{CATALOG}.{SCHEMA}.billing_user_endpoint_daily"
 USER_COST_TABLE = f"{CATALOG}.{SCHEMA}.billing_user_cost_daily"
 TAG_COST_TABLE  = f"{CATALOG}.{SCHEMA}.billing_cost_by_tag"
 EXT_SPEND_TABLE = f"{CATALOG}.{SCHEMA}.billing_external_model_spend"
+GATEWAY_COST_TABLE = f"{CATALOG}.{SCHEMA}.billing_gateway_cost_daily"
 
 print(f"Target tables:")
 print(f"  {SERVING_TABLE}")
@@ -85,6 +87,7 @@ print(f"  {PRODUCT_TABLE}")
 print(f"  {USER_EP_TABLE}")
 print(f"  {USER_COST_TABLE}")
 print(f"  {EXT_SPEND_TABLE}")
+print(f"  {GATEWAY_COST_TABLE}")
 print(f"Retention: {RETENTION_DAYS} days")
 
 # COMMAND ----------
@@ -166,6 +169,20 @@ USER_COST_SCHEMA = StructType([
     StructField("workspace_id", StringType(), False),
     StructField("endpoint_id", StringType(), True),
     StructField("endpoint_name", StringType(), True),
+    StructField("run_by", StringType(), False),
+    StructField("total_dbus", DecimalType(18, 4), True),
+    StructField("total_cost_usd", DecimalType(18, 4), True),
+    StructField("discovered_at", TimestampType(), False),
+])
+
+# Gateway-attributed serving cost: MODEL_SERVING rows carrying
+# usage_metadata.ai_gateway.endpoint_id (Unity Gateway v3). The v1 counterpart
+# (billing_serving_daily) keys on usage_metadata.endpoint_name and is Legacy-only.
+GATEWAY_COST_SCHEMA = StructType([
+    StructField("usage_date", StringType(), False),
+    StructField("workspace_id", StringType(), False),
+    StructField("endpoint_id", StringType(), False),
+    StructField("sku_name", StringType(), False),
     StructField("run_by", StringType(), False),
     StructField("total_dbus", DecimalType(18, 4), True),
     StructField("total_cost_usd", DecimalType(18, 4), True),
@@ -574,6 +591,53 @@ except Exception as exc:
 # COMMAND ----------
 
 # MAGIC %md
+# MAGIC ## Query 5b: billing_gateway_cost_daily (gateway-attributed MODEL_SERVING $, v3 only)
+# MAGIC Same pricing join and failure semantics as Query 5. Keeps only rows the
+# MAGIC Unity Gateway attributed (`usage_metadata.ai_gateway.endpoint_id`), so the
+# MAGIC Governance cost views can be re-based off v1 `endpoint_name` attribution.
+
+# COMMAND ----------
+
+print(f"▸ Querying system.billing.usage for gateway-attributed serving cost ({RETENTION_DAYS} days) …")
+try:
+    gw_cost_rows = _execute_sql(f"""
+        SELECT
+            CAST(u.usage_date AS STRING)                       AS usage_date,
+            u.workspace_id,
+            u.usage_metadata.ai_gateway.endpoint_id            AS endpoint_id,
+            COALESCE(u.sku_name, '')                           AS sku_name,
+            COALESCE(u.identity_metadata.run_by, 'unknown')    AS run_by,
+            ROUND(SUM(u.usage_quantity), 4)                    AS total_dbus,
+            ROUND(SUM(u.usage_quantity *
+                COALESCE(lp.pricing.effective_list.default, lp.pricing.default)
+            ), 4)                                              AS total_cost_usd
+        FROM system.billing.usage u
+        LEFT JOIN system.billing.list_prices lp
+            ON u.sku_name = lp.sku_name
+            AND u.cloud   = lp.cloud
+            AND u.usage_unit = lp.usage_unit
+            AND lp.price_end_time IS NULL
+        WHERE u.billing_origin_product = 'MODEL_SERVING'
+          AND u.usage_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS
+          AND u.usage_metadata.ai_gateway.endpoint_id IS NOT NULL
+          AND u.workspace_id IS NOT NULL
+        -- Group on the COALESCEd sku_name / run_by (same expressions as the SELECT) so
+        -- NULL and '' collapse into one row and the downstream PK stays unique.
+        GROUP BY u.usage_date, u.workspace_id, u.usage_metadata.ai_gateway.endpoint_id,
+                 COALESCE(u.sku_name, ''), COALESCE(u.identity_metadata.run_by, 'unknown')
+    """)
+    print(f"  ✅ {len(gw_cost_rows)} gateway-attributed cost rows")
+except IncompleteBillingDownload:
+    # Partial/failed download must fail the task (see Query 5).
+    raise
+except Exception as exc:
+    # Missing v2 attribution fields on this account → degrade to empty (see Query 5).
+    gw_cost_rows = []
+    print(f"  ⚠️  gateway cost query unavailable (ai_gateway attribution not present?): {exc}")
+
+# COMMAND ----------
+
+# MAGIC %md
 # MAGIC ## Write to Delta (overwrite — Delta is the canonical source)
 
 # COMMAND ----------
@@ -641,6 +705,17 @@ if user_cost_rows:
 else:
     spark.createDataFrame([], USER_COST_SCHEMA).write.mode("overwrite").saveAsTable(USER_COST_TABLE)
 print(f"✅ Wrote {len(user_cost_rows)} rows to {USER_COST_TABLE}")
+
+# Gateway-attributed cost
+if gw_cost_rows:
+    rows = [(r.get("usage_date",""), r.get("workspace_id",""), r.get("endpoint_id","") or "",
+             r.get("sku_name","") or "", r.get("run_by","unknown") or "unknown",
+             _dec(r.get("total_dbus"), 4), _dec(r.get("total_cost_usd"), 4), now)
+            for r in gw_cost_rows]
+    spark.createDataFrame(rows, GATEWAY_COST_SCHEMA).write.mode("overwrite").saveAsTable(GATEWAY_COST_TABLE)
+else:
+    spark.createDataFrame([], GATEWAY_COST_SCHEMA).write.mode("overwrite").saveAsTable(GATEWAY_COST_TABLE)
+print(f"✅ Wrote {len(gw_cost_rows)} rows to {GATEWAY_COST_TABLE}")
 
 # COMMAND ----------
 
@@ -753,6 +828,7 @@ result = {
     "product_rows": len(product_rows),
     "user_endpoint_rows": len(user_ep_rows),
     "user_cost_rows": len(user_cost_rows),
+    "gateway_cost_rows": len(gw_cost_rows),
     "tag_cost_rows": len(tag_cost_rows),
     "ext_spend_rows": len(ext_spend_rows),
     "retention_days": RETENTION_DAYS,
