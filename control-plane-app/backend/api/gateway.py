@@ -478,3 +478,31 @@ def model_performance(user: UserInfo = Depends(get_current_user)):
 def skills(user: UserInfo = Depends(get_current_user)):
     """Skill loads / adoption from audit (30d)."""
     return gateway_insights_service.get_skills(allowed_workspace_ids=get_allowed_workspace_ids(user))
+
+
+
+@router.get("/legacy-traffic")
+def legacy_traffic(user: UserInfo = Depends(get_current_user)):
+    """Serving endpoints still receiving traffic outside Unity Gateway (30d, from
+    legacy_endpoint_traffic). Workspace-scoped: scoped callers see only their
+    workspaces. Feeds the Legacy tab's migration-readiness panel."""
+    return gateway_insights_service.get_legacy_traffic(allowed_workspace_ids=get_allowed_workspace_ids(user))
+
+
+@router.get("/token-efficiency")
+def token_efficiency(
+    coding_agent: Optional[str] = Query(None, description="narrow to one coding harness, e.g. claude-code"),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Per-model reasoning / cache / tokens-per-request mix (30d, uag_token_efficiency).
+    Account-wide: restricted for scoped callers."""
+    return gateway_insights_service.get_token_efficiency(
+        coding_agent or None, allowed_workspace_ids=get_allowed_workspace_ids(user))
+
+
+@router.get("/request-tag-coverage")
+def request_tag_coverage(user: UserInfo = Depends(get_current_user)):
+    """Share of requests carrying request tags, per service and by tag key (30d).
+    Account-wide: restricted for scoped callers."""
+    return gateway_insights_service.get_request_tag_coverage(
+        allowed_workspace_ids=get_allowed_workspace_ids(user))

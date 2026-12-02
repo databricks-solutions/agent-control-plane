@@ -35,15 +35,18 @@ class RevokeRequest(BaseModel):
 
 @router.get("/permissions")
 def list_permissions(
-    resource_type: str = Query(..., description="serving_endpoint, function, table, schema, catalog"),
-    resource_name: str = Query(..., description="Endpoint name or full UC name"),
+    resource_type: str = Query(
+        ..., description="model_service, mcp_service, model_provider_service (Unity Gateway), "
+                         "function, table, schema, catalog, or serving_endpoint (legacy)"),
+    resource_name: str = Query(..., description="UC full name, or endpoint name for serving_endpoint"),
     user: UserInfo = Depends(get_current_user),
 ) -> List[Dict[str, Any]]:
-    """Get permissions on a specific resource."""
+    """Get permissions on a specific resource. UC kinds are read as the caller."""
     from backend.utils.access_scope import sees_deploy_workspace
     if not sees_deploy_workspace(get_allowed_workspace_ids(user)):
         return []
-    return get_resource_permissions(resource_type, resource_name)
+    token = "" if _is_sp_fallback(user) else (user.token or "")
+    return get_resource_permissions(resource_type, resource_name, user_token=token)
 
 
 def _as_user(resource_type: str, user: UserInfo) -> Optional[str]:

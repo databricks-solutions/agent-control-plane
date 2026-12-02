@@ -425,12 +425,30 @@ def get_uc_model_name(endpoint_name: str) -> str:
 def get_resource_permissions(
     resource_type: str,
     resource_name: str,
+    user_token: str = "",
 ) -> List[Dict[str, Any]]:
-    """Get permissions on a resource (serving endpoint or UC securable)."""
+    """Get permissions on a resource: a Unity Gateway service (model / MCP / provider),
+    a UC securable, or (legacy) a serving endpoint.
+
+    UC kinds are read through ``grants_service`` with the caller's token when given
+    (the same path that changes them), so the list matches what can be edited.
+    """
+    from backend.services import grants_service
+    if resource_type in grants_service.UC_KINDS:
+        body = grants_service.get_grants(resource_type, resource_name, user_token)
+        return [
+            {
+                "principal": g.get("principal", ""),
+                "principal_type": _classify_principal_type(g.get("principal", "")),
+                "permission": str(priv),
+                "inherited": False,
+            }
+            for g in body.get("grants") or []
+            for priv in g.get("privileges") or []
+        ]
     if resource_type == "serving_endpoint":
         return _list_serving_endpoint_permissions(resource_name)
-    else:
-        return _list_uc_grants(resource_type, resource_name)
+    return _list_uc_grants(resource_type, resource_name)
 
 
 def grant_permission(
@@ -463,145 +481,135 @@ def revoke_permission(
         return _revoke_uc(resource_type, resource_name, principal, privileges)
 
 
-def get_all_principals(days: int = 30) -> List[Dict[str, Any]]:
-    """Aggregate all principals that have access to AI resources.
 
-    Combines three sources:
-      1. Serving endpoint permissions (current workspace, Permissions API)
-      2. UC grants on system.ai (current workspace)
-      3. Distinct requesters from system.serving.endpoint_usage (account-wide)
+# Unity Gateway services whose UC grants are scanned for the RBAC matrix (busiest first).
+_PRINCIPAL_SERVICE_LIMIT = 50
+_UG_KIND_BY_SERVICE_TYPE = {
+    "MODEL_SERVICE": "model_service",
+    "MCP_SERVICE": "mcp_service",
+    "MODEL_PROVIDER_SERVICE": "model_provider_service",
+}
 
-    The ``days`` parameter controls the lookback window for the system table
-    query (source 3), which is the primary source for cross-workspace principals.
+
+def _ug_service_targets(limit: int = _PRINCIPAL_SERVICE_LIMIT) -> List[Tuple[str, str]]:
+    """(full_name, grants kind) for model / MCP / provider services, busiest first.
+
+    Read from ``gateway_services_inventory`` (every UC service) ordered by
+    ``uag_service_usage`` traffic. Empty when the tables aren't synced yet.
     """
-    w = _get_workspace_client()
+    from backend.database import execute_query
+    try:
+        rows = execute_query(
+            """SELECT i.full_name, i.service_type FROM gateway_services_inventory i
+               LEFT JOIN uag_service_usage u ON u.service_name = i.full_name
+               WHERE i.service_type IN ('MODEL_SERVICE', 'MCP_SERVICE', 'MODEL_PROVIDER_SERVICE')
+               ORDER BY COALESCE(u.request_count, 0) DESC, i.full_name
+               LIMIT %s""",
+            (limit,),
+        )
+    except Exception as exc:
+        logger.warning("Unity Gateway service list unavailable for principals: %s", exc)
+        return []
+    return [
+        (r["full_name"], _UG_KIND_BY_SERVICE_TYPE[r["service_type"]])
+        for r in rows
+        if r.get("full_name") and r.get("service_type") in _UG_KIND_BY_SERVICE_TYPE
+    ]
+
+
+def _ug_requesters(days: int) -> List[Dict[str, Any]]:
+    """Distinct requesters of Unity Gateway traffic (``system.ai_gateway.usage``,
+    gateway-routed only), with how many services they used. Live system-table read
+    (the Lakebase usage tables carry no per-requester column); [] on failure."""
+    from backend.services.gateway_service import _execute_system_sql
+    try:
+        return _execute_system_sql(f"""
+            SELECT requester,
+                   COUNT(DISTINCT service_name) AS services_used,
+                   COUNT(*) AS request_count,
+                   MAX(event_time) AS last_active
+            FROM system.ai_gateway.usage
+            WHERE event_time >= date_sub(current_date(), {int(days)})
+              AND requester IS NOT NULL
+              AND service_name IS NOT NULL AND service_name != ''
+            GROUP BY requester
+        """)
+    except Exception as exc:
+        logger.warning("Could not query system.ai_gateway.usage for principals: %s", exc)
+        return []
+
+
+# get_all_principals fans out to one SHOW GRANTS per service plus a live system-table
+# scan, and two pages call it — cache the result briefly and read grants in parallel.
+_ALL_PRINCIPALS_TTL_S = 600
+_ALL_PRINCIPALS_WORKERS = 8
+_all_principals_cache: Dict[int, Tuple[float, List[Dict[str, Any]]]] = {}
+
+
+def get_all_principals(days: int = 30) -> List[Dict[str, Any]]:
+    """Principals with access to, or usage of, Unity Gateway resources (cached ~10 min).
+
+    Combines two sources (both v3; legacy serving-endpoint ACLs are shown on the
+    Agent Permissions card and the Legacy tab, not here):
+      1. UC grants on Unity Gateway services (model / MCP / provider), read as the
+         app SP through ``grants_service`` for the busiest services.
+      2. Distinct requesters of gateway-routed traffic over ``days`` (live
+         ``system.ai_gateway.usage``), account-wide across workspaces.
+    """
+    cached = _all_principals_cache.get(days)
+    if cached and time.time() - cached[0] < _ALL_PRINCIPALS_TTL_S:
+        return cached[1]
+    from concurrent.futures import ThreadPoolExecutor
+    from backend.services import grants_service
     principals: Dict[str, Dict[str, Any]] = {}
 
-    # 1. Scan serving endpoint permissions (current workspace)
-    if w:
+    def _entry(name: str) -> Dict[str, Any]:
+        return principals.setdefault(name, {
+            "principal": name,
+            "principal_type": _classify_principal_type(name),
+            "resources": [],
+        })
+
+    # 1. UC grants on Unity Gateway services (read concurrently; each is a SQL statement).
+    def _read(target: Tuple[str, str]) -> Tuple[str, str, Dict[str, Any]]:
+        full_name, kind = target
         try:
-            for ep in w.serving_endpoints.list():
-                ep_name = ep.name or ""
-                # FMAPI / system endpoints (e.g. databricks-*) have no ID and
-                # don't support the permissions API — skip them.
-                if not ep.id:
-                    continue
-                try:
-                    perms = _list_serving_endpoint_permissions(ep_name)
-                    for p in perms:
-                        name = p.get("principal", "")
-                        if not name:
-                            continue
-                        if name not in principals:
-                            principals[name] = {
-                                "principal": name,
-                                "principal_type": p.get("principal_type", ""),
-                                "resources": [],
-                            }
-                        principals[name]["resources"].append({
-                            "resource_type": "serving_endpoint",
-                            "resource_name": ep_name,
-                            "permission": p.get("permission", ""),
-                        })
-                except Exception:
-                    pass
+            return full_name, kind, grants_service.get_grants(kind, full_name, "")
         except Exception as exc:
-            logger.warning("Could not scan endpoint permissions: %s", exc)
+            logger.warning("Could not read grants for %s %s: %s", kind, full_name, exc)
+            return full_name, kind, {}
 
-    # 2. Scan FMAPI UC grants (registered models under system.ai)
-    if w:
-        try:
-            from backend.services import gateway_service
-
-            all_eps = gateway_service.get_all_endpoints()
-            for ep in all_eps:
-                ep_name = ep.get("name", "")
-                if not ep_name.startswith("databricks-"):
-                    continue
-                try:
-                    uc_model_name = get_uc_model_name(ep_name)
-                    grants = _list_uc_grants("function", uc_model_name)
-                    for g in grants:
-                        name = g.get("principal", "")
-                        if not name:
-                            continue
-                        if name not in principals:
-                            principals[name] = {
-                                "principal": name,
-                                "principal_type": _classify_principal_type(name),
-                                "resources": [],
-                            }
-                        principals[name]["resources"].append({
-                            "resource_type": "function",
-                            "resource_name": uc_model_name,
-                            "permission": g.get("privilege", ""),
-                        })
-                except Exception:
-                    pass
-
-            # Also scan schema-level grants on system.ai
-            try:
-                schema_grants = _list_uc_grants("schema", "system.ai")
-                for g in schema_grants:
-                    name = g.get("principal", "")
-                    if not name:
-                        continue
-                    if name not in principals:
-                        principals[name] = {
-                            "principal": name,
-                            "principal_type": _classify_principal_type(name),
-                            "resources": [],
-                        }
-                    principals[name]["resources"].append({
-                        "resource_type": "schema",
-                        "resource_name": "system.ai",
-                        "permission": g.get("privilege", ""),
-                    })
-            except Exception:
-                pass
-        except Exception as exc:
-            logger.warning("Could not scan FMAPI UC grants: %s", exc)
-
-    # 3. Account-wide principals from system.serving.endpoint_usage
-    #    This surfaces every user who has actually called any serving endpoint
-    #    across all workspaces — the most reliable cross-workspace signal.
-    try:
-        from backend.services.gateway_service import _execute_system_sql
-
-        rows = _execute_system_sql(f"""
-            SELECT
-                u.requester,
-                COUNT(DISTINCT se.endpoint_name) AS endpoints_used,
-                COUNT(*) AS request_count,
-                MAX(u.request_time) AS last_active
-            FROM system.serving.endpoint_usage u
-            JOIN system.serving.served_entities se
-                ON u.served_entity_id = se.served_entity_id
-            WHERE u.request_time >= date_sub(current_date(), {int(days)})
-              AND u.requester IS NOT NULL
-            GROUP BY u.requester
-        """)
-        for r in rows:
-            name = r.get("requester", "")
+    targets = _ug_service_targets()
+    with ThreadPoolExecutor(max_workers=_ALL_PRINCIPALS_WORKERS) as pool:
+        results = list(pool.map(_read, targets)) if targets else []
+    for full_name, kind, body in results:
+        for g in body.get("grants") or []:
+            name = g.get("principal") or ""
             if not name:
                 continue
-            endpoints_used = int(r.get("endpoints_used") or 0)
-            request_count = int(r.get("request_count") or 0)
-            if name not in principals:
-                principals[name] = {
-                    "principal": name,
-                    "principal_type": _classify_principal_type(name),
-                    "resources": [],
-                }
-            # Add a summary resource entry for cross-workspace usage
-            principals[name]["resources"].append({
-                "resource_type": "usage",
-                "resource_name": f"{endpoints_used} endpoint(s)",
-                "permission": f"{request_count} requests",
-            })
-            principals[name]["last_active"] = r.get("last_active", "")
-            principals[name]["request_count"] = request_count
-    except Exception as exc:
-        logger.warning("Could not query system.serving.endpoint_usage for principals: %s", exc)
+            for priv in g.get("privileges") or []:
+                _entry(name)["resources"].append({
+                    "resource_type": kind,
+                    "resource_name": full_name,
+                    "permission": str(priv),
+                })
 
-    return list(principals.values())
+    # 2. Requesters of gateway-routed traffic.
+    for r in _ug_requesters(days):
+        name = r.get("requester", "")
+        if not name:
+            continue
+        services_used = int(r.get("services_used") or 0)
+        request_count = int(r.get("request_count") or 0)
+        entry = _entry(name)
+        entry["resources"].append({
+            "resource_type": "usage",
+            "resource_name": f"{services_used} service(s)",
+            "permission": f"{request_count} requests",
+        })
+        entry["last_active"] = r.get("last_active", "")
+        entry["request_count"] = request_count
+
+    out = list(principals.values())
+    _all_principals_cache[days] = (time.time(), out)
+    return out

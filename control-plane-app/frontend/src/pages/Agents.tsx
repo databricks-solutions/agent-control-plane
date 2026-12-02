@@ -26,7 +26,6 @@ import { TablePagination } from '@/components/TablePagination'
 import { LineChart } from '@/components/charts/LineChart'
 import { BarChart } from '@/components/charts/BarChart'
 import { DB_CHART } from '@/lib/brand'
-import OperationsRTPage from './OperationsRT'
 import { RefreshButton } from '@/components/RefreshButton'
 import {
   Bot,
@@ -40,8 +39,6 @@ import {
   Search,
   Sparkles,
   Brain,
-  Activity,
-  LayoutDashboard,
   Network,
 
   Pin,
@@ -50,21 +47,12 @@ import {
   ScanText,
 } from 'lucide-react'
 
-/* ── tabs ─────────────────────────────────────────────────────── */
-
-const TABS = [
-  { key: 'overview',      label: 'Overview',   icon: LayoutDashboard },
-  { key: 'operations',    label: 'Model Usage', icon: Activity },
-  { key: 'operations_rt', label: 'Operations', icon: Server },
-] as const
-
-type TabKey = (typeof TABS)[number]['key']
-
 /* ── main page ───────────────────────────────────────────────── */
 
-export default function AgentsPage() {
-  const [tab, setTab] = useState<TabKey>('overview')
+// Model Usage and Operations are per-serving-endpoint views, so they now live under
+// Unity Gateway › Legacy AI Gateway (see OperationsTab below, exported for that page).
 
+export default function AgentsPage() {
   return (
     <div className="space-y-6">
       {/* Header */}
@@ -75,28 +63,7 @@ export default function AgentsPage() {
         </p>
       </div>
 
-      {/* Tab bar */}
-      <div className="border-b dark:border-gray-700 flex gap-1 overflow-x-auto">
-        {TABS.map(({ key, label, icon: Icon }) => (
-          <button
-            key={key}
-            onClick={() => setTab(key)}
-            className={`flex items-center gap-2 px-4 py-2.5 text-sm font-medium border-b-2 transition-colors whitespace-nowrap ${
-              tab === key
-                ? 'border-red-500 text-red-600 dark:text-red-400'
-                : 'border-transparent text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-300'
-            }`}
-          >
-            <Icon className="w-4 h-4" />
-            {label}
-          </button>
-        ))}
-      </div>
-
-      {/* Tab content */}
-      {tab === 'overview' && <OverviewTab />}
-      {tab === 'operations' && <OperationsTab />}
-      {tab === 'operations_rt' && <OperationsRTPage />}
+      <OverviewTab />
     </div>
   )
 }
@@ -117,6 +84,16 @@ function resolveAgentType(agent: any): string {
   if (ep.startsWith('mas')) return 'multi_agent_supervisor'
   if (ep.startsWith('ka')) return 'knowledge_assistant'
   return agent.type || 'unknown'
+}
+
+/** Agent types backed by a Model Serving endpoint (custom endpoints and Agent Bricks
+ *  KA / MAS / IE / Custom LLM). Apps, Genie spaces and external agents are not. Their
+ *  usage is per serving endpoint, so it's labeled legacy and lives under Legacy AI Gateway. */
+const MODEL_SERVING_TYPES = new Set([
+  'custom_agent', 'custom_llm', 'information_extraction', 'knowledge_assistant', 'multi_agent_supervisor',
+])
+export function isModelServingAgent(agent: any): boolean {
+  return MODEL_SERVING_TYPES.has(agent?.type) && !!agent?.endpoint_name
 }
 
 function OverviewTab() {
@@ -479,6 +456,15 @@ function OverviewTab() {
                     <Badge variant="default" className="text-xs">
                       {getPlatformLabel(agent.type || '')}
                     </Badge>
+                    {isModelServingAgent(agent) && (
+                      <Badge
+                        variant="warning"
+                        className="text-[10px]"
+                        title="Served from a Model Serving endpoint, not Unity Gateway. Its usage is under Unity Gateway › Legacy AI Gateway."
+                      >
+                        Model Serving (legacy)
+                      </Badge>
+                    )}
                     {agent.type === 'genie_space' && agent.config?.conversation_count > 0 && (
                       <Badge variant="info" className="text-[10px]">
                         {agent.config.conversation_count} chats · {agent.config.unique_users} users
@@ -693,7 +679,7 @@ function fmtNum(v: number): string {
   return String(Math.round(v))
 }
 
-function OperationsTab() {
+export function OperationsTab() {
   const [days, setDays] = useState(7)
   const [opsPage, setOpsPage] = useState(0)
   const [opsPageSize, setOpsPageSize] = useState(10)
