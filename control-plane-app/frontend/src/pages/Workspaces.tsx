@@ -4,6 +4,7 @@ import { useQueryClient, useIsFetching } from '@tanstack/react-query'
 import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
 import {
   useWorkspacesPageData,
+  useWorkspaceCostTrend,
   useWorkspaceDirectory,
   useBillingCacheStatus,
   useCurrentUser,
@@ -20,6 +21,7 @@ import {
   type WorkspacePageData,
 } from '@/api/hooks'
 import { RefreshButton } from '@/components/RefreshButton'
+import { WorkspaceTrendChart } from '@/components/WorkspaceTrendChart'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { KpiCard } from '@/components/KpiCard'
@@ -116,6 +118,8 @@ export default function WorkspacesPage() {
 
   const queryClient = useQueryClient()
   const { data: pageData, isLoading } = useWorkspacesPageData(days)
+  const [trendWs, setTrendWs] = useState<string[]>([])
+  const { data: pickedTrend } = useWorkspaceCostTrend(days, trendWs)
   const { data: billingCacheStatus } = useBillingCacheStatus()
   const isFetchingWorkspaces = useIsFetching({ queryKey: ['workspaces'] }) > 0
 
@@ -176,22 +180,15 @@ export default function WorkspacesPage() {
   }, [selectedWs, pageData])
 
   /* ── cost trend chart data ─────────────────────────── */
-
-  const trendChartData = useMemo(() => {
-    if (!pageData?.cost_trend?.length) return []
-    const grouped: Record<string, Record<string, number>> = {}
-    for (const r of pageData.cost_trend) {
-      if (!grouped[r.day]) grouped[r.day] = { day: 0 as any }
-      ;(grouped[r.day] as any).day = r.day
-      grouped[r.day][r.workspace_id] = Number(r.cost || 0)
-    }
-    return Object.values(grouped)
-  }, [pageData?.cost_trend])
-
-  const trendWsIds = useMemo(() => {
-    if (!pageData?.cost_trend?.length) return []
-    return [...new Set(pageData.cost_trend.map((r) => r.workspace_id))]
-  }, [pageData?.cost_trend])
+  // [] = the page's default (top 5 by model spend); otherwise the user's picks.
+  const trendPoints = useMemo(() => {
+    const rows = trendWs.length ? (pickedTrend ?? []) : (pageData?.cost_trend ?? [])
+    return rows.map((r) => ({ date: String(r.day), workspace_id: String(r.workspace_id), cost: Number(r.cost || 0) }))
+  }, [trendWs, pickedTrend, pageData?.cost_trend])
+  const trendCandidates = useMemo(
+    () => (pageData?.workspace_summaries ?? []).map((w) => ({ workspace_id: w.workspace_id, total: Number(w.gateway_cost || 0) })),
+    [pageData?.workspace_summaries],
+  )
 
   /* ── loading state ─────────────────────────────────── */
 
@@ -296,53 +293,15 @@ export default function WorkspacesPage() {
       {/* Tab content */}
       {tab === 'overview' && (
         <div className="space-y-6">
-          {/* Cost Trend (multi-workspace line chart) */}
-          {trendChartData.length > 0 && (
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-sm font-medium dark:text-gray-300">
-                  Daily Model Spend via Unity Gateway — Top {trendWsIds.length} Workspaces
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <LazyChart height={300}>
-                <ResponsiveContainer width="100%" height={300}>
-                  <RechartsLineChart data={trendChartData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke={DB_GRID} />
-                    <XAxis
-                      dataKey="day"
-                      tick={{ fontSize: 11, fill: DB_AXIS_TEXT }}
-                      tickFormatter={(v: string) => v.slice(5)}
-                    />
-                    <YAxis tick={{ fontSize: 11, fill: DB_AXIS_TEXT }} tickFormatter={(v: number) => fmtCost(v)} />
-                    <Tooltip
-                      contentStyle={{
-                        borderRadius: 8,
-                        border: `1px solid ${DB_GRID}`,
-                        fontSize: 13,
-                        backgroundColor: 'var(--tooltip-bg, #fff)',
-                        color: 'var(--tooltip-text, #1f2937)',
-                      }}
-                      formatter={(value: number) => fmtCost(value)}
-                    />
-                    <Legend wrapperStyle={{ fontSize: 12 }} />
-                    {trendWsIds.map((wsId, i) => (
-                      <Line
-                        key={wsId}
-                        type="monotone"
-                        dataKey={wsId}
-                        stroke={DB_COLORS[i % DB_COLORS.length]}
-                        strokeWidth={2}
-                        dot={false}
-                        name={wsDir?.[wsId]?.name || `WS ${shortWs(wsId)}`}
-                      />
-                    ))}
-                  </RechartsLineChart>
-                </ResponsiveContainer>
-                </LazyChart>
-              </CardContent>
-            </Card>
-          )}
+          {/* Cost trend per workspace — pick which workspaces to plot (default: top 5) */}
+          <WorkspaceTrendChart
+            title="Daily Model Spend via Unity Gateway by Workspace"
+            points={trendPoints}
+            candidates={trendCandidates}
+            selected={trendWs}
+            onSelect={setTrendWs}
+            wsDir={wsDir}
+          />
 
           {/* Workspace table */}
           <Card>

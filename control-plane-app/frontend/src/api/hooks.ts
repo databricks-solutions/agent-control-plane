@@ -1940,31 +1940,40 @@ export function useLakebaseCostByType(days = 30) {
   })
 }
 
-export function useKBTopWorkspacesDaily(days = 30) {
+/** Daily cost per workspace for the chosen workspaces ([] = top 5 by cost). */
+export function useKBTopWorkspacesDaily(days = 30, workspaceIds: string[] = []) {
   return useQuery({
-    queryKey: ['vector-search', 'combined-top-ws-daily', days],
+    queryKey: ['vector-search', 'combined-top-ws-daily', days, workspaceIds.join(',')],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/combined/top-workspaces-daily', { params: { days } })
+      const params: Record<string, string | number> = { days }
+      if (workspaceIds.length) params.workspace_ids = workspaceIds.join(',')
+      const { data } = await apiClient.get('/vector-search/combined/top-workspaces-daily', { params })
       return Array.isArray(data) ? data : []
     },
   })
 }
 
-export function useVSTopWorkspacesDaily(days = 30) {
+/** Daily cost per workspace for the chosen workspaces ([] = top 5 by cost). */
+export function useVSTopWorkspacesDaily(days = 30, workspaceIds: string[] = []) {
   return useQuery({
-    queryKey: ['vector-search', 'vs-top-ws-daily', days],
+    queryKey: ['vector-search', 'vs-top-ws-daily', days, workspaceIds.join(',')],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/cost/top-workspaces-daily', { params: { days } })
+      const params: Record<string, string | number> = { days }
+      if (workspaceIds.length) params.workspace_ids = workspaceIds.join(',')
+      const { data } = await apiClient.get('/vector-search/cost/top-workspaces-daily', { params })
       return Array.isArray(data) ? data : []
     },
   })
 }
 
-export function useLBTopWorkspacesDaily(days = 30) {
+/** Daily cost per workspace for the chosen workspaces ([] = top 5 by cost). */
+export function useLBTopWorkspacesDaily(days = 30, workspaceIds: string[] = []) {
   return useQuery({
-    queryKey: ['vector-search', 'lb-top-ws-daily', days],
+    queryKey: ['vector-search', 'lb-top-ws-daily', days, workspaceIds.join(',')],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/lakebase/cost/top-workspaces-daily', { params: { days } })
+      const params: Record<string, string | number> = { days }
+      if (workspaceIds.length) params.workspace_ids = workspaceIds.join(',')
+      const { data } = await apiClient.get('/vector-search/lakebase/cost/top-workspaces-daily', { params })
       return Array.isArray(data) ? data : []
     },
   })
@@ -2365,5 +2374,17 @@ export function useRequestTagCoverage() {
     queryKey: ['gateway', 'request-tag-coverage'],
     queryFn: async () => (await apiClient.get('/gateway/request-tag-coverage')).data as RequestTagCoverageResponse,
     staleTime: GW_STALE,
+  })
+}
+
+/** Daily model spend via Unity Gateway for workspaces the user picked (Workspaces page). */
+export function useWorkspaceCostTrend(days = 30, workspaceIds: string[] = []) {
+  return useQuery({
+    queryKey: ['workspaces', 'cost-trend', days, workspaceIds.join(',')],
+    enabled: workspaceIds.length > 0,
+    queryFn: async () => {
+      const { data } = await apiClient.get('/workspaces/cost-trend', { params: { days, workspace_ids: workspaceIds.join(',') } })
+      return (Array.isArray(data) ? data : []) as Array<{ day: string; workspace_id: string; cost: number }>
+    },
   })
 }

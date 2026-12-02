@@ -68,6 +68,11 @@ interface WorkspaceSelectProps {
  * panel open; the "All Workspaces" row clears the selection (= all); Enter toggles
  * the first match. `values` is the selected id list ([] = all) via `onChangeMulti`.
  */
+/** Widest the panel gets (matches max-w below), used to decide which way it opens. */
+const PANEL_MAX_WIDTH = 360
+/** Most rows rendered at once; the search box reaches the rest. */
+const MAX_ROWS = 300
+
 export function WorkspaceSelect({
   value,
   onChange,
@@ -83,6 +88,7 @@ export function WorkspaceSelect({
   showIcon = true,
 }: WorkspaceSelectProps) {
   const [isOpen, setIsOpen] = useState(false)
+  const [alignRight, setAlignRight] = useState(false)
   const [query, setQuery] = useState('')
   const containerRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
@@ -102,12 +108,22 @@ export function WorkspaceSelect({
     )
   }, [everything, query])
 
+
   // Whether a given option row shows as selected (the "All" row is selected when
   // nothing else is, in both modes).
   const isSelected = (v: string): boolean => {
     if (multiple) return v === allValue ? selectedSet.size === 0 : selectedSet.has(v)
     return v === value
   }
+
+  // Rendering thousands of rows makes the panel slow to open; search still covers all
+  // of them. Selected rows beyond the cap stay visible so they can be unticked.
+  const visible = useMemo(() => {
+    if (filtered.length <= MAX_ROWS) return filtered
+    return [...filtered.slice(0, MAX_ROWS), ...filtered.slice(MAX_ROWS).filter((o) => isSelected(o.value))]
+    // isSelected reads selectedSet / value.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filtered, selectedSet, value])
 
   const triggerLabel = (): string => {
     if (multiple) {
@@ -170,7 +186,14 @@ export function WorkspaceSelect({
         data-testid="workspace-select"
         data-value={multiple ? (values || []).join(',') : (value ?? '')}
         disabled={disabled}
-        onClick={() => setIsOpen((o) => !o)}
+        onClick={() => {
+          // Open toward the left when the panel would run past the window's right
+          // edge (e.g. a picker at the right of a card header) — otherwise the page
+          // grows a horizontal scrollbar.
+          const rect = containerRef.current?.getBoundingClientRect()
+          if (rect) setAlignRight(rect.left + PANEL_MAX_WIDTH > window.innerWidth - 8)
+          setIsOpen((o) => !o)
+        }}
         className={`flex items-center gap-2 ${className} ${disabled ? 'opacity-60 cursor-not-allowed' : 'cursor-pointer'}`}
       >
         {showIcon && <Globe className="w-4 h-4 text-gray-400 dark:text-gray-500 flex-shrink-0" />}
@@ -179,7 +202,7 @@ export function WorkspaceSelect({
       </button>
 
       {isOpen && (
-        <div className="absolute z-50 mt-1 min-w-full w-max max-w-[min(90vw,360px)] bg-white dark:bg-gray-800 border dark:border-gray-600 rounded-lg shadow-lg">
+        <div className={`absolute z-50 mt-1 ${alignRight ? 'right-0' : 'left-0'} min-w-full w-max max-w-[min(90vw,360px)] bg-white dark:bg-gray-800 border dark:border-gray-600 rounded-lg shadow-lg`}>
           <div className="p-2 border-b dark:border-gray-700">
             <div className="relative">
               <Search className="w-3.5 h-3.5 text-gray-400 absolute left-2 top-1/2 -translate-y-1/2" />
@@ -206,7 +229,7 @@ export function WorkspaceSelect({
             {filtered.length === 0 ? (
               <div className="px-3 py-2 text-xs text-gray-400">No matching workspace</div>
             ) : (
-              filtered.map((o) => {
+              visible.map((o) => {
                 const sel = isSelected(o.value)
                 return (
                   <button
@@ -234,6 +257,11 @@ export function WorkspaceSelect({
                   </button>
                 )
               })
+            )}
+            {filtered.length > visible.length && (
+              <div className="px-3 py-1.5 text-[11px] text-gray-400 dark:text-gray-500">
+                Showing {MAX_ROWS.toLocaleString()} of {filtered.length.toLocaleString()} — type to narrow the list.
+              </div>
             )}
           </div>
         </div>

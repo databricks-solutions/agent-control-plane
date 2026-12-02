@@ -10,6 +10,7 @@ All reads hit Lakebase (fast) rather than system tables.
 """
 from __future__ import annotations
 
+import logging
 from typing import Any, Dict, List, Optional
 
 from backend.database import DatabasePool
@@ -18,6 +19,8 @@ from backend.services.billing_service import (
     maybe_refresh_async,
     savepoint_query,
 )
+
+logger = logging.getLogger(__name__)
 
 
 # =====================================================================
@@ -307,3 +310,34 @@ def get_workspaces_page_data(
         "products_by_workspace": products_by_ws,
         "all_agents": all_agents,
     }
+
+
+# Most workspaces the daily model-spend chart plots at once (readability).
+_MAX_TREND_WORKSPACES = 20
+
+
+def get_workspace_cost_trend(
+    days: int, workspace_ids: List[str], allowed_workspace_ids: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Daily model spend via Unity Gateway for the workspaces the user picked to plot,
+    kept to their access scope. Same row shape as the page's ``cost_trend``."""
+    from backend.database import execute_query
+    chosen = [w for w in dict.fromkeys(str(x) for x in (workspace_ids or []) if x)
+              if allowed_workspace_ids is None or w in allowed_workspace_ids][:_MAX_TREND_WORKSPACES]
+    if not chosen:
+        return []
+    try:
+        return execute_query(
+            """SELECT usage_date::TEXT                  AS day,
+                      workspace_id,
+                      SUM(total_cost_usd)::NUMERIC(18,2) AS cost
+               FROM billing_gateway_cost_daily
+               WHERE usage_date >= CURRENT_DATE - %s
+                 AND workspace_id = ANY(%s)
+               GROUP BY usage_date, workspace_id
+               ORDER BY usage_date""",
+            (days, chosen),
+        )
+    except Exception as exc:
+        logger.warning("workspace cost trend unavailable: %s", exc)
+        return []

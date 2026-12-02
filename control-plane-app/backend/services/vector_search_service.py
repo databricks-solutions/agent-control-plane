@@ -551,27 +551,75 @@ def get_cost_trend_by_workload(days: int = 30, allowed_workspace_ids: Optional[L
     )
 
 
-def get_vs_top_workspaces_daily(
-    days: int = 30, limit: int = 5, allowed_workspace_ids: Optional[List[str]] = None,
+# Most workspaces a daily-cost chart plots at once (readability).
+_MAX_PLOTTED_WORKSPACES = 20
+
+
+def _workspaces_daily(
+    product_sql: str, days: int, limit: int,
+    allowed_workspace_ids: Optional[List[str]], workspace_ids: Optional[List[str]],
 ) -> List[Dict[str, Any]]:
-    """Daily VS cost for top N workspaces."""
+    """Daily cost per workspace for a chart: the caller's chosen ``workspace_ids``
+    (kept to their access scope), or the top ``limit`` by cost when none are given."""
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
         return []
+    params: Dict[str, Any] = {"days": days}
+    if workspace_ids:
+        chosen = [w for w in dict.fromkeys(str(x) for x in workspace_ids if x)
+                  if allowed_workspace_ids is None or w in allowed_workspace_ids][:_MAX_PLOTTED_WORKSPACES]
+        if not chosen:
+            return []
+        params["ws"] = chosen
+        return execute_query(
+            f"""SELECT CAST(usage_date AS TEXT) AS usage_date, workspace_id,
+                       SUM(total_cost_usd) AS total_cost_usd
+                FROM kb_billing_daily
+                WHERE {product_sql} usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s
+                  AND workspace_id = ANY(%(ws)s)
+                GROUP BY usage_date, workspace_id ORDER BY usage_date""",
+            params,
+        )
+    params.update({"limit": limit, "ws": allowed_workspace_ids})
     ws = _kb_ws_clause(allowed_workspace_ids)
     ws_b = _kb_ws_clause(allowed_workspace_ids, alias="b")
+    b_product = product_sql.replace("product", "b.product")
     return execute_query(
         f"""WITH top_ws AS (
               SELECT workspace_id FROM kb_billing_daily
-              WHERE product = 'VECTOR_SEARCH' AND usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
+              WHERE {product_sql} usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
               GROUP BY workspace_id ORDER BY SUM(total_cost_usd) DESC LIMIT %(limit)s
            )
            SELECT CAST(b.usage_date AS TEXT) AS usage_date, b.workspace_id,
                   SUM(b.total_cost_usd) AS total_cost_usd
            FROM kb_billing_daily b JOIN top_ws ON b.workspace_id = top_ws.workspace_id
-           WHERE b.product = 'VECTOR_SEARCH' AND b.usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws_b}
+           WHERE {b_product} b.usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws_b}
            GROUP BY b.usage_date, b.workspace_id ORDER BY b.usage_date""",
-        {"days": days, "limit": limit, "ws": allowed_workspace_ids},
+        params,
     )
+
+
+def get_vs_top_workspaces_daily(
+    days: int = 30, limit: int = 5, allowed_workspace_ids: Optional[List[str]] = None,
+    workspace_ids: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Daily Vector Search cost for the chosen workspaces (default: top N)."""
+    return _workspaces_daily("product = 'VECTOR_SEARCH' AND", days, limit, allowed_workspace_ids, workspace_ids)
+
+
+def get_lb_top_workspaces_daily(
+    days: int = 30, limit: int = 5, allowed_workspace_ids: Optional[List[str]] = None,
+    workspace_ids: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Daily Lakebase cost for the chosen workspaces (default: top N)."""
+    return _workspaces_daily("product IN ('LAKEBASE', 'DATABASE') AND", days, limit, allowed_workspace_ids, workspace_ids)
+
+
+def get_top_workspaces_daily_trend(
+    days: int = 30, limit: int = 5, allowed_workspace_ids: Optional[List[str]] = None,
+    workspace_ids: Optional[List[str]] = None,
+) -> List[Dict[str, Any]]:
+    """Daily combined (Vector Search + Lakebase) cost for the chosen workspaces (default: top N)."""
+    return _workspaces_daily("", days, limit, allowed_workspace_ids, workspace_ids)
 
 
 def get_cost_by_workload_type(days: int = 30, allowed_workspace_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
@@ -788,29 +836,6 @@ def get_lakebase_cost_by_workspace(days: int = 30, allowed_workspace_ids: Option
     )
 
 
-def get_lb_top_workspaces_daily(
-    days: int = 30, limit: int = 5, allowed_workspace_ids: Optional[List[str]] = None,
-) -> List[Dict[str, Any]]:
-    """Daily Lakebase cost for top N workspaces."""
-    if allowed_workspace_ids is not None and not allowed_workspace_ids:
-        return []
-    ws = _kb_ws_clause(allowed_workspace_ids)
-    ws_b = _kb_ws_clause(allowed_workspace_ids, alias="b")
-    return execute_query(
-        f"""WITH top_ws AS (
-              SELECT workspace_id FROM kb_billing_daily
-              WHERE product IN ('LAKEBASE', 'DATABASE') AND usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
-              GROUP BY workspace_id ORDER BY SUM(total_cost_usd) DESC LIMIT %(limit)s
-           )
-           SELECT CAST(b.usage_date AS TEXT) AS usage_date, b.workspace_id,
-                  SUM(b.total_cost_usd) AS total_cost_usd
-           FROM kb_billing_daily b JOIN top_ws ON b.workspace_id = top_ws.workspace_id
-           WHERE b.product IN ('LAKEBASE', 'DATABASE') AND b.usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws_b}
-           GROUP BY b.usage_date, b.workspace_id ORDER BY b.usage_date""",
-        {"days": days, "limit": limit, "ws": allowed_workspace_ids},
-    )
-
-
 def get_lakebase_cost_by_type(days: int = 30, allowed_workspace_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
     """Lakebase cost split: compute vs storage (from cache)."""
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
@@ -836,7 +861,7 @@ def get_combined_overview(days: int = 30, allowed_workspace_ids: Optional[List[s
 
 
 def get_combined_top_workspaces(
-    days: int = 30, limit: int = 20, allowed_workspace_ids: Optional[List[str]] = None,
+    days: int = 30, limit: int = 200, allowed_workspace_ids: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Top workspaces by combined VS + Lakebase spend."""
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
@@ -850,32 +875,6 @@ def get_combined_top_workspaces(
            FROM kb_billing_daily
            WHERE usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
            GROUP BY workspace_id ORDER BY total_cost DESC LIMIT %(limit)s""",
-        {"days": days, "limit": limit, "ws": allowed_workspace_ids},
-    )
-
-
-def get_top_workspaces_daily_trend(
-    days: int = 30, limit: int = 5, allowed_workspace_ids: Optional[List[str]] = None,
-) -> List[Dict[str, Any]]:
-    """Daily cost trend for the top N workspaces (for line chart)."""
-    if allowed_workspace_ids is not None and not allowed_workspace_ids:
-        return []
-    ws = _kb_ws_clause(allowed_workspace_ids)
-    ws_b = _kb_ws_clause(allowed_workspace_ids, alias="b")
-    return execute_query(
-        f"""WITH top_ws AS (
-              SELECT workspace_id FROM kb_billing_daily
-              WHERE usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
-              GROUP BY workspace_id ORDER BY SUM(total_cost_usd) DESC LIMIT %(limit)s
-           )
-           SELECT CAST(b.usage_date AS TEXT) AS usage_date,
-                  b.workspace_id,
-                  SUM(b.total_cost_usd) AS total_cost_usd
-           FROM kb_billing_daily b
-           JOIN top_ws ON b.workspace_id = top_ws.workspace_id
-           WHERE b.usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws_b}
-           GROUP BY b.usage_date, b.workspace_id
-           ORDER BY b.usage_date""",
         {"days": days, "limit": limit, "ws": allowed_workspace_ids},
     )
 
