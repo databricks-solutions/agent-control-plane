@@ -298,3 +298,229 @@ def get_skills(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, A
     users = _q("""SELECT user_name, COUNT(DISTINCT skill_name) AS skills, SUM(loads) AS loads, MAX(last_used) AS last_used
                   FROM uag_skill_users GROUP BY user_name ORDER BY loads DESC LIMIT 200""", {}, "skill users")
     return {"restricted": False, "skills": skills, "users": users}
+
+
+# ── Legacy migration readiness (serving traffic NOT routed via Unity Gateway) ─
+
+LEGACY_TRAFFIC_DAYS = 30  # the window workflow discover-legacy traffic keeps
+LEGACY_DOCS_URL = "https://docs.databricks.com/aws/en/ai-gateway/"
+_LEGACY_TOP_REQUESTERS = 3
+_LEGACY_ENDPOINT_ROWS = 200
+
+
+def _try(sql: str, params: Optional[dict] = None, label: str = "") -> Optional[List[Dict[str, Any]]]:
+    """Like ``_q`` but ``None`` when the query fails (table not synced yet), so callers
+    can tell "no rows" (a real empty result) from "unavailable" (show an explanation)."""
+    try:
+        return execute_query(sql, params or {})
+    except Exception as exc:
+        logger.warning("%s unavailable: %s", label or "gateway insights query", exc)
+        return None
+
+
+def get_legacy_traffic(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Serving endpoints still receiving traffic that bypasses Unity Gateway (30d).
+
+    Feeds the migration-readiness panel: "Enforce Unity Gateway" disables legacy
+    pay-per-token endpoints, so the callers listed here need to move first.
+    Workspace-scoped like the usage fact: a scoped caller sees only their workspaces'
+    endpoints, and an empty scope issues no query.
+    """
+    scoped = allowed_workspace_ids is not None
+    empty: Dict[str, Any] = {
+        "available": False, "scoped": scoped, "window_days": LEGACY_TRAFFIC_DAYS,
+        "totals": {"endpoints": 0, "requesters": 0, "requests": 0, "input_tokens": 0,
+                   "output_tokens": 0, "pay_per_token_endpoints": 0, "custom_endpoints": 0},
+        "endpoints": [], "note": None, "docs_url": LEGACY_DOCS_URL,
+    }
+    if scoped and not allowed_workspace_ids:
+        return {**empty, "available": True, "note": "No workspaces are in your access scope."}
+
+    where, params = "", {}
+    if scoped:
+        where = "WHERE workspace_id = ANY(%(ws)s)"
+        params["ws"] = list(allowed_workspace_ids)
+
+    per_endpoint = _try(f"""SELECT workspace_id, endpoint_name,
+                                   COUNT(DISTINCT requester) AS requesters,
+                                   SUM(request_count) AS request_count,
+                                   SUM(input_tokens) AS input_tokens,
+                                   SUM(output_tokens) AS output_tokens,
+                                   MAX(last_seen) AS last_seen,
+                                   BOOL_OR(is_pay_per_token) AS is_pay_per_token
+                            FROM legacy_endpoint_traffic {where}
+                            GROUP BY workspace_id, endpoint_name
+                            ORDER BY request_count DESC""", params, "legacy traffic endpoints")
+    if per_endpoint is None:
+        return {**empty, "note": "Legacy traffic table isn't synced yet. It fills in after the next "
+                                 "discovery run, and then this panel shows which callers still bypass Unity Gateway."}
+
+    requester_rows = _try(f"SELECT COUNT(DISTINCT requester) AS requesters FROM legacy_endpoint_traffic {where}",
+                          params, "legacy traffic requesters") or []
+    top_rows = _try(f"""SELECT workspace_id, endpoint_name, requester, request_count, last_seen FROM (
+                            SELECT workspace_id, endpoint_name, requester, request_count, last_seen,
+                                   ROW_NUMBER() OVER (PARTITION BY workspace_id, endpoint_name
+                                                      ORDER BY request_count DESC) AS rn
+                            FROM legacy_endpoint_traffic {where}) t
+                        WHERE rn <= {_LEGACY_TOP_REQUESTERS}""", params, "legacy top requesters") or []
+
+    tops: Dict[tuple, List[Dict[str, Any]]] = {}
+    for r in top_rows:
+        tops.setdefault((r.get("workspace_id"), r.get("endpoint_name")), []).append({
+            "requester": r.get("requester"),
+            "request_count": _int(r.get("request_count")),
+            "last_seen": str(r["last_seen"]) if r.get("last_seen") is not None else None,
+        })
+
+    endpoints = []
+    for r in per_endpoint:
+        key = (r.get("workspace_id"), r.get("endpoint_name"))
+        endpoints.append({
+            "workspace_id": r.get("workspace_id"),
+            "endpoint_name": r.get("endpoint_name"),
+            "is_pay_per_token": bool(r.get("is_pay_per_token")),
+            "requesters": _int(r.get("requesters")),
+            "request_count": _int(r.get("request_count")),
+            "input_tokens": _int(r.get("input_tokens")),
+            "output_tokens": _int(r.get("output_tokens")),
+            "last_seen": str(r["last_seen"]) if r.get("last_seen") is not None else None,
+            "top_requesters": tops.get(key, []),
+        })
+
+    pay = sum(1 for e in endpoints if e["is_pay_per_token"])
+    return {
+        "available": True,
+        "scoped": scoped,
+        "window_days": LEGACY_TRAFFIC_DAYS,
+        "totals": {
+            "endpoints": len(endpoints),
+            "requesters": _int(requester_rows[0].get("requesters")) if requester_rows else 0,
+            "requests": sum(e["request_count"] for e in endpoints),
+            "input_tokens": sum(e["input_tokens"] for e in endpoints),
+            "output_tokens": sum(e["output_tokens"] for e in endpoints),
+            "pay_per_token_endpoints": pay,
+            "custom_endpoints": len(endpoints) - pay,
+        },
+        "endpoints": endpoints[:_LEGACY_ENDPOINT_ROWS],
+        "note": None,
+        "docs_url": LEGACY_DOCS_URL,
+    }
+
+
+# ── Token efficiency (Performance tab) ───────────────────────────────────────
+
+def get_token_efficiency(coding_agent: Optional[str] = None,
+                         allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Per-model token mix over 30 days from ``uag_token_efficiency`` (non-MCP traffic):
+    reasoning share of output, cache-read share of input, cache-write tokens and tokens
+    per request. ``coding_agent`` narrows to one harness. Account-wide (no workspace
+    column), so suppressed for scoped callers."""
+    if allowed_workspace_ids is not None:
+        return {"restricted": True, "available": False, "coding_agent": coding_agent or None,
+                "coding_agents": [], "totals": {}, "models": []}
+
+    where, params = "", {}
+    if coding_agent:
+        where = "WHERE coding_agent = %(ca)s"
+        params["ca"] = coding_agent
+    rows = _try(f"""SELECT destination_model, SUM(requests) AS requests,
+                           SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+                           SUM(reasoning_tokens) AS reasoning_tokens,
+                           SUM(cache_read_tokens) AS cache_read_tokens,
+                           SUM(cache_creation_tokens) AS cache_creation_tokens
+                    FROM uag_token_efficiency {where}
+                    GROUP BY destination_model ORDER BY requests DESC LIMIT 200""",
+                params, "token efficiency")
+    agents = _try("""SELECT DISTINCT coding_agent FROM uag_token_efficiency
+                     WHERE coding_agent IS NOT NULL AND coding_agent <> '' ORDER BY coding_agent""",
+                  {}, "token efficiency agents") or []
+    if rows is None:
+        return {"restricted": False, "available": False, "coding_agent": coding_agent or None,
+                "coding_agents": [], "totals": {}, "models": []}
+
+    def _derive(r: Dict[str, Any], name_key: str, name: Any) -> Dict[str, Any]:
+        req = _int(r.get("requests"))
+        inp, out = _int(r.get("input_tokens")), _int(r.get("output_tokens"))
+        reas, cr, cw = _int(r.get("reasoning_tokens")), _int(r.get("cache_read_tokens")), _int(r.get("cache_creation_tokens"))
+        return {
+            name_key: name,
+            "requests": req,
+            "input_tokens": inp,
+            "output_tokens": out,
+            "reasoning_tokens": reas,
+            "cache_read_tokens": cr,
+            "cache_write_tokens": cw,
+            # reasoning tokens are billed inside output; cache reads are reported alongside input
+            "reasoning_share": round(reas * 100.0 / out, 1) if out else None,
+            "cache_read_share": round(cr * 100.0 / (inp + cr), 1) if (inp + cr) else None,
+            "tokens_per_request": round((inp + out) / req, 1) if req else None,
+        }
+
+    models = [_derive(r, "destination_model", r.get("destination_model") or "unknown") for r in rows]
+    totals_src = {k: sum(_int(r.get(k)) for r in rows) for k in
+                  ("requests", "input_tokens", "output_tokens", "reasoning_tokens",
+                   "cache_read_tokens", "cache_creation_tokens")}
+    totals = _derive({
+        "requests": totals_src["requests"], "input_tokens": totals_src["input_tokens"],
+        "output_tokens": totals_src["output_tokens"], "reasoning_tokens": totals_src["reasoning_tokens"],
+        "cache_read_tokens": totals_src["cache_read_tokens"],
+        "cache_creation_tokens": totals_src["cache_creation_tokens"],
+    }, "name", None)
+    totals.pop("name")
+    return {
+        "restricted": False,
+        "available": True,
+        "coding_agent": coding_agent or None,
+        "coding_agents": [str(r["coding_agent"]) for r in agents if r.get("coding_agent")],
+        "totals": totals,
+        "models": models,
+    }
+
+
+# ── Request-tag coverage (Usage tab) ─────────────────────────────────────────
+
+def get_request_tag_coverage(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Share of 30-day requests that carry request tags, per service (lowest first), and
+    the most common tag keys. Service policies can require request tags (Beta), so low
+    coverage flags services that would reject untagged calls. Account-wide: suppressed
+    for scoped callers."""
+    if allowed_workspace_ids is not None:
+        return {"restricted": True, "available": False,
+                "totals": {}, "services": [], "tag_keys": []}
+
+    cov = _try("""SELECT service_name, service_type, requests, tagged_requests
+                  FROM uag_request_tag_coverage""", {}, "request tag coverage")
+    keys = _try("""SELECT tag_key, requests, services FROM uag_request_tag_keys
+                   ORDER BY requests DESC LIMIT 50""", {}, "request tag keys") or []
+
+    services: List[Dict[str, Any]] = []
+    for r in cov or []:
+        req = _int(r.get("requests"))
+        if req <= 0:
+            continue
+        tagged = min(_int(r.get("tagged_requests")), req)
+        services.append({
+            "service_name": r.get("service_name"),
+            "service_type": r.get("service_type"),
+            "requests": req,
+            "tagged_requests": tagged,
+            "coverage_pct": round(tagged * 100.0 / req, 1),
+        })
+    services.sort(key=lambda s: (s["coverage_pct"], -s["requests"], s["service_name"] or ""))
+
+    total_req = sum(s["requests"] for s in services)
+    total_tagged = sum(s["tagged_requests"] for s in services)
+    return {
+        "restricted": False,
+        "available": cov is not None,
+        "totals": {
+            "requests": total_req,
+            "tagged_requests": total_tagged,
+            "coverage_pct": round(total_tagged * 100.0 / total_req, 1) if total_req else None,
+            "services": len(services),
+            "untagged_services": sum(1 for s in services if s["tagged_requests"] == 0),
+        },
+        "services": services,
+        "tag_keys": [{"tag_key": r.get("tag_key"), "requests": _int(r.get("requests")),
+                      "services": _int(r.get("services"))} for r in keys if r.get("tag_key")],
+    }

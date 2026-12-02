@@ -2247,3 +2247,118 @@ export async function genieGetQueryResult(
     return null
   }
 }
+
+
+// ── v3 agents / admin / gateway additions ──────────────────────
+
+// Serving traffic that bypasses Unity Gateway (legacy_endpoint_traffic, 30d).
+export interface LegacyTrafficRequester {
+  requester: string
+  request_count: number
+  last_seen: string | null
+}
+
+export interface LegacyTrafficEndpoint {
+  workspace_id: string
+  endpoint_name: string
+  is_pay_per_token: boolean
+  requesters: number
+  request_count: number
+  input_tokens: number
+  output_tokens: number
+  last_seen: string | null
+  top_requesters: LegacyTrafficRequester[]
+}
+
+export interface LegacyTrafficResponse {
+  available: boolean
+  scoped: boolean
+  window_days: number
+  note: string | null
+  docs_url: string
+  totals: {
+    endpoints: number
+    requesters: number
+    requests: number
+    input_tokens: number
+    output_tokens: number
+    pay_per_token_endpoints: number
+    custom_endpoints: number
+  }
+  endpoints: LegacyTrafficEndpoint[]
+}
+
+export function useLegacyTraffic() {
+  return useQuery({
+    queryKey: ['gateway', 'legacy-traffic'],
+    queryFn: async () => (await apiClient.get('/gateway/legacy-traffic')).data as LegacyTrafficResponse,
+    staleTime: GW_STALE,
+  })
+}
+
+// Per-model token mix (uag_token_efficiency, 30d, non-MCP).
+export interface TokenEfficiencyRow {
+  destination_model: string
+  requests: number
+  input_tokens: number
+  output_tokens: number
+  reasoning_tokens: number
+  cache_read_tokens: number
+  cache_write_tokens: number
+  reasoning_share: number | null
+  cache_read_share: number | null
+  tokens_per_request: number | null
+}
+
+export interface TokenEfficiencyResponse {
+  restricted: boolean
+  available: boolean
+  coding_agent: string | null
+  coding_agents: string[]
+  totals: Partial<TokenEfficiencyRow>
+  models: TokenEfficiencyRow[]
+}
+
+export function useTokenEfficiency(codingAgent = '') {
+  return useQuery({
+    queryKey: ['gateway', 'token-efficiency', codingAgent],
+    queryFn: async () => {
+      const { data } = await apiClient.get('/gateway/token-efficiency', {
+        params: codingAgent ? { coding_agent: codingAgent } : undefined,
+      })
+      return data as TokenEfficiencyResponse
+    },
+    staleTime: GW_STALE,
+  })
+}
+
+// Request-tag coverage (uag_request_tag_coverage + uag_request_tag_keys, 30d).
+export interface RequestTagServiceRow {
+  service_name: string
+  service_type: string | null
+  requests: number
+  tagged_requests: number
+  coverage_pct: number
+}
+
+export interface RequestTagCoverageResponse {
+  restricted: boolean
+  available: boolean
+  totals: {
+    requests?: number
+    tagged_requests?: number
+    coverage_pct?: number | null
+    services?: number
+    untagged_services?: number
+  }
+  services: RequestTagServiceRow[]
+  tag_keys: Array<{ tag_key: string; requests: number; services: number }>
+}
+
+export function useRequestTagCoverage() {
+  return useQuery({
+    queryKey: ['gateway', 'request-tag-coverage'],
+    queryFn: async () => (await apiClient.get('/gateway/request-tag-coverage')).data as RequestTagCoverageResponse,
+    staleTime: GW_STALE,
+  })
+}
