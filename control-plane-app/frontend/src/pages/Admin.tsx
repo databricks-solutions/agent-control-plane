@@ -6,10 +6,9 @@ import {
   useResourcePermissions,
   useGrantPermission,
   useRevokePermission,
-  useAllAgentsMerged,
   useUserAnalyticsPageData,
   useDiscoveryStatus,
-  useEndpointsWithPermissions,
+  useGatewayServices,
   useAgentsWithPermissions,
   useUpdateEndpointPermission,
   useRemoveEndpointPermission,
@@ -88,9 +87,8 @@ export default function AdminPage() {
 
   /* ── existing admin hooks ───────────────────────────────────── */
   const { data: agents } = useAgentsFull()
-  const { data: allAgents } = useAllAgentsMerged()
   const { data: discoveryStatus } = useDiscoveryStatus()
-  const { data: gatewayEndpoints } = useEndpointsWithPermissions()
+  const { data: gatewayServices } = useGatewayServices()
   const { data: principals, isLoading: principalsLoading } = useAllPrincipals(analyticsDays)
   const grantMutation = useGrantPermission()
   const revokeMutation = useRevokePermission()
@@ -216,7 +214,7 @@ export default function AdminPage() {
     return Array.from(map.values())
   }, [agents])
 
-  /* ── derive users (account-wide serving usage, user_analytics_daily) ─ */
+  /* ── derive users (account-wide Unity Gateway usage, user_analytics_daily) ─ */
   // Previously derived from request_logs, which nothing writes — so it was always empty.
   const users = useMemo(() => topUsers.map((u: any) => ({
     userId: String(u.user_id || ''),
@@ -225,35 +223,20 @@ export default function AdminPage() {
     lastSeen: String(u.last_active || ''),
   })).filter(u => u.userId), [topUsers])
 
-  /* ── resource options for dropdown ──────────────────────────── */
+  /* ── resource options: Unity Gateway services (model / MCP / provider), UC-granted ── */
   const resourceOptions = useMemo(() => {
-    const options: Array<{ type: string; name: string; label: string; isFoundationModel?: boolean }> = []
-    ;(allAgents || []).forEach((a: any) => {
-      if (a.endpoint_name) {
-        options.push({ type: 'serving_endpoint', name: a.endpoint_name, label: `Endpoint: ${a.endpoint_name}` })
-      }
-    })
-    // Add FMAPI endpoints from gateway data
-    ;(gatewayEndpoints || []).forEach((ep: any) => {
-      if (ep.is_foundation_model && ep.uc_model_name) {
-        options.push({
-          type: 'function',
-          name: ep.uc_model_name,
-          label: `Foundation Model: ${ep.endpoint_name}`,
-          isFoundationModel: true,
-        })
-      }
-    })
-    // Add schema-level option
-    options.push({ type: 'schema', name: 'system.ai', label: 'Schema: system.ai (all foundation models)' })
-    const seen = new Set<string>()
-    return options.filter((o) => {
-      const key = `${o.type}:${o.name}`
-      if (seen.has(key)) return false
-      seen.add(key)
-      return true
-    })
-  }, [allAgents, gatewayEndpoints])
+    const kindFor: Record<string, string> = {
+      MODEL_SERVICE: 'model_service',
+      MCP_SERVICE: 'mcp_service',
+      MODEL_PROVIDER_SERVICE: 'model_provider_service',
+    }
+    return (gatewayServices?.services || [])
+      .filter((s) => s.service_type && kindFor[s.service_type])
+      .map((s) => {
+        const type = kindFor[s.service_type as string]
+        return { type, name: s.full_name, label: `${type.replace(/_/g, ' ')}: ${s.full_name}` }
+      })
+  }, [gatewayServices])
 
   /* ── heatmap grid (7 × 24) — remap so Monday=0 … Sunday=6 ── */
   const { grid: heatGrid, maxVal } = useMemo(() => {
@@ -538,7 +521,7 @@ export default function AdminPage() {
               <Card>
                 <CardHeader><CardTitle className="text-base">Users / Consumers</CardTitle></CardHeader>
                 <CardContent>
-                  <p className="text-xs text-gray-400 dark:text-gray-500 mb-3">Identities that queried serving endpoints in the selected period (account-wide)</p>
+                  <p className="text-xs text-gray-400 dark:text-gray-500 mb-3">Identities that called Unity Gateway services in the selected period (account-wide)</p>
                   <div className="overflow-x-auto">
                     <table className="w-full text-sm">
                       <thead><tr className="border-b dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
@@ -575,7 +558,7 @@ export default function AdminPage() {
                 <div className="relative"><Search className="absolute left-2.5 top-2.5 w-4 h-4 text-gray-400" /><input type="text" placeholder="Filter principals…" value={rbacSearch} onChange={(e) => { setRbacSearch(e.target.value); setRbacPage(0) }} className="pl-8 pr-3 py-2 border rounded-lg text-sm w-56 dark:bg-gray-800 dark:border-gray-600 dark:text-gray-200 focus:ring-2 focus:ring-db-red/30 focus:border-db-red" /></div>
               </CardHeader>
               <CardContent>
-                <p className="text-xs text-gray-400 dark:text-gray-500 mb-4">Each cell shows the permission a principal holds on a resource. Derived from Unity Catalog grants on serving endpoints.</p>
+                <p className="text-xs text-gray-400 dark:text-gray-500 mb-4">Each cell shows the permission a principal holds on a resource. Derived from Unity Catalog grants on Unity Gateway services (model, MCP and provider services) and their gateway-routed usage.</p>
                 {sortedRbacPrincipals.length === 0 ? (<div className="py-8 text-center text-gray-400">No principals with resource access</div>) : rbacResources.length === 0 ? (<div className="py-8 text-center text-gray-400">No resources found</div>) : (
                   <>
                   <div className="overflow-x-auto">
@@ -647,7 +630,7 @@ export default function AdminPage() {
                   </div>
                 )}
                 <p className="text-xs text-gray-500 dark:text-gray-400 mb-4">
-                  All registered agents and their serving endpoint access control lists. Click an agent to view and manage permissions.
+                  All registered agents and their access control lists. Agents on a Model Serving endpoint (legacy, not Unity Gateway) are labeled as such. Click an agent to view and manage permissions.
                 </p>
                 {/* ── Filter bar ─────────────────────────────────────── */}
                 {agentsWithPerms && agentsWithPerms.length > 0 && (
@@ -756,7 +739,7 @@ export default function AdminPage() {
                                     <td className="py-2.5 text-gray-500 dark:text-gray-400 text-xs font-mono">
                                       {agent.endpoint_name || '—'}
                                       {agent.resource_type === 'app' && <Badge variant="info" className="text-[10px] ml-1.5">app</Badge>}
-                                      {agent.resource_type === 'serving_endpoint' && <Badge variant="default" className="text-[10px] ml-1.5">endpoint</Badge>}
+                                      {agent.resource_type === 'serving_endpoint' && <Badge variant="warning" className="text-[10px] ml-1.5" title="Served from a Model Serving endpoint, not Unity Gateway">Model Serving (legacy)</Badge>}
                                       {agent.resource_type === 'genie_space' && <Badge variant="warning" className="text-[10px] ml-1.5">genie</Badge>}
                                       {agent.is_cross_workspace && <Badge variant="error" className="text-[10px] ml-1.5">cross-workspace</Badge>}
                                       {agent.is_cross_workspace && agent.workspace_active === false && <Badge variant="error" className="text-[10px] ml-1.5 opacity-60">ws offline</Badge>}
@@ -988,7 +971,10 @@ export default function AdminPage() {
           {/* ── Top Users ─────────────────────────────────────────── */}
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
             <Card>
-              <CardHeader><CardTitle className="text-base">Top Users by Request Volume</CardTitle></CardHeader>
+              <CardHeader>
+                <CardTitle className="text-base">Top Users by Request Volume</CardTitle>
+                <p className="text-[11px] text-gray-400 dark:text-gray-500">Unity Gateway requests (account-wide)</p>
+              </CardHeader>
               <CardContent>{barData.length > 0 ? <BarChart data={barData} dataKey="requests" nameKey="name" multiColor height={320} /> : <div className="py-12 text-center text-gray-400">No user activity data</div>}</CardContent>
             </Card>
             <Card>
@@ -1024,7 +1010,7 @@ export default function AdminPage() {
                         <td className="py-2.5 text-right font-medium">{fmtNumber(u.request_count)}</td>
                         <td className="py-2.5 text-right">{u.agents_used}</td>
                         <td className="py-2.5 text-right">{fmtNumber(u.total_tokens)}</td>
-                        <td className="py-2.5 text-right" title={u.total_cost == null ? 'No Unity Gateway-attributed spend (legacy endpoint traffic is not attributed per user)' : undefined}>{u.total_cost == null ? '—' : fmtCost(u.total_cost)}</td>
+                        <td className="py-2.5 text-right" title={u.total_cost == null ? 'No model spend via Unity Gateway (legacy endpoint traffic is not attributed per user)' : undefined}>{u.total_cost == null ? '—' : fmtCost(u.total_cost)}</td>
                         <td className="py-2.5 text-xs text-gray-500 dark:text-gray-400">{u.last_active ? new Date(u.last_active).toLocaleDateString() : '—'}</td>
                         <td className="py-2.5"><div className="flex flex-wrap gap-1">{u.agent_list.slice(0, 3).map((a: string) => (<Badge key={a} variant="default" className="text-xs">{a}</Badge>))}{u.agent_list.length > 3 && (<Badge variant="info" className="text-xs">+{u.agent_list.length - 3}</Badge>)}</div></td>
                       </tr>

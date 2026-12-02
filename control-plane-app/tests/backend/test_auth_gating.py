@@ -6,7 +6,6 @@ Covers:
   • Mutation endpoints gated behind require_admin (403 for non-admins).
   • Unknown /api paths return a real JSON 404, not the SPA HTML with 200.
 """
-from unittest.mock import patch
 
 import pytest
 from fastapi import HTTPException
@@ -64,18 +63,14 @@ class TestWriteGating:
         resp = unauth_client.get("/api/v1/serving/queryable-endpoints")
         assert resp.status_code == 401
 
-    def test_billing_refresh_forbidden_for_non_admin(self, unauth_client, monkeypatch):
+    def test_billing_refresh_route_removed(self, unauth_client, app_client, monkeypatch):
+        # The billing refresh was a no-op (billing is recomputed by workflows/09), so the
+        # POST route was removed rather than kept as a gated stub.
         from backend.config import settings
         monkeypatch.setattr(settings, "obo_enabled", True)
-        resp = unauth_client.post("/api/v1/billing/cache/refresh")
-        # SP fallback is not an admin → gated (403), never silently allowed.
-        assert resp.status_code in (401, 403)
-
-    def test_billing_refresh_allowed_for_admin(self, app_client):
-        with patch("backend.services.billing_service.force_refresh_async"), \
-             patch("backend.services.billing_service.maybe_refresh_async"):
-            resp = app_client.post("/api/v1/billing/cache/refresh")
-            assert resp.status_code not in (401, 403)
+        # 404 (no route) or 405 (a generic GET route shares the path shape); never handled.
+        assert unauth_client.post("/api/v1/billing/cache/refresh").status_code in (404, 405)
+        assert app_client.post("/api/v1/billing/cache/refresh").status_code in (404, 405)
 
     def test_agents_sync_gated_for_non_admin(self, unauth_client, monkeypatch):
         from backend.config import settings

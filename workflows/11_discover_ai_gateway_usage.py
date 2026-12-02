@@ -1031,10 +1031,61 @@ n_skill_users = _spark_snapshot(f"""
     GROUP BY 1, 2
 """, T("uag_skill_users"), "skill_name STRING, user_name STRING, loads BIGINT, last_used STRING", "Skill users")
 
+# 10. Token efficiency per model × coding agent (non-MCP, 30d): reasoning vs output, cache
+# read / write volume, unique users. coding_agent is '' for non-coding-agent traffic.
+n_token_eff = _spark_snapshot(f"""
+    SELECT COALESCE(destination_model, '')                                      AS model,
+           COALESCE(session_metadata.coding_agent, '')                          AS coding_agent,
+           COUNT(*)                                                             AS requests,
+           COALESCE(SUM(input_tokens), 0)                                       AS input_tokens,
+           COALESCE(SUM(output_tokens), 0)                                      AS output_tokens,
+           COALESCE(SUM(token_details.output_reasoning_tokens), 0)              AS reasoning_tokens,
+           COALESCE(SUM(token_details.cache_read_input_tokens), 0)              AS cache_read_tokens,
+           COALESCE(SUM(token_details.cache_creation_input_tokens), 0)          AS cache_creation_tokens,
+           COUNT(DISTINCT requester)                                            AS unique_users
+    FROM {_U} AND service_type IS DISTINCT FROM 'MCP_SERVICE'
+    GROUP BY 1, 2
+""", T("uag_token_efficiency"),
+    "model STRING, coding_agent STRING, requests BIGINT, input_tokens BIGINT, output_tokens BIGINT, "
+    "reasoning_tokens BIGINT, cache_read_tokens BIGINT, cache_creation_tokens BIGINT, unique_users BIGINT",
+    "Token efficiency")
+
+# 11. Request-tag coverage per service (30d). request_tags is not yet used elsewhere in this
+# repo; if the column is absent on this metastore the query fails and _spark_snapshot keeps
+# the previous snapshot (or writes an empty table on a first run) without failing the task.
+n_tag_cov = _spark_snapshot(f"""
+    SELECT COALESCE(service_name, '')                                           AS service_name,
+           COALESCE(service_type, '')                                           AS service_type,
+           COUNT(*)                                                             AS requests,
+           SUM(CASE WHEN request_tags IS NOT NULL AND size(request_tags) > 0
+                    THEN 1 ELSE 0 END)                                          AS tagged_requests
+    FROM {_U}
+    GROUP BY 1, 2
+""", T("uag_request_tag_coverage"),
+    "service_name STRING, service_type STRING, requests BIGINT, tagged_requests BIGINT",
+    "Request-tag coverage")
+
+# 12. Top 10 request-tag keys across all services (30d) — which tags callers actually send.
+n_tag_keys = _spark_snapshot(f"""
+    SELECT k                                                                    AS tag_key,
+           COUNT(*)                                                             AS requests,
+           COUNT(DISTINCT r.service_name)                                       AS services
+    FROM (SELECT service_name, request_tags FROM {_U} AND request_tags IS NOT NULL) r
+    LATERAL VIEW explode(r.request_tags) t AS k, v
+    WHERE k IS NOT NULL AND k != ''
+    GROUP BY k
+    ORDER BY requests DESC
+    LIMIT 10
+""", T("uag_request_tag_keys"),
+    "tag_key STRING, requests BIGINT, services BIGINT",
+    "Request-tag keys")
+
 parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_activity": n_activity,
                  "coding_sessions_daily": n_coding_daily, "coding_sessions_top": n_coding_top,
                  "service_unit_cost": n_unit, "cost_by_service_tag": n_tag_cost,
-                 "model_performance": n_perf, "skill_usage": n_skills, "skill_users": n_skill_users}
+                 "model_performance": n_perf, "skill_usage": n_skills, "skill_users": n_skill_users,
+                 "token_efficiency": n_token_eff, "request_tag_coverage": n_tag_cov,
+                 "request_tag_keys": n_tag_keys}
 
 # COMMAND ----------
 

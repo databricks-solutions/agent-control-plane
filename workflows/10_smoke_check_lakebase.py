@@ -83,7 +83,6 @@ EXPECTED = [
     "observability_trace_details",
     "observability_experiments",
     "observability_runs",
-    "gateway_inference_logs",        # only populated when Unity Gateway inference logging is enabled
     "vector_search_endpoints",       # workspace may have no Vector Search endpoints
     "vector_search_indexes",         # endpoints can exist with 0 indexes
     "vector_search_health_history",
@@ -121,6 +120,12 @@ EXPECTED = [
     "uag_model_performance",         # per-model latency / TTFB / tokens-per-sec (7d)
     "uag_skill_usage",               # skill loads from audit (aiGatewaySkills); empty when skills unused
     "uag_skill_users",               # skill loads per user
+    "billing_gateway_cost_daily",    # gateway-attributed MODEL_SERVING $ (ai_gateway.endpoint_id); empty without attributed billing
+    "legacy_endpoint_traffic",       # v1 endpoint_usage traffic the gateway did not log (30d); empty when no legacy traffic
+    "legacy_endpoint_traffic_totals",  # exact KPIs for the migration-readiness panel
+    "uag_token_efficiency",          # tokens / reasoning / cache by model x coding agent (30d)
+    "uag_request_tag_coverage",      # request-tag coverage per service; empty until request_tags is populated
+    "uag_request_tag_keys",          # top request-tag keys (30d); empty until request_tags is populated
     "billing_cache_meta",
     # App-managed tables created in Phase 7 of 02_sync_to_lakebase. These were
     # historically created lazily by the app's startup hook, but the app SP

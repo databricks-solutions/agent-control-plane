@@ -1,15 +1,21 @@
 """Billing / cost data — read-only service layer over Lakebase cache.
 
 Architecture:
-  • Four Lakebase tables hold daily-grain billing data (populated by
-    ``workflows/09_discover_billing`` → Delta → ``02_sync_to_lakebase`` mirror):
-      billing_serving_daily        – model-serving costs by endpoint/SKU/workspace
+  • Daily-grain billing tables are populated by ``workflows/09_discover_billing``
+    → Delta → ``02_sync_to_lakebase`` mirror:
+      billing_gateway_cost_daily   – model spend via Unity Gateway (MODEL_SERVING rows
+                                     with usage_metadata.ai_gateway.endpoint_id),
+                                     by workspace/endpoint/SKU/run_by. This is the
+                                     "AI cost" source for every page outside Legacy.
+      billing_product_daily        – all-product costs by workspace (neutral).
+      billing_external_model_spend – external-model $ routed through the gateway.
+  • v1 (non-gateway model serving, Legacy AI Gateway tab only):
+      billing_serving_daily        – model-serving cost by endpoint/SKU/workspace
       billing_token_daily          – token usage by endpoint/workspace
-      billing_product_daily        – all-product costs by workspace
-      billing_user_endpoint_daily  – per-user token usage by endpoint. Per-user
-                                     **cost** is computed at read time by joining
-                                     with ``billing_serving_daily`` (see
-                                     ``get_serving_cost_by_user``).
+      billing_user_endpoint_daily  – per-user token usage by endpoint
+  • Token / request figures for the gateway come from ``uag_usage_daily_fact``
+    (workflow 11; carries workspace_id; 30-day window). Service attribution from
+    ``uag_endpoint_service_map``.
   • A metadata table (``billing_cache_meta``) tracks last-refresh timestamps,
     stamped by the workflow's sync task.
   • All read queries hit Lakebase (< 100 ms). No in-app refresh — the workflow
@@ -18,7 +24,6 @@ Architecture:
 from __future__ import annotations
 
 import httpx
-from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 
 from backend.config import (
@@ -322,16 +327,6 @@ def maybe_refresh_async() -> None:
     return
 
 
-def force_refresh_async(days: int = 90) -> None:
-    """No-op stub. Refresh is now owned by the discovery workflow.
-
-    To force a refresh, trigger ``workflows/09_discover_billing`` (or
-    its parent job) manually. The ``days`` parameter is accepted for
-    backward-compatible call sites but ignored.
-    """
-    return
-
-
 # =====================================================================
 # READ: fast queries from Lakebase
 # =====================================================================
@@ -409,13 +404,10 @@ def get_available_workspaces(
     days: int = 90,
     allowed_workspace_ids: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """List workspaces from the Lakebase cache (fast).
+    """Workspaces with model spend via Unity Gateway in the window (the workspace picker list).
 
     ``allowed_workspace_ids``: None = no restriction (account admin);
     [] = no access, returns []; [ids...] = restrict to those workspaces.
-    This is the list the workspace picker is built from, so it must be
-    scoped the same way as the page-data it filters — otherwise the picker
-    would leak workspace ids the caller isn't allowed to see data for.
     """
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
         return []
@@ -423,19 +415,27 @@ def get_available_workspaces(
     maybe_refresh_async()
     ws_filter = "AND workspace_id = ANY(%s)" if allowed_workspace_ids is not None else ""
     params: tuple = (days, allowed_workspace_ids) if allowed_workspace_ids is not None else (days,)
-    return execute_query(
-        f"""SELECT workspace_id,
-                  SUM(total_dbus)::NUMERIC(18,2)           AS total_dbus,
-                  COUNT(DISTINCT endpoint_name)::INT       AS endpoint_count
-           FROM billing_serving_daily
-           WHERE usage_date >= CURRENT_DATE - %s {ws_filter}
-           GROUP BY workspace_id
-           ORDER BY SUM(total_dbus) DESC""",
-        params,
-    )
+    try:
+        return execute_query(
+            f"""SELECT workspace_id,
+                      SUM(total_dbus)::NUMERIC(18,2)           AS total_dbus,
+                      COUNT(DISTINCT endpoint_id)::INT         AS endpoint_count
+               FROM billing_gateway_cost_daily
+               WHERE usage_date >= CURRENT_DATE - %s {ws_filter}
+               GROUP BY workspace_id
+               ORDER BY SUM(total_dbus) DESC""",
+            params,
+        )
+    except Exception as exc:
+        logger.info("gateway workspaces unavailable: %s", exc)
+        return []
 
 
-# ── serving cost ─────────────────────────────────────────────────
+
+# ── v1 serving cost (non-gateway endpoints) ─────────────────────
+# billing_serving_daily / billing_token_daily: every MODEL_SERVING endpoint, gateway or
+# not. Read only by the Legacy AI Gateway surface (ServingEndpointCostSection) — never
+# by the Unity Gateway Governance / Workspaces pages.
 
 def get_serving_cost_summary(
     days: int = 30,
@@ -599,159 +599,62 @@ def get_serving_daily_tokens(
     )
 
 
-# ── cost by user ─────────────────────────────────────────────────
+# ── model spend via Unity Gateway (v3) ──────────────────────────────────────
+#
+# ``billing_gateway_cost_daily`` (workflow 09 → 02_sync) holds MODEL_SERVING billing
+# rows that carry ``usage_metadata.ai_gateway.endpoint_id``: model spend for gateway-routed traffic (not a gateway fee).
+# Every Governance / Workspaces read below is built over that table. Non-gateway
+# serving spend stays on the v1 functions above (Legacy tab) and billing_product_daily.
+#
+# Missing tables: the gateway tables may not be synced on a fresh deployment. Standalone
+# reads return an empty result on failure; inside the shared page transaction each
+# optional read runs in its own SAVEPOINT so one missing table cannot abort the rest.
 
-# ── cost by user (precise per-endpoint attribution) ──────────────
+def savepoint_query(cur, name: str, sql: str, params: tuple, label: str) -> List[Dict[str, Any]]:
+    """Run one optional read inside its own SAVEPOINT on the shared page transaction.
 
-def get_serving_cost_by_user(
-    days: int = 30,
-    workspace_id: Optional[str] = None,
-    allowed_workspace_ids: Optional[List[str]] = None,
-) -> List[Dict[str, Any]]:
-    """Top users by model-serving cost.
-
-    Joins billing_user_endpoint_daily (per-user, per-endpoint token counts
-    from system.serving.endpoint_usage) with billing_serving_daily (per-endpoint
-    costs from system.billing.usage).  Each endpoint's cost is split across
-    users by their exact share of that endpoint's tokens on each day.
+    A missing / unsynced table rolls back only this read and yields [].
     """
-    maybe_refresh_async()
-
+    cur.execute(f"SAVEPOINT {name}")
     try:
-        ws_ids = _resolve_ws_ids(workspace_id, allowed_workspace_ids)
-    except _NoAccess:
+        cur.execute(sql, params)
+        rows = [dict(r) for r in cur.fetchall()]
+        cur.execute(f"RELEASE SAVEPOINT {name}")
+        return rows
+    except Exception as exc:
+        cur.execute(f"ROLLBACK TO SAVEPOINT {name}")
+        logger.info("%s unavailable (table not synced yet?): %s", label, exc)
         return []
-
-    ws = "AND workspace_id = ANY(%s)" if ws_ids is not None else ""
-    single_p: tuple = (days, ws_ids) if ws_ids is not None else (days,)
-    params = single_p * 3
-
-    return execute_query(
-        f"""WITH ep_costs AS (
-                SELECT usage_date, workspace_id, endpoint_name,
-                       SUM(total_cost_usd) AS ep_cost,
-                       SUM(total_dbus)     AS ep_dbus
-                FROM billing_serving_daily
-                WHERE usage_date >= CURRENT_DATE - %s {ws}
-                GROUP BY usage_date, workspace_id, endpoint_name
-            ),
-            ep_totals AS (
-                SELECT usage_date, workspace_id, endpoint_name,
-                       SUM(input_tokens + output_tokens) AS ep_total_tokens
-                FROM billing_user_endpoint_daily
-                WHERE usage_date >= CURRENT_DATE - %s {ws}
-                GROUP BY usage_date, workspace_id, endpoint_name
-            )
-            SELECT
-                u.user_identity,
-                SUM(CASE WHEN et.ep_total_tokens > 0
-                    THEN ec.ep_dbus * (u.input_tokens + u.output_tokens)::NUMERIC
-                         / et.ep_total_tokens
-                    ELSE 0 END)::NUMERIC(18,2) AS total_dbus,
-                SUM(CASE WHEN et.ep_total_tokens > 0
-                    THEN ec.ep_cost * (u.input_tokens + u.output_tokens)::NUMERIC
-                         / et.ep_total_tokens
-                    ELSE 0 END)::NUMERIC(18,2) AS total_cost_usd
-            FROM billing_user_endpoint_daily u
-            JOIN ep_costs ec
-                ON u.usage_date = ec.usage_date
-                AND u.workspace_id = ec.workspace_id
-                AND u.endpoint_name = ec.endpoint_name
-            JOIN ep_totals et
-                ON u.usage_date = et.usage_date
-                AND u.workspace_id = et.workspace_id
-                AND u.endpoint_name = et.endpoint_name
-            WHERE u.usage_date >= CURRENT_DATE - %s {ws}
-            GROUP BY u.user_identity
-            ORDER BY total_cost_usd DESC
-            LIMIT 25""",
-        params,
-    )
-
-
-def get_actual_cost_by_user(
-    days: int = 30,
-    workspace_id: Optional[str] = None,
-    allowed_workspace_ids: Optional[List[str]] = None,
-) -> List[Dict[str, Any]]:
-    """Top users by ACTUAL model-serving cost.
-
-    Reads billing_user_cost_daily — real per-user dollar cost attributed by the
-    platform via Unity Gateway v2 (system.billing.usage identity_metadata.run_by),
-    rather than the token-share estimate in get_serving_cost_by_user(). Returns an
-    empty list on workspaces where v2 attribution is not yet populated; callers
-    should fall back to the estimate in that case.
-    """
-    try:
-        ws_ids = _resolve_ws_ids(workspace_id, allowed_workspace_ids)
-    except _NoAccess:
-        return []
-
-    ws = "AND workspace_id = ANY(%s)" if ws_ids is not None else ""
-    params: tuple = (days, ws_ids) if ws_ids is not None else (days,)
-
-    return execute_query(
-        f"""SELECT
-                run_by                              AS user_identity,
-                SUM(total_dbus)::NUMERIC(18,2)      AS total_dbus,
-                SUM(total_cost_usd)::NUMERIC(18,2)  AS total_cost_usd
-            FROM billing_user_cost_daily
-            WHERE usage_date >= CURRENT_DATE - %s {ws}
-            GROUP BY run_by
-            ORDER BY total_cost_usd DESC
-            LIMIT 25""",
-        params,
-    )
 
 
 def get_cost_by_user(
     days: int = 30,
     workspace_id: Optional[str] = None,
     allowed_workspace_ids: Optional[List[str]] = None,
-) -> Dict[str, Any]:
-    """Per-user cost preferring ACTUAL attribution, falling back to the estimate.
-
-    Returns {"source": "actual"|"estimate", "users": [...]} so the UI can label
-    whether numbers are platform-attributed or token-share estimates.
-    """
-    actual = get_actual_cost_by_user(days, workspace_id, allowed_workspace_ids)
-    if actual:
-        return {"source": "actual", "users": actual}
-    return {"source": "estimate", "users": get_serving_cost_by_user(days, workspace_id, allowed_workspace_ids)}
-
-
-# ── token usage by user ─────────────────────────────────────────
-
-def get_token_usage_by_user(
-    days: int = 30,
-    workspace_id: Optional[str] = None,
-    allowed_workspace_ids: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
-    """Top users by token consumption, from Lakebase cache."""
-    maybe_refresh_async()
-
+    """Top users by model spend via Unity Gateway (billing_gateway_cost_daily grouped by run_by)."""
     try:
         ws_ids = _resolve_ws_ids(workspace_id, allowed_workspace_ids)
     except _NoAccess:
         return []
 
-    ws = "AND u.workspace_id = ANY(%s)" if ws_ids is not None else ""
+    ws = "AND workspace_id = ANY(%s)" if ws_ids is not None else ""
     params: tuple = (days, ws_ids) if ws_ids is not None else (days,)
-
-    return execute_query(
-        f"""SELECT user_identity,
-                   SUM(request_count)::BIGINT               AS request_count,
-                   SUM(input_tokens)::BIGINT                AS total_input_tokens,
-                   SUM(output_tokens)::BIGINT               AS total_output_tokens,
-                   SUM(input_tokens + output_tokens)::BIGINT AS total_tokens
-            FROM billing_user_endpoint_daily u
-            WHERE u.usage_date >= CURRENT_DATE - %s
-              {ws}
-            GROUP BY user_identity
-            ORDER BY total_tokens DESC
-            LIMIT 25""",
-        params,
-    )
+    try:
+        return execute_query(
+            f"""SELECT run_by                                AS user_identity,
+                       SUM(total_dbus)::NUMERIC(18,2)        AS total_dbus,
+                       SUM(total_cost_usd)::NUMERIC(18,2)    AS total_cost_usd
+                FROM billing_gateway_cost_daily
+                WHERE usage_date >= CURRENT_DATE - %s {ws}
+                GROUP BY run_by
+                ORDER BY total_cost_usd DESC
+                LIMIT 25""",
+            params,
+        )
+    except Exception as exc:
+        logger.info("gateway cost by user unavailable: %s", exc)
+        return []
 
 
 # ── product costs ────────────────────────────────────────────────
@@ -784,9 +687,8 @@ def get_all_product_costs(
     )
 
 
-# Cost-by-tag is served exclusively through get_all_page_data (step 11); the
-# Governance page loads the full set once and filters/sorts it client-side, so
-# there is no standalone read function or /cost-by-tag route.
+# Cost-by-tag is served by the v3 "Spend by service tag" card (uag_cost_by_service_tag);
+# the v1 billing_cost_by_tag table is no longer read by the app.
 
 
 # ── cache status ─────────────────────────────────────────────────
@@ -823,22 +725,14 @@ def _empty_page_data() -> Dict[str, Any]:
         "current_workspace_id": get_current_workspace_id(),
         "cache_status": {"is_refreshing": _refresh_in_progress, "caches": {}},
         "workspaces": [],
-        "summary": {
-            "total_cost_usd": 0.0,
-            "total_dbus": 0.0,
-            "endpoint_count": 0,
-            "cost_by_endpoint": {},
-            "dbus_by_endpoint": {},
-        },
+        "summary": {"total_cost_usd": 0.0, "total_dbus": 0.0, "endpoint_count": 0},
         "trend": [],
         "by_sku": [],
         "tokens": [],
         "daily_tokens": [],
+        "tokens_by_requester": [],
         "products": [],
         "cost_by_user": [],
-        "cost_by_user_source": "estimate",
-        "tokens_by_user": [],
-        "cost_by_tag": [],
         "external_model_spend": [],
         "cost_by_service": [],
         "cost_by_user_service": [],
@@ -850,18 +744,17 @@ def get_all_page_data(
     workspace_id: "str | list[str] | None" = None,
     allowed_workspace_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Return ALL billing data the Governance page needs in a single DB connection.
+    """Return ALL Unity Gateway billing data the Governance page needs in one connection.
 
-    Instead of 7+ parallel HTTP requests each opening a connection (~1 s SSL
-    handshake each from local dev), we run 8 small queries sequentially on ONE
-    connection.  Total time: ~0.8 s instead of 12–17 s.
+    Cost is gateway-attributed only (``billing_gateway_cost_daily``); token and request
+    figures come from ``uag_usage_daily_fact`` (30-day window, carries workspace_id).
+    All-products cost (``billing_product_daily``) is neutral and includes non-gateway spend.
 
     ``allowed_workspace_ids`` is the caller's access scope (see
     ``backend.utils.access_scope.resolve_scope``):
-      • None      — no restriction (real account admin) — unchanged behaviour.
+      • None      — no restriction (real account admin).
       • [ids...]  — restrict every query below to these workspaces.
-      • []        — caller has no workspace access at all; short-circuit to
-        an empty response WITHOUT touching Lakebase.
+      • []        — caller has no workspace access; short-circuit WITHOUT touching Lakebase.
     """
     from psycopg2.extras import RealDictCursor
 
@@ -874,252 +767,134 @@ def get_all_page_data(
     except _NoAccess:
         return _empty_page_data()
 
-    ws_filter = "AND workspace_id = ANY(%s)" if ws_ids is not None else ""
-    _p = lambda extra_days=True: (  # noqa: E731
-        (days, ws_ids) if (ws_ids is not None and extra_days)
-        else (days,) if extra_days
-        else (ws_ids,) if ws_ids is not None
-        else ()
-    )
+    scoped = ws_ids is not None
+    base: tuple = (days, ws_ids) if scoped else (days,)
+    ws_g = "AND workspace_id = ANY(%s)" if scoped else ""     # model spend (via Unity Gateway) / products / fact
+    ws_gu = "AND u.workspace_id = ANY(%s)" if scoped else ""  # aliased twin for JOIN queries
 
     with DatabasePool.get_connection() as conn:
         cur = conn.cursor(cursor_factory=RealDictCursor)
 
-        # 1. workspaces — same ws_filter as every other query. This list feeds
-        # the Governance picker; leaving it unfiltered leaked every workspace
-        # id + DBU total to a workspace-scoped admin.
-        cur.execute(
-            f"""SELECT workspace_id,
-                       SUM(total_dbus)::NUMERIC(18,2) AS total_dbus,
-                       COUNT(DISTINCT endpoint_name)::INT AS endpoint_count
-                FROM billing_serving_daily
-                WHERE usage_date >= CURRENT_DATE - %s {ws_filter}
-                GROUP BY workspace_id
-                ORDER BY SUM(total_dbus) DESC""",
-            _p(),
-        )
-        workspaces = [dict(r) for r in cur.fetchall()]
-        # 3. serving summary (by endpoint)
-        cur.execute(
-            f"""SELECT endpoint_name,
-                       SUM(total_dbus)::NUMERIC(18,2)     AS total_dbus,
-                       SUM(total_cost_usd)::NUMERIC(18,2) AS total_cost_usd
-                FROM billing_serving_daily s
-                WHERE s.usage_date >= CURRENT_DATE - %s {ws_filter}
-                GROUP BY endpoint_name
-                ORDER BY total_cost_usd DESC""",
-            _p(),
-        )
-        summary_rows = [dict(r) for r in cur.fetchall()]
+        # 1. workspaces picker — model spend via Unity Gateway per workspace (scoped).
+        workspaces = savepoint_query(cur, "sp_gw_ws", f"""
+            SELECT workspace_id,
+                   SUM(total_dbus)::NUMERIC(18,2)        AS total_dbus,
+                   COUNT(DISTINCT endpoint_id)::INT      AS endpoint_count
+            FROM billing_gateway_cost_daily
+            WHERE usage_date >= CURRENT_DATE - %s {ws_g}
+            GROUP BY workspace_id ORDER BY SUM(total_dbus) DESC""", base, "gateway workspaces")
 
-        # 4. serving trend (daily)
-        cur.execute(
-            f"""SELECT usage_date::TEXT AS day,
-                       SUM(total_dbus)::NUMERIC(18,2) AS total_dbus,
-                       SUM(total_cost_usd)::NUMERIC(18,2) AS total_cost_usd
-                FROM billing_serving_daily s
-                WHERE s.usage_date >= CURRENT_DATE - %s {ws_filter}
-                GROUP BY usage_date ORDER BY usage_date""",
-            _p(),
-        )
-        trend = [dict(r) for r in cur.fetchall()]
+        # 2. gateway summary totals
+        summary_rows = savepoint_query(cur, "sp_gw_sum", f"""
+            SELECT COUNT(DISTINCT endpoint_id)::INT          AS endpoint_count,
+                   SUM(total_dbus)::NUMERIC(18,2)            AS total_dbus,
+                   SUM(total_cost_usd)::NUMERIC(18,2)        AS total_cost_usd
+            FROM billing_gateway_cost_daily
+            WHERE usage_date >= CURRENT_DATE - %s {ws_g}""", base, "gateway summary")
 
-        # 5. serving by SKU
-        cur.execute(
-            f"""SELECT sku_name,
-                       SUM(total_dbus)::NUMERIC(18,2) AS total_dbus,
-                       SUM(total_cost_usd)::NUMERIC(18,2) AS total_cost_usd
-                FROM billing_serving_daily s
-                WHERE s.usage_date >= CURRENT_DATE - %s {ws_filter}
-                GROUP BY sku_name ORDER BY total_cost_usd DESC""",
-            _p(),
-        )
-        by_sku = [dict(r) for r in cur.fetchall()]
+        # 3. model spend (via Unity Gateway) trend (daily)
+        trend = savepoint_query(cur, "sp_gw_trend", f"""
+            SELECT usage_date::TEXT                          AS day,
+                   SUM(total_dbus)::NUMERIC(18,2)            AS total_dbus,
+                   SUM(total_cost_usd)::NUMERIC(18,2)        AS total_cost_usd
+            FROM billing_gateway_cost_daily
+            WHERE usage_date >= CURRENT_DATE - %s {ws_g}
+            GROUP BY usage_date ORDER BY usage_date""", base, "gateway trend")
 
-        # 6. token usage by endpoint
-        cur.execute(
-            f"""SELECT endpoint_name,
-                       SUM(request_count)::BIGINT AS request_count,
-                       SUM(input_tokens)::BIGINT AS total_input_tokens,
-                       SUM(output_tokens)::BIGINT AS total_output_tokens,
-                       SUM(input_tokens + output_tokens)::BIGINT AS total_tokens,
-                       ROUND(AVG(avg_input_tokens), 0)::BIGINT AS avg_input_tokens,
-                       ROUND(AVG(avg_output_tokens), 0)::BIGINT AS avg_output_tokens
-                FROM billing_token_daily t
-                WHERE t.usage_date >= CURRENT_DATE - %s {ws_filter}
-                GROUP BY endpoint_name ORDER BY total_tokens DESC LIMIT 50""",
-            _p(),
-        )
-        tokens = [dict(r) for r in cur.fetchall()]
+        # 4. model spend (via Unity Gateway) by SKU
+        by_sku = savepoint_query(cur, "sp_gw_sku", f"""
+            SELECT sku_name,
+                   SUM(total_dbus)::NUMERIC(18,2)            AS total_dbus,
+                   SUM(total_cost_usd)::NUMERIC(18,2)        AS total_cost_usd
+            FROM billing_gateway_cost_daily
+            WHERE usage_date >= CURRENT_DATE - %s {ws_g}
+            GROUP BY sku_name ORDER BY total_cost_usd DESC""", base, "gateway by sku")
 
-        # 7. daily token totals
-        cur.execute(
-            f"""SELECT usage_date::TEXT AS day,
-                       SUM(request_count)::BIGINT AS request_count,
-                       SUM(input_tokens)::BIGINT AS total_input_tokens,
-                       SUM(output_tokens)::BIGINT AS total_output_tokens
-                FROM billing_token_daily t
-                WHERE t.usage_date >= CURRENT_DATE - %s {ws_filter}
-                GROUP BY usage_date ORDER BY usage_date""",
-            _p(),
-        )
-        daily_tokens = [dict(r) for r in cur.fetchall()]
+        # 5. token + request usage per UC service (gateway fact, scoped by workspace_id)
+        tokens = savepoint_query(cur, "sp_gw_tok", f"""
+            SELECT service_name,
+                   MAX(service_type)                                                AS service_type,
+                   SUM(request_count)::BIGINT                                       AS request_count,
+                   SUM(input_tokens)::BIGINT                                        AS total_input_tokens,
+                   SUM(output_tokens)::BIGINT                                       AS total_output_tokens,
+                   SUM(input_tokens + output_tokens)::BIGINT                        AS total_tokens,
+                   ROUND(SUM(input_tokens)::NUMERIC / NULLIF(SUM(request_count), 0), 0)::BIGINT  AS avg_input_tokens,
+                   ROUND(SUM(output_tokens)::NUMERIC / NULLIF(SUM(request_count), 0), 0)::BIGINT AS avg_output_tokens
+            FROM uag_usage_daily_fact
+            WHERE usage_date >= CURRENT_DATE - %s {ws_g}
+            GROUP BY service_name ORDER BY total_tokens DESC LIMIT 50""", base, "gateway tokens by service")
 
-        # 8. all-product costs
+        # 6. daily request / token totals (gateway fact)
+        daily_tokens = savepoint_query(cur, "sp_gw_dtok", f"""
+            SELECT usage_date::TEXT                          AS day,
+                   SUM(request_count)::BIGINT                AS request_count,
+                   SUM(input_tokens)::BIGINT                 AS total_input_tokens,
+                   SUM(output_tokens)::BIGINT                AS total_output_tokens
+            FROM uag_usage_daily_fact
+            WHERE usage_date >= CURRENT_DATE - %s {ws_g}
+            GROUP BY usage_date ORDER BY usage_date""", base, "gateway daily tokens")
+
+        # 7. token + request usage by requester type (gateway fact has no user identity)
+        tokens_by_requester = savepoint_query(cur, "sp_gw_req", f"""
+            SELECT requester_type,
+                   SUM(request_count)::BIGINT                AS request_count,
+                   SUM(input_tokens)::BIGINT                 AS total_input_tokens,
+                   SUM(output_tokens)::BIGINT                AS total_output_tokens,
+                   SUM(input_tokens + output_tokens)::BIGINT AS total_tokens
+            FROM uag_usage_daily_fact
+            WHERE usage_date >= CURRENT_DATE - %s {ws_g}
+            GROUP BY requester_type ORDER BY total_tokens DESC LIMIT 25""", base, "gateway tokens by requester")
+
+        # 8. all-product costs (neutral: includes non-gateway spend)
         cur.execute(
             f"""SELECT billing_origin_product,
                        SUM(total_dbus)::NUMERIC(18,2) AS total_dbus,
                        SUM(total_cost_usd)::NUMERIC(18,2) AS total_cost_usd
                 FROM billing_product_daily p
-                WHERE p.usage_date >= CURRENT_DATE - %s {ws_filter}
+                WHERE p.usage_date >= CURRENT_DATE - %s {ws_g}
                 GROUP BY billing_origin_product ORDER BY total_cost_usd DESC""",
-            _p(),
+            base,
         )
         products = [dict(r) for r in cur.fetchall()]
 
-        # 9. serving cost by user (precise per-endpoint attribution)
-        # The outer query JOINs 3 sources that all have workspace_id,
-        # so we must qualify with the table alias to avoid ambiguity.
-        # Aliased twin of ws_filter for the JOIN query below (u.workspace_id).
-        ws_filter_u = "AND u.workspace_id = ANY(%s)" if ws_ids is not None else ""
-        cur.execute(
-            f"""WITH ep_costs AS (
-                    SELECT usage_date, workspace_id, endpoint_name,
-                           SUM(total_cost_usd) AS ep_cost,
-                           SUM(total_dbus)     AS ep_dbus
-                    FROM billing_serving_daily
-                    WHERE usage_date >= CURRENT_DATE - %s {ws_filter}
-                    GROUP BY usage_date, workspace_id, endpoint_name
-                ),
-                ep_totals AS (
-                    SELECT usage_date, workspace_id, endpoint_name,
-                           SUM(input_tokens + output_tokens) AS ep_total_tokens
-                    FROM billing_user_endpoint_daily
-                    WHERE usage_date >= CURRENT_DATE - %s {ws_filter}
-                    GROUP BY usage_date, workspace_id, endpoint_name
-                )
-                SELECT
-                    u.user_identity,
-                    SUM(CASE WHEN et.ep_total_tokens > 0
-                        THEN ec.ep_dbus * (u.input_tokens + u.output_tokens)::NUMERIC
-                             / et.ep_total_tokens
-                        ELSE 0 END)::NUMERIC(18,2) AS total_dbus,
-                    SUM(CASE WHEN et.ep_total_tokens > 0
-                        THEN ec.ep_cost * (u.input_tokens + u.output_tokens)::NUMERIC
-                             / et.ep_total_tokens
-                        ELSE 0 END)::NUMERIC(18,2) AS total_cost_usd
-                FROM billing_user_endpoint_daily u
-                JOIN ep_costs ec
-                    ON u.usage_date = ec.usage_date
-                    AND u.workspace_id = ec.workspace_id
-                    AND u.endpoint_name = ec.endpoint_name
-                JOIN ep_totals et
-                    ON u.usage_date = et.usage_date
-                    AND u.workspace_id = et.workspace_id
-                    AND u.endpoint_name = et.endpoint_name
-                WHERE u.usage_date >= CURRENT_DATE - %s {ws_filter_u}
-                GROUP BY u.user_identity
-                ORDER BY total_cost_usd DESC
-                LIMIT 25""",
-            _p() * 3,
-        )
-        cost_by_user = [dict(r) for r in cur.fetchall()]
+        # 9. model spend (via Unity Gateway) by user (platform attribution: identity_metadata.run_by)
+        cost_by_user = savepoint_query(cur, "sp_gw_user", f"""
+            SELECT run_by AS user_identity,
+                   SUM(total_dbus)::NUMERIC(18,2)     AS total_dbus,
+                   SUM(total_cost_usd)::NUMERIC(18,2) AS total_cost_usd
+            FROM billing_gateway_cost_daily
+            WHERE usage_date >= CURRENT_DATE - %s {ws_g}
+            GROUP BY run_by ORDER BY total_cost_usd DESC LIMIT 25""", base, "gateway cost by user")
 
-        # 9b. ACTUAL per-user cost via Unity Gateway v2 attribution — preferred
-        # over the token-share estimate above when the v2 table has data.
-        cur.execute(
-            f"""SELECT run_by AS user_identity,
-                       SUM(total_dbus)::NUMERIC(18,2)     AS total_dbus,
-                       SUM(total_cost_usd)::NUMERIC(18,2) AS total_cost_usd
-                FROM billing_user_cost_daily u
-                WHERE u.usage_date >= CURRENT_DATE - %s {ws_filter_u}
-                GROUP BY run_by ORDER BY total_cost_usd DESC LIMIT 25""",
-            _p(),
-        )
-        actual_cost_by_user = [dict(r) for r in cur.fetchall()]
-        if actual_cost_by_user:
-            cost_by_user = actual_cost_by_user
-            cost_by_user_source = "actual"
-        else:
-            cost_by_user_source = "estimate"
+        # 10. model spend (via Unity Gateway) per UC service (endpoint_id → uag_endpoint_service_map)
+        cost_by_service = savepoint_query(cur, "sp_gw_svc", f"""
+            SELECT m.service_name, MAX(m.service_type) AS service_type,
+                   SUM(u.total_dbus)::NUMERIC(18,2)     AS total_dbus,
+                   SUM(u.total_cost_usd)::NUMERIC(18,2) AS total_cost_usd,
+                   COUNT(DISTINCT u.run_by)             AS users
+            FROM billing_gateway_cost_daily u
+            JOIN uag_endpoint_service_map m ON m.endpoint_id = u.endpoint_id
+            WHERE u.usage_date >= CURRENT_DATE - %s {ws_gu}
+            GROUP BY m.service_name ORDER BY total_cost_usd DESC LIMIT 50""", base, "gateway cost by service")
 
-        # 9c. Cost per Unity Gateway service, and per user × service: the same
-        # gateway-attributed billing rows (usage_metadata.ai_gateway.endpoint_id),
-        # resolved to a UC service via uag_endpoint_service_map (workflow 11).
-        # SAVEPOINT: the map table may not exist until the first workflow run after
-        # deploy — a failure here must not abort the page's shared transaction.
-        cost_by_service: List[Dict[str, Any]] = []
-        cost_by_user_service: List[Dict[str, Any]] = []
-        cur.execute("SAVEPOINT svc_cost")
-        try:
-            cur.execute(
-                f"""SELECT m.service_name, MAX(m.service_type) AS service_type,
-                           SUM(u.total_dbus)::NUMERIC(18,2)     AS total_dbus,
-                           SUM(u.total_cost_usd)::NUMERIC(18,2) AS total_cost_usd,
-                           COUNT(DISTINCT u.run_by)             AS users
-                    FROM billing_user_cost_daily u
-                    JOIN uag_endpoint_service_map m ON m.endpoint_id = u.endpoint_id
-                    WHERE u.usage_date >= CURRENT_DATE - %s {ws_filter_u}
-                    GROUP BY m.service_name ORDER BY total_cost_usd DESC LIMIT 50""",
-                _p(),
-            )
-            cost_by_service = [dict(r) for r in cur.fetchall()]
-            cur.execute(
-                f"""SELECT u.run_by AS user_identity, m.service_name,
-                           SUM(u.total_cost_usd)::NUMERIC(18,2) AS total_cost_usd
-                    FROM billing_user_cost_daily u
-                    JOIN uag_endpoint_service_map m ON m.endpoint_id = u.endpoint_id
-                    WHERE u.usage_date >= CURRENT_DATE - %s {ws_filter_u}
-                    GROUP BY u.run_by, m.service_name ORDER BY total_cost_usd DESC LIMIT 100""",
-                _p(),
-            )
-            cost_by_user_service = [dict(r) for r in cur.fetchall()]
-            cur.execute("RELEASE SAVEPOINT svc_cost")
-        except Exception as exc:
-            cur.execute("ROLLBACK TO SAVEPOINT svc_cost")
-            logger.info("cost by service unavailable (uag_endpoint_service_map not synced yet?): %s", exc)
+        # 11. model spend (via Unity Gateway) per user × service
+        cost_by_user_service = savepoint_query(cur, "sp_gw_usvc", f"""
+            SELECT u.run_by AS user_identity, m.service_name,
+                   SUM(u.total_cost_usd)::NUMERIC(18,2) AS total_cost_usd
+            FROM billing_gateway_cost_daily u
+            JOIN uag_endpoint_service_map m ON m.endpoint_id = u.endpoint_id
+            WHERE u.usage_date >= CURRENT_DATE - %s {ws_gu}
+            GROUP BY u.run_by, m.service_name ORDER BY total_cost_usd DESC LIMIT 100""", base, "gateway cost by user x service")
 
-        # 10. token usage by user
-        cur.execute(
-            f"""SELECT user_identity,
-                       SUM(request_count)::BIGINT AS request_count,
-                       SUM(input_tokens)::BIGINT AS total_input_tokens,
-                       SUM(output_tokens)::BIGINT AS total_output_tokens,
-                       SUM(input_tokens + output_tokens)::BIGINT AS total_tokens
-                FROM billing_user_endpoint_daily u
-                WHERE u.usage_date >= CURRENT_DATE - %s {ws_filter}
-                GROUP BY user_identity ORDER BY total_tokens DESC LIMIT 25""",
-            _p(),
-        )
-        tokens_by_user = [dict(r) for r in cur.fetchall()]
-
-        # 11. cost by custom_tag (workspace-agnostic, no date grain — the
-        # retention window is owned by workflow 09). These two tables have no
-        # workspace_id column at all, so a scoped (non-account-admin) caller
-        # cannot be safely filtered — suppress rather than leak account-wide
-        # totals to someone restricted to specific workspaces.
-        if ws_ids is not None:
-            cost_by_tag: List[Dict[str, Any]] = []
-        else:
-            cur.execute(
-                """SELECT tag_key, tag_value, total_cost_usd::NUMERIC(18,2) AS total_cost_usd
-                   FROM billing_cost_by_tag
-                   ORDER BY tag_key, total_cost_usd DESC"""
-            )
-            cost_by_tag = [dict(r) for r in cur.fetchall()]
-
-        # 12. external-model spend (workspace-agnostic; actual $ for external LLMs
-        # routed through the Unity Gateway — real billed cost, not estimated).
-        if ws_ids is not None:
+        # 12. external-model spend (workspace-agnostic; suppressed for scoped callers)
+        if scoped:
             external_model_spend: List[Dict[str, Any]] = []
         else:
-            cur.execute(
-                """SELECT provider, model, endpoint_name, call_count,
-                          total_cost_usd::NUMERIC(18,6) AS total_cost_usd, last_seen
-                   FROM billing_external_model_spend
-                   ORDER BY total_cost_usd DESC"""
-            )
-            external_model_spend = [dict(r) for r in cur.fetchall()]
+            external_model_spend = savepoint_query(cur, "sp_ext", """
+                SELECT provider, model, endpoint_name, call_count,
+                       total_cost_usd::NUMERIC(18,6) AS total_cost_usd, last_seen
+                FROM billing_external_model_spend
+                ORDER BY total_cost_usd DESC""", (), "external model spend")
 
         # Read cache_meta LAST so timestamps reflect the same state as the data
         cur.execute("SELECT * FROM billing_cache_meta ORDER BY cache_key")
@@ -1138,11 +913,9 @@ def get_all_page_data(
             **({"rows_loaded": r["rows_loaded"]} if allowed_workspace_ids is None else {}),
         }
 
-    # Assemble summary
-    total_cost = sum(float(r.get("total_cost_usd") or 0) for r in summary_rows)
-    total_dbus = sum(float(r.get("total_dbus") or 0) for r in summary_rows)
-    cost_by_ep = {r["endpoint_name"]: float(r["total_cost_usd"] or 0) for r in summary_rows}
-    dbus_by_ep = {r["endpoint_name"]: float(r["total_dbus"] or 0) for r in summary_rows}
+    summary = summary_rows[0] if summary_rows else {}
+    total_cost = float(summary.get("total_cost_usd") or 0)
+    total_dbus = float(summary.get("total_dbus") or 0)
 
     return {
         "current_workspace_id": get_current_workspace_id(),
@@ -1151,20 +924,16 @@ def get_all_page_data(
         "summary": {
             "total_cost_usd": round(total_cost, 2),
             "total_dbus": round(total_dbus, 2),
-            "endpoint_count": len(summary_rows),
-            "cost_by_endpoint": cost_by_ep,
-            "dbus_by_endpoint": dbus_by_ep,
+            "endpoint_count": int(summary.get("endpoint_count") or 0),
         },
         "trend": trend,
         "by_sku": by_sku,
         "tokens": tokens,
         "daily_tokens": daily_tokens,
+        "tokens_by_requester": tokens_by_requester,
         "products": products,
         "cost_by_user": cost_by_user,
-        "cost_by_user_source": cost_by_user_source,
-        "tokens_by_user": tokens_by_user,
-        "cost_by_tag": cost_by_tag,
-        "external_model_spend": external_model_spend,
         "cost_by_service": cost_by_service,
         "cost_by_user_service": cost_by_user_service,
+        "external_model_spend": external_model_spend,
     }

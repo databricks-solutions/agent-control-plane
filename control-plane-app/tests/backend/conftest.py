@@ -1,7 +1,7 @@
 """Shared fixtures for backend tests."""
 import os
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 # Set test env vars before importing backend modules
 os.environ.setdefault("LAKEBASE_DNS", "test-host")
@@ -92,3 +92,12 @@ def unauth_client():
     from backend.main import app
     app.dependency_overrides.clear()
     return TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _clear_principals_cache():
+    """get_all_principals caches for ~10 min; tests must not see each other's results."""
+    from backend.services import access_service
+    access_service._all_principals_cache.clear()
+    yield
+    access_service._all_principals_cache.clear()

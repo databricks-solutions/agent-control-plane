@@ -43,7 +43,6 @@ class TestAuthenticatedRoutes:
         "/api/v1/mlflow/traces",
         "/api/v1/mlflow/runs",
         "/api/v1/mlflow/models",
-        "/api/v1/kpis",
         "/api/v1/tools/overview",
         "/api/v1/workspaces/page-data",
     ]

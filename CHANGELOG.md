@@ -31,6 +31,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   schemas) go through the same path as the Access panels, so the change is checked
   against and attributed to the signed-in admin instead of the app's service
   principal. Serving endpoints and cross-workspace changes keep their existing path.
+- **Legacy migration readiness** (Unity Gateway › Legacy AI Gateway): endpoints still
+  receiving Model Serving traffic that bypasses Unity Gateway over the last 30 days, with
+  their callers and pay-per-token vs custom split — what to move before turning on
+  "Enforce Unity Gateway".
+- **Token efficiency** (Performance tab): per model and coding agent — reasoning share
+  of output, cache-read share of input, cache-write tokens, tokens per request.
+- **Request-tag coverage** (Usage tab): share of requests carrying request tags, per
+  service (lowest first), and the most-used tag keys — for service policies that
+  require request tags.
+
+### Changed
+- **Unity Gateway data everywhere except the Legacy tab.** Pages outside Unity Gateway ›
+  Legacy AI Gateway no longer read per-serving-endpoint (v1) data:
+  - Governance cost, cost by user and workspace costs are **model spend via Unity
+    Gateway** — serving cost for gateway-routed traffic (`billing_gateway_cost_daily`).
+    Unity Gateway itself only bills inference-table and trace ingestion, so this is the
+    cost of the models it routes to, not a gateway fee. Token usage comes from Unity
+    Gateway usage.
+    Non-gateway serving spend stays visible in All Products and on the Legacy tab.
+  - Governance "By Serving Endpoint" and the Agents "Model Usage" / "Operations" tabs
+    moved to the Legacy tab. "Cost by Tag" (serving-endpoint tags) was removed — spend
+    by service tag covers it.
+  - Agents on Model Serving stay listed, with a "Model Serving (legacy)" badge; agent
+    detail shows Unity Gateway metrics or points to the Legacy tab.
+  - Workspaces shows top Unity Gateway services instead of top endpoints.
+  - Admin principals and resource options are Unity Gateway services and requesters.
+  - User activity counts Unity Gateway traffic only; Ask Genie curates Unity Gateway
+    tables and questions (an existing space keeps its old tables until updated).
+- AI Audit now includes Unity Gateway and skills audit events.
+
+### Removed
+- The gateway inference-log pipeline (no page read it), unused `/analytics`, `/kpis`,
+  `/requests`, `/topology` and `/gateway-logs` routes, the activity feed, the
+  Governance and Workspaces refresh buttons (they did nothing), and the duplicate MCP
+  activity card on Tools (it lives on Unity Gateway › Usage).
 
 ### Fixed
 - Picking a service principal in a principal search now fills in its application

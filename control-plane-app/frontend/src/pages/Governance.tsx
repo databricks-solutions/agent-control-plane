@@ -1,12 +1,8 @@
-import { useState, useEffect, useRef, useMemo } from 'react'
-import { useQueryClient } from '@tanstack/react-query'
+import { useState, useMemo } from 'react'
 import {
   useBillingPageData,
-  useBillingRefresh,
-  useBillingCacheStatus,
   useWorkspaceDirectory,
   type BillingPageData,
-  type CostByTagRow,
   type ExternalModelSpendRow,
   useUnitEconomics,
   useTagSpend,
@@ -24,7 +20,7 @@ import { LineChart } from '@/components/charts/LineChart'
 import { BarChart } from '@/components/charts/BarChart'
 import { PieChart } from '@/components/charts/PieChart'
 import { DB_CHART } from '@/lib/brand'
-import { LayoutDashboard, Zap, Server, ChevronDown, ChevronRight, Layers, RefreshCw, Users, Info, Tag, Boxes } from 'lucide-react'
+import { LayoutDashboard, Zap, Layers, Users, Boxes, Tag } from 'lucide-react'
 
 /* ── helpers ──────────────────────────────────────────────────── */
 
@@ -60,7 +56,6 @@ function fmtNumber(v: number): string {
 const TABS = [
   { key: 'overview', label: 'Cost Overview', icon: LayoutDashboard },
   { key: 'services', label: 'By Gateway Service', icon: Boxes },
-  { key: 'endpoints', label: 'By Serving Endpoint', icon: Server },
   { key: 'tokens', label: 'Token Usage', icon: Zap },
   { key: 'products', label: 'All Products', icon: Layers },
 ] as const
@@ -87,7 +82,7 @@ function WorkspaceSelector({
     workspaceOption(
       String(ws.workspace_id),
       wsDir,
-      Number(ws.endpoint_count) > 0 ? `${ws.endpoint_count} endpoints` : undefined,
+      Number(ws.endpoint_count) > 0 ? `${ws.endpoint_count} gateway endpoints` : undefined,
     ),
   )
   return (
@@ -108,8 +103,6 @@ export default function GovernancePage() {
   const [days, setDays] = useState(30)
   const [tab, setTab] = useState<TabKey>('overview')
   const [workspaceId, setWorkspaceId] = usePersistedWorkspaceFilter('ws-filter:governance', ALL_WORKSPACES)
-  // Track local refresh completion time so the age display updates immediately
-  const [localRefreshTime, setLocalRefreshTime] = useState<Date | null>(null)
 
   // Multi-select workspace filter. The persisted value is a comma-joined list of
   // ids (or the ALL_WORKSPACES sentinel = every workspace).
@@ -119,32 +112,11 @@ export default function GovernancePage() {
   const setWorkspaceIds = (ids: string[]) =>
     setWorkspaceId(ids.length ? ids.join(',') : ALL_WORKSPACES)
 
-  // ★ Single composite fetch: ALL billing data in one request (~0.8 s)
+  // ★ Single composite fetch: ALL Unity Gateway billing data in one request (~0.8 s)
   const { data: pageData, isLoading } = useBillingPageData(days, workspaceIds)
 
-  // Refresh mutation (still separate — it's a POST, not a read)
-  const refreshMutation = useBillingRefresh()
-
-  // Poll cache status (10 s) — used to detect when background refresh finishes
-  const { data: liveCacheStatus } = useBillingCacheStatus()
-  const queryClient = useQueryClient()
-  const wasRefreshing = useRef(false)
-
-  // When liveCacheStatus.is_refreshing goes from true → false, reload billing data
-  useEffect(() => {
-    if (liveCacheStatus?.is_refreshing) {
-      wasRefreshing.current = true
-    } else if (wasRefreshing.current) {
-      wasRefreshing.current = false
-      setLocalRefreshTime(new Date()) // record completion time locally
-      queryClient.invalidateQueries({ queryKey: ['billing'] })
-    }
-  }, [liveCacheStatus?.is_refreshing, queryClient])
-
-  // Prefer live cache status (polled) over the composite snapshot
-  const cacheStatus = liveCacheStatus ?? pageData?.cache_status
-  const cacheSource = cacheStatus?.caches ?? (pageData?.cache_status?.caches as any)
-  // Use the MOST RECENT refresh time (max) — the oldest would show a stale cache that may never be refreshed
+  // Freshness comes from the composite snapshot (billing_cache_meta, stamped by the workflow).
+  const cacheSource = pageData?.cache_status?.caches
   const newestRefresh = cacheSource
     ? Object.values(cacheSource).reduce<string | null>((newest: string | null, c: any) => {
         if (!c.last_refreshed) return newest
@@ -152,14 +124,8 @@ export default function GovernancePage() {
         return c.last_refreshed > newest ? c.last_refreshed : newest
       }, null)
     : null
-
-  // Use local refresh timestamp if it's newer than what the backend reports
-  const backendMs = newestRefresh ? new Date(newestRefresh).getTime() : 0
-  const localMs = localRefreshTime?.getTime() ?? 0
-  const effectiveMs = Math.max(backendMs, localMs)
-
-  const cacheAge = effectiveMs > 0
-    ? Math.round((Date.now() - effectiveMs) / 60_000)
+  const cacheAge = newestRefresh
+    ? Math.round((Date.now() - new Date(newestRefresh).getTime()) / 60_000)
     : null
 
   return (
@@ -169,31 +135,18 @@ export default function GovernancePage() {
         <div>
           <h2 className="text-2xl font-bold text-gray-900 dark:text-gray-100">Governance</h2>
           <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-            Cost attribution and token usage from Databricks system tables
+            Model spend and token usage for traffic routed through Unity Gateway. Unity Gateway itself only bills inference-table and trace ingestion; the spend here is the models it routes to.
           </p>
         </div>
         <div className="flex items-center gap-3">
-          {/* Cache freshness + refresh */}
-          <div className="flex items-center gap-2 text-xs text-gray-400 dark:text-gray-500">
-            {cacheStatus?.is_refreshing ? (
-              <span className="flex items-center gap-1 text-blue-500">
-                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                Refreshing…
-              </span>
-            ) : cacheAge !== null ? (
-              <span>{cacheAge < 60 ? `${cacheAge}m ago` : `${Math.round(cacheAge / 60)}h ago`}</span>
-            ) : (
-              <span>No cache</span>
-            )}
-            <button
-              onClick={() => refreshMutation.mutate(90)}
-              disabled={refreshMutation.isPending || cacheStatus?.is_refreshing}
-              className="p-1.5 rounded-md hover:bg-gray-100 dark:hover:bg-gray-700 disabled:opacity-40 transition-colors"
-              title="Reload the latest synced data. Billing is recomputed by the discovery workflow every 30 min (system.billing.usage itself lags ~24h)."
-            >
-              <RefreshCw className={`w-4 h-4 ${refreshMutation.isPending ? 'animate-spin text-blue-500' : 'text-gray-500 dark:text-gray-400'}`} />
-            </button>
-          </div>
+          <span
+            className="text-xs text-gray-400 dark:text-gray-500"
+            title="Billing is recomputed by the discovery workflow every 30 min (system.billing.usage itself lags ~24h)."
+          >
+            {cacheAge !== null
+              ? `Synced ${cacheAge < 60 ? `${cacheAge}m` : `${Math.round(cacheAge / 60)}h`} ago`
+              : 'No sync yet'}
+          </span>
 
           <WorkspaceSelector
             values={workspaceIds}
@@ -239,7 +192,6 @@ export default function GovernancePage() {
       {/* Tab content — all data from pageData, zero extra fetches */}
       {tab === 'overview' && <OverviewTab data={pageData} loading={isLoading} />}
       {tab === 'services' && <ServiceCostTab data={pageData} />}
-      {tab === 'endpoints' && <EndpointCostsTab data={pageData} />}
       {tab === 'tokens' && <TokenUsageTab data={pageData} />}
       {tab === 'products' && <AllProductsTab data={pageData} />}
     </div>
@@ -283,7 +235,7 @@ function OverviewTab({ data, loading }: { data?: BillingPageData; loading: boole
       {/* KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KpiCard
-          title="Total Serving Cost"
+          title="Model Spend via Unity Gateway"
           value={loading ? '…' : fmtCost(summary?.total_cost_usd || 0)}
         />
         <KpiCard
@@ -291,12 +243,12 @@ function OverviewTab({ data, loading }: { data?: BillingPageData; loading: boole
           value={loading ? '…' : fmtNumber(summary?.total_dbus || 0)}
         />
         <KpiCard
-          title="Endpoints Billed"
+          title="Gateway Endpoints"
           value={loading ? '…' : String(summary?.endpoint_count || 0)}
           format="number"
         />
         <KpiCard
-          title="Avg Daily Cost"
+          title="Avg Daily Model Spend"
           value={loading ? '…' : fmtCost(avgDailyCost)}
         />
       </div>
@@ -305,7 +257,7 @@ function OverviewTab({ data, loading }: { data?: BillingPageData; loading: boole
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">Daily Serving Cost ($)</CardTitle>
+            <CardTitle className="text-base">Daily Model Spend via Unity Gateway ($)</CardTitle>
           </CardHeader>
           <CardContent>
             {costTrend.length ? (
@@ -317,7 +269,7 @@ function OverviewTab({ data, loading }: { data?: BillingPageData; loading: boole
         </Card>
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">Daily DBU Consumption</CardTitle>
+            <CardTitle className="text-base">Daily DBU Consumption (Unity Gateway)</CardTitle>
           </CardHeader>
           <CardContent>
             {dbuTrend.length ? (
@@ -363,14 +315,14 @@ function OverviewTab({ data, loading }: { data?: BillingPageData; loading: boole
       </div>
 
       {/* Cost by user */}
-      <CostByUserSection costByUser={data?.cost_by_user || []} source={data?.cost_by_user_source || 'estimate'} />
+      <CostByUserSection costByUser={data?.cost_by_user || []} />
     </div>
   )
 }
 
 /* ── Cost by User (used in Overview tab) ─────────────────────── */
 
-function CostByUserSection({ costByUser, source = 'estimate' }: { costByUser: any[]; source?: 'actual' | 'estimate' }) {
+function CostByUserSection({ costByUser }: { costByUser: any[] }) {
   const [page, setPage] = useState(0)
   const [pageSize, setPageSize] = useState(10)
   const { sort, toggle } = useSort<string>('total_cost_usd')
@@ -392,34 +344,11 @@ function CostByUserSection({ costByUser, source = 'estimate' }: { costByUser: an
       <Card>
         <CardHeader>
           <CardTitle className="text-base flex items-center gap-2">
-            <Users className="w-4 h-4 text-blue-600" /> Top Users by Serving Cost
-            <span className="group relative ml-1 inline-flex">
-              <span
-                tabIndex={0}
-                aria-label="How this is calculated"
-                className={`px-1.5 py-0.5 rounded text-[10px] font-medium cursor-help inline-flex items-center gap-0.5 outline-none ${
-                  source === 'actual'
-                    ? 'bg-green-100 text-green-700 dark:bg-green-900/40 dark:text-green-300'
-                    : 'bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300'
-                }`}
-              >
-                {source === 'actual' ? 'Actual' : 'Estimated'}
-                <Info className="w-2.5 h-2.5 opacity-70" />
-              </span>
-              <span
-                role="tooltip"
-                className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 hidden w-64 rounded-lg border border-gray-200 bg-white p-3 text-left text-[11px] font-normal leading-relaxed text-gray-600 shadow-lg group-hover:block group-focus-within:block dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300"
-              >
-                <span className="mb-1 block font-semibold text-gray-900 dark:text-gray-100">How per-user cost is calculated</span>
-                <span className={`block ${source === 'actual' ? 'text-green-700 dark:text-green-300' : 'opacity-70'}`}>
-                  <strong>Actual</strong> — real per-user dollars attributed by Unity Gateway (<code>system.billing.usage</code>).
-                </span>
-                <span className={`mt-1.5 block ${source === 'actual' ? 'opacity-70' : 'text-amber-700 dark:text-amber-300'}`}>
-                  <strong>Estimated</strong> — each endpoint’s total cost split across users by their share of tokens. Shown when Unity Gateway attribution isn’t available yet.
-                </span>
-              </span>
-            </span>
+            <Users className="w-4 h-4 text-blue-600" /> Top Users by Model Spend
           </CardTitle>
+          <p className="text-[11px] text-gray-400 dark:text-gray-500">
+            Attributed to the identity that ran each gateway request (<code>identity_metadata.run_by</code>).
+          </p>
         </CardHeader>
         <CardContent>
           {barData.length ? (
@@ -466,198 +395,48 @@ function CostByUserSection({ costByUser, source = 'estimate' }: { costByUser: an
   )
 }
 
-/* ── Cost by Tag (section of the Endpoint Costs tab) ──────────── */
+/* ── Token Usage by Requester type (used in Token Usage tab) ─── */
 
-// Human labels for the allowlisted tag keys emitted by workflow 09.
-const TAG_KEY_LABELS: Record<string, string> = {
-  project: 'Project',
-  team: 'Team',
-  environment: 'Environment',
-  app: 'App',
-  agent: 'Agent',
-  owner: 'Owner',
-  cost_center: 'Cost Center',
-  business_unit: 'Business Unit',
-  use_case: 'Use Case',
-  source: 'Source',
-}
-
-function prettyTagKey(k: string): string {
-  return TAG_KEY_LABELS[k] || k.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase())
-}
-
-function CostByTagSection({ data }: { data?: BillingPageData }) {
-  const rows = useMemo<CostByTagRow[]>(() => data?.cost_by_tag || [], [data])
-
-  // Distinct tag keys present, ordered by total cost so the busiest is first.
-  const tagKeys = useMemo(() => {
-    const totals: Record<string, number> = {}
-    for (const r of rows) totals[r.tag_key] = (totals[r.tag_key] || 0) + Number(r.total_cost_usd || 0)
-    return Object.keys(totals).sort((a, b) => totals[b] - totals[a])
-  }, [rows])
-
-  const [selectedKey, setSelectedKey] = useState<string>('')
-  // Default to the top tag key once data arrives; keep a valid selection if the
-  // key set changes across refreshes.
-  useEffect(() => {
-    if (tagKeys.length && !tagKeys.includes(selectedKey)) setSelectedKey(tagKeys[0])
-  }, [tagKeys, selectedKey])
-
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const { sort, toggle } = useSort<string>('total_cost_usd')
-
-  // Reset to the first page whenever the tag key changes.
-  useEffect(() => setPage(0), [selectedKey])
-
-  const keyRows = useMemo(() => rows.filter((r) => r.tag_key === selectedKey), [rows, selectedKey])
-
-  const sorted = useMemo(() => sortRows(keyRows, sort, (r: CostByTagRow, k) => {
-    if (k === 'tag_value') return (r.tag_value || '').toLowerCase()
-    // "% of Key" is monotonic with cost within a single key, so sort by cost.
-    if (k === 'pct') return Number(r.total_cost_usd || 0)
-    return Number((r as any)[k] || 0)
-  }), [keyRows, sort])
-
-  const paged = sorted.slice(page * pageSize, (page + 1) * pageSize)
-
-  const keyTotal = useMemo(() => keyRows.reduce((s, r) => s + Number(r.total_cost_usd || 0), 0), [keyRows])
-
-  const barData = useMemo(() =>
-    [...keyRows]
-      .sort((a, b) => Number(b.total_cost_usd || 0) - Number(a.total_cost_usd || 0))
-      .slice(0, 10)
-      .map((r) => ({
-        name: (r.tag_value || '—').length > 25 ? (r.tag_value || '—').slice(0, 25) + '…' : (r.tag_value || '—'),
-        value: Math.round(Number(r.total_cost_usd || 0) * 100) / 100,
-      })),
-    [keyRows])
-
-  // Secondary section of the Endpoint Costs tab — render nothing when there is
-  // no tagged usage rather than a large empty-state card.
-  if (rows.length === 0) return null
-
-  return (
-    <div className="space-y-4 pt-2">
-      <div className="border-t border-gray-100 dark:border-gray-700/50 pt-6">
-        <h3 className="text-sm font-semibold text-gray-900 dark:text-gray-100 flex items-center gap-2">
-          <Tag className="w-4 h-4 text-blue-600" /> Cost Attribution by Tag
-        </h3>
-      </div>
-      {/* Key selector + explainer */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <Tag className="w-4 h-4 text-gray-400 dark:text-gray-500" />
-          <select
-            value={selectedKey}
-            onChange={(e) => setSelectedKey(e.target.value)}
-            className="border rounded-lg px-3 py-2 text-sm min-w-[200px] dark:bg-gray-700 dark:border-gray-600 dark:text-gray-200"
-          >
-            {tagKeys.map((k) => (
-              <option key={k} value={k}>{prettyTagKey(k)}</option>
-            ))}
-          </select>
-        </div>
-        <span className="text-xs text-gray-400 dark:text-gray-500">
-          Model-serving cost attributed by custom tag. Windowed total owned by the discovery workflow.
-        </span>
-      </div>
-
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base flex items-center gap-2">
-              <Tag className="w-4 h-4 text-blue-600" /> Top {prettyTagKey(selectedKey)} values by cost
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            {barData.length ? (
-              <BarChart data={barData} dataKey="value" nameKey="name" multiColor height={300} />
-            ) : (
-              <div className="text-gray-400 dark:text-gray-500 text-center py-12">No data</div>
-            )}
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base flex items-center gap-2">
-              <Tag className="w-4 h-4 text-blue-600" /> {prettyTagKey(selectedKey)} Detail
-              <span className="ml-1 text-xs font-normal text-gray-400">· {fmtCost(keyTotal)} total</span>
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b text-gray-500 dark:text-gray-400 dark:border-gray-700">
-                    <SortableHeader label={prettyTagKey(selectedKey)} sortKey="tag_value" current={sort} onToggle={toggle} />
-                    <SortableHeader label="Cost ($)" sortKey="total_cost_usd" current={sort} onToggle={toggle} align="right" />
-                    <SortableHeader label="% of Key" sortKey="pct" current={sort} onToggle={toggle} align="right" />
-                  </tr>
-                </thead>
-                <tbody>
-                  {paged.map((r) => (
-                    <tr key={r.tag_value} className="border-b border-gray-100 dark:border-gray-700/50">
-                      <td className="py-2 text-xs font-mono truncate max-w-[240px]">{r.tag_value || '—'}</td>
-                      <td className="py-2 text-right font-medium">{fmtCost(Number(r.total_cost_usd || 0))}</td>
-                      <td className="py-2 text-right text-gray-500">
-                        {keyTotal > 0 ? ((Number(r.total_cost_usd || 0) / keyTotal) * 100).toFixed(1) : '0.0'}%
-                      </td>
-                    </tr>
-                  ))}
-                  {keyRows.length === 0 && (
-                    <tr><td colSpan={3} className="py-8 text-center text-gray-400">No data for this tag</td></tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-            <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-          </CardContent>
-        </Card>
-      </div>
-    </div>
-  )
-}
-
-/* ── Token Usage by User (used in Token Usage tab) ───────────── */
-
-function TokensByUserSection({ tokensByUser }: { tokensByUser: any[] }) {
+function TokensByRequesterSection({ rows }: { rows: any[] }) {
   const [page, setPage] = useState(0)
   const [pageSize, setPageSize] = useState(10)
   const { sort, toggle } = useSort<string>('total_tokens')
 
-  const sorted = useMemo(() => sortRows(tokensByUser, sort, (r: any, k) => {
-    if (k === 'user_identity') return (r.user_identity || 'unknown').toLowerCase()
+  const sorted = useMemo(() => sortRows(rows, sort, (r: any, k) => {
+    if (k === 'requester_type') return (r.requester_type || '').toLowerCase()
     return Number(r[k] || 0)
-  }), [tokensByUser, sort])
+  }), [rows, sort])
 
-  const barData = tokensByUser.slice(0, 10).map((u: any) => ({
-    name: (u.user_identity || 'unknown').length > 25 ? (u.user_identity || 'unknown').slice(0, 25) + '…' : (u.user_identity || 'unknown'),
+  const barData = rows.slice(0, 10).map((u: any) => ({
+    name: u.requester_type || 'unknown',
     value: Number(u.total_tokens || 0),
   }))
 
-  const pagedUsers = sorted.slice(page * pageSize, (page + 1) * pageSize)
+  const pagedRows = sorted.slice(page * pageSize, (page + 1) * pageSize)
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <Card>
         <CardHeader>
           <CardTitle className="text-base flex items-center gap-2">
-            <Users className="w-4 h-4 text-purple-600" /> Top Users by Token Usage
+            <Users className="w-4 h-4 text-purple-600" /> Tokens by Requester Type
           </CardTitle>
+          <p className="text-[11px] text-gray-400 dark:text-gray-500">
+            The gateway usage fact records the requester type, not the individual user. Per-user cost is on the Cost Overview.
+          </p>
         </CardHeader>
         <CardContent>
           {barData.length ? (
             <BarChart data={barData} dataKey="value" nameKey="name" multiColor height={300} />
           ) : (
-            <div className="text-gray-400 dark:text-gray-500 text-center py-12">No user-level token data</div>
+            <div className="text-gray-400 dark:text-gray-500 text-center py-12">No requester token data</div>
           )}
         </CardContent>
       </Card>
       <Card>
         <CardHeader>
           <CardTitle className="text-base flex items-center gap-2">
-            <Users className="w-4 h-4 text-purple-600" /> Token Usage by User Detail
+            <Users className="w-4 h-4 text-purple-600" /> Requester Type Detail
           </CardTitle>
         </CardHeader>
         <CardContent>
@@ -665,7 +444,7 @@ function TokensByUserSection({ tokensByUser }: { tokensByUser: any[] }) {
             <table className="w-full text-sm">
               <thead>
                 <tr className="border-b text-gray-500 dark:text-gray-400 dark:border-gray-700">
-                  <SortableHeader label="User" sortKey="user_identity" current={sort} onToggle={toggle} />
+                  <SortableHeader label="Requester" sortKey="requester_type" current={sort} onToggle={toggle} />
                   <SortableHeader label="Requests" sortKey="request_count" current={sort} onToggle={toggle} align="right" />
                   <SortableHeader label="Input Tokens" sortKey="total_input_tokens" current={sort} onToggle={toggle} align="right" />
                   <SortableHeader label="Output Tokens" sortKey="total_output_tokens" current={sort} onToggle={toggle} align="right" />
@@ -673,17 +452,17 @@ function TokensByUserSection({ tokensByUser }: { tokensByUser: any[] }) {
                 </tr>
               </thead>
               <tbody>
-                {pagedUsers.map((u: any) => (
-                  <tr key={u.user_identity} className="border-b border-gray-100 dark:border-gray-700/50">
-                    <td className="py-2 text-xs font-mono truncate max-w-[200px]">{u.user_identity || 'unknown'}</td>
+                {pagedRows.map((u: any, i: number) => (
+                  <tr key={`${u.requester_type}-${i}`} className="border-b border-gray-100 dark:border-gray-700/50">
+                    <td className="py-2 text-xs font-mono truncate max-w-[200px]">{u.requester_type || 'unknown'}</td>
                     <td className="py-2 text-right">{fmtNumber(Number(u.request_count || 0))}</td>
                     <td className="py-2 text-right">{fmtNumber(Number(u.total_input_tokens || 0))}</td>
                     <td className="py-2 text-right">{fmtNumber(Number(u.total_output_tokens || 0))}</td>
                     <td className="py-2 text-right font-medium">{fmtNumber(Number(u.total_tokens || 0))}</td>
                   </tr>
                 ))}
-                {tokensByUser.length === 0 && (
-                  <tr><td colSpan={5} className="py-8 text-center text-gray-400">No user token data</td></tr>
+                {rows.length === 0 && (
+                  <tr><td colSpan={5} className="py-8 text-center text-gray-400">No requester token data</td></tr>
                 )}
               </tbody>
             </table>
@@ -694,8 +473,6 @@ function TokensByUserSection({ tokensByUser }: { tokensByUser: any[] }) {
     </div>
   )
 }
-
-/* ── Endpoint Costs Tab ───────────────────────────────────────── */
 
 /* ── By Gateway Service (Unity Gateway-attributed serving cost) ──── */
 
@@ -725,8 +502,8 @@ function ServiceCostTab({ data }: { data?: BillingPageData }) {
       <div className="space-y-6">
       <Card><CardContent className="py-12 text-center text-gray-400 dark:text-gray-500">
         No Unity Gateway-attributed serving cost in this window. Cost is attributed to a service only for
-        traffic routed through Unity Gateway (pay-per-token models) — legacy serving-endpoint cost is under
-        <strong> By Serving Endpoint</strong>.
+        traffic routed through Unity Gateway. Serving endpoints that are not on the gateway are under
+        <strong> Unity Gateway › Legacy AI Gateway</strong>.
       </CardContent></Card>
       <UnitEconomicsCard />
       <TagSpendCard />
@@ -736,7 +513,7 @@ function ServiceCostTab({ data }: { data?: BillingPageData }) {
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-        <KpiCard title="Gateway-Attributed Cost" value={fmtCost(total)} />
+        <KpiCard title="Model Spend via Unity Gateway" value={fmtCost(total)} />
         <KpiCard title="Services Billed" value={rows.length} format="number" />
         <KpiCard title="Top Service Share" value={total ? `${Math.round((sorted[0]?.cost || 0) / total * 100)}%` : '—'} />
       </div>
@@ -910,134 +687,12 @@ function TagSpendCard() {
   )
 }
 
-function EndpointCostsTab({ data }: { data?: BillingPageData }) {
-  const summary = data?.summary
-  const [expanded, setExpanded] = useState<string | null>(null)
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const { sort, toggle } = useSort<string>('cost')
-
-  const totalCost = summary?.total_cost_usd || 1
-
-  const endpoints = useMemo(() => {
-    const raw = Object.entries(summary?.cost_by_endpoint || {})
-      .map(([name, cost]) => ({
-        name,
-        cost: Number(cost),
-        dbus: Number(summary?.dbus_by_endpoint?.[name] || 0),
-        pct: totalCost > 0 ? (Number(cost) / totalCost) * 100 : 0,
-      }))
-    return sortRows(raw, sort ?? { key: 'cost', dir: 'desc' }, (r, k) => {
-      if (k === 'name') return r.name.toLowerCase()
-      return (r as any)[k]
-    })
-  }, [summary, sort, totalCost])
-
-  const pagedEndpoints = endpoints.slice(page * pageSize, (page + 1) * pageSize)
-
-  return (
-    <div className="space-y-4">
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base flex items-center gap-2">
-              <Server className="w-4 h-4" />
-              Cost Attribution by Endpoint ({endpoints.length})
-            </CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b text-gray-500 dark:text-gray-400 dark:border-gray-700">
-                    <th className="pb-2 font-medium pl-1 w-6"></th>
-                    <SortableHeader label="Endpoint" sortKey="name" current={sort} onToggle={toggle} />
-                    <SortableHeader label="Cost ($)" sortKey="cost" current={sort} onToggle={toggle} align="right" />
-                    <SortableHeader label="DBUs" sortKey="dbus" current={sort} onToggle={toggle} align="right" />
-                    <SortableHeader label="% of Total" sortKey="pct" current={sort} onToggle={toggle} align="right" />
-                  </tr>
-                </thead>
-                <tbody>
-                  {pagedEndpoints.map((ep) => {
-                    const isExpanded = expanded === ep.name
-                    return (
-                      <tr
-                        key={ep.name}
-                        className="border-b border-gray-100 dark:border-gray-700/50 cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-700/50 transition-colors"
-                        onClick={() => setExpanded(isExpanded ? null : ep.name)}
-                      >
-                        <td className="py-2 pl-1">
-                          {isExpanded ? (
-                            <ChevronDown className="w-3.5 h-3.5 text-gray-400" />
-                          ) : (
-                            <ChevronRight className="w-3.5 h-3.5 text-gray-400" />
-                          )}
-                        </td>
-                        <td className="py-2 font-medium font-mono text-xs truncate max-w-[180px]">{ep.name}</td>
-                        <td className="py-2 text-right">{fmtCost(ep.cost)}</td>
-                        <td className="py-2 text-right">{fmtNumber(ep.dbus)}</td>
-                        <td className="py-2 text-right">
-                          <div className="flex items-center justify-end gap-2">
-                            <div className="w-16 h-2 bg-gray-100 dark:bg-gray-700 rounded-full overflow-hidden">
-                              <div
-                                className="h-full rounded-full"
-                                style={{
-                                  width: `${Math.min(ep.pct, 100)}%`,
-                                  backgroundColor: DB_CHART.primary,
-                                }}
-                              />
-                            </div>
-                            <span className="text-gray-500 dark:text-gray-400 w-12 text-right text-xs">{ep.pct.toFixed(1)}%</span>
-                          </div>
-                        </td>
-                      </tr>
-                    )
-                  })}
-                  {endpoints.length === 0 && (
-                    <tr>
-                      <td colSpan={5} className="py-8 text-center text-gray-400">
-                        No cost data available
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-            <TablePagination page={page} totalItems={endpoints.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-          </CardContent>
-        </Card>
-
-        {/* Top 10 cost pie chart */}
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Top 10 Most Expensive Endpoints</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {endpoints.length > 0 ? (
-              <PieChart
-                data={endpoints.slice(0, 10).map((ep) => ({
-                  name: ep.name.length > 30 ? ep.name.slice(0, 30) + '…' : ep.name,
-                  value: Math.round(ep.cost * 100) / 100,
-                }))}
-              />
-            ) : (
-              <div className="text-gray-400 dark:text-gray-500 text-center py-12">No data</div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Cost attribution by custom tag (moved here from its own tab) */}
-      <CostByTagSection data={data} />
-    </div>
-  )
-}
-
 /* ── Token Usage Tab ──────────────────────────────────────────── */
 
 function TokenUsageTab({ data }: { data?: BillingPageData }) {
   const tokens = data?.tokens || []
   const dailyTokens = data?.daily_tokens || []
+  const requesters = data?.tokens_by_requester || []
 
   const totalInputTokens = tokens.reduce((s: number, r: any) => s + Number(r.total_input_tokens || 0), 0)
   const totalOutputTokens = tokens.reduce((s: number, r: any) => s + Number(r.total_output_tokens || 0), 0)
@@ -1054,16 +709,20 @@ function TokenUsageTab({ data }: { data?: BillingPageData }) {
     value: Number(r.request_count || 0),
   }))
 
-  // Top endpoints by token usage
-  const topEndpoints = tokens
+  // Top Unity Gateway services by total tokens
+  const topServices = tokens
     .slice(0, 10)
     .map((r: any) => ({
-      name: r.endpoint_name?.length > 35 ? r.endpoint_name.slice(0, 35) + '…' : r.endpoint_name,
+      name: (r.service_name || 'unknown').length > 35 ? (r.service_name || 'unknown').slice(0, 35) + '…' : (r.service_name || 'unknown'),
       value: Number(r.total_tokens || 0),
     }))
 
   return (
     <div className="space-y-6">
+      <p className="text-xs text-gray-400 dark:text-gray-500">
+        Unity Gateway requests and tokens. These figures cover at most the last 30 days, whatever range is selected.
+      </p>
+
       {/* KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <KpiCard title="Total Input Tokens" value={fmtNumber(totalInputTokens)} />
@@ -1108,29 +767,28 @@ function TokenUsageTab({ data }: { data?: BillingPageData }) {
         </Card>
       </div>
 
-      {/* Top endpoints by token usage bar */}
-      {topEndpoints.length > 0 && (
+      {/* Top services by token usage bar */}
+      {topServices.length > 0 && (
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">Top Endpoints by Total Tokens</CardTitle>
+            <CardTitle className="text-base">Top Services by Total Tokens</CardTitle>
           </CardHeader>
           <CardContent>
-            <BarChart data={topEndpoints} dataKey="value" nameKey="name" multiColor height={350} />
+            <BarChart data={topServices} dataKey="value" nameKey="name" multiColor height={350} />
           </CardContent>
         </Card>
       )}
 
       {/* Detailed table */}
       <TokenBreakdownTable tokens={tokens} />
-    
 
-      {/* Token usage by user */}
-      <TokensByUserSection tokensByUser={data?.tokens_by_user || []} />
+      {/* Token usage by requester type */}
+      <TokensByRequesterSection rows={requesters} />
     </div>
   )
 }
 
-/* ── Token Breakdown Table (paginated) ────────────────────────── */
+/* ── Token Breakdown Table (paginated, per Unity Gateway service) ─ */
 
 function TokenBreakdownTable({ tokens }: { tokens: any[] }) {
   const [page, setPage] = useState(0)
@@ -1138,7 +796,7 @@ function TokenBreakdownTable({ tokens }: { tokens: any[] }) {
   const { sort, toggle } = useSort<string>('total_tokens')
 
   const sorted = useMemo(() => sortRows(tokens, sort, (r: any, k) => {
-    if (k === 'endpoint_name') return (r.endpoint_name || '').toLowerCase()
+    if (k === 'service_name') return (r.service_name || '').toLowerCase()
     return Number(r[k] || 0)
   }), [tokens, sort])
 
@@ -1149,7 +807,7 @@ function TokenBreakdownTable({ tokens }: { tokens: any[] }) {
       <CardHeader>
         <CardTitle className="text-base flex items-center gap-2">
           <Zap className="w-4 h-4" />
-          Per-Endpoint Token Breakdown
+          Per-Service Token Breakdown
         </CardTitle>
       </CardHeader>
       <CardContent>
@@ -1157,19 +815,24 @@ function TokenBreakdownTable({ tokens }: { tokens: any[] }) {
           <table className="w-full text-sm">
             <thead>
               <tr className="border-b text-gray-500 dark:text-gray-400 dark:border-gray-700">
-                <SortableHeader label="Endpoint" sortKey="endpoint_name" current={sort} onToggle={toggle} />
+                <SortableHeader label="Service" sortKey="service_name" current={sort} onToggle={toggle} />
                 <SortableHeader label="Requests" sortKey="request_count" current={sort} onToggle={toggle} align="right" />
                 <SortableHeader label="Input Tokens" sortKey="total_input_tokens" current={sort} onToggle={toggle} align="right" />
                 <SortableHeader label="Output Tokens" sortKey="total_output_tokens" current={sort} onToggle={toggle} align="right" />
                 <SortableHeader label="Total Tokens" sortKey="total_tokens" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="Avg In" sortKey="avg_input_tokens" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="Avg Out" sortKey="avg_output_tokens" current={sort} onToggle={toggle} align="right" />
+                <SortableHeader label="Avg In / req" sortKey="avg_input_tokens" current={sort} onToggle={toggle} align="right" />
+                <SortableHeader label="Avg Out / req" sortKey="avg_output_tokens" current={sort} onToggle={toggle} align="right" />
               </tr>
             </thead>
             <tbody>
-              {pagedTokens.map((r: any) => (
-                <tr key={r.endpoint_name} className="border-b border-gray-100 dark:border-gray-700/50">
-                  <td className="py-2 font-mono text-xs">{r.endpoint_name}</td>
+              {pagedTokens.map((r: any, i: number) => (
+                <tr key={`${r.service_name}-${i}`} className="border-b border-gray-100 dark:border-gray-700/50">
+                  <td className="py-2 font-mono text-xs">
+                    {r.service_name || 'unknown'}
+                    {r.service_type && (
+                      <Badge variant="default" className="ml-2 text-[10px]">{SVC_TYPE_LABEL[r.service_type] || r.service_type}</Badge>
+                    )}
+                  </td>
                   <td className="py-2 text-right">{fmtNumber(Number(r.request_count || 0))}</td>
                   <td className="py-2 text-right">{fmtNumber(Number(r.total_input_tokens || 0))}</td>
                   <td className="py-2 text-right">{fmtNumber(Number(r.total_output_tokens || 0))}</td>
@@ -1181,7 +844,7 @@ function TokenBreakdownTable({ tokens }: { tokens: any[] }) {
               {tokens.length === 0 && (
                 <tr>
                   <td colSpan={7} className="py-8 text-center text-gray-400">
-                    No token usage data
+                    No Unity Gateway token usage
                   </td>
                 </tr>
               )}

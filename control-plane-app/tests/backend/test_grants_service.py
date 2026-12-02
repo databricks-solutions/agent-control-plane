@@ -389,3 +389,38 @@ def test_remove_leaves_is_owner_out_of_the_reset_acl(http):
     assert gs.update_grants("genie_space", "sp1", "data", [], ["CAN_RUN"], "tok")["ok"]
     put = [kw for m, _, kw in h.calls if m == "PUT"][0]
     assert put["json"] == {"access_control_list": [{"group_name": "eng", "permission_level": "CAN_VIEW"}]}
+
+
+class TestIsaacReviewFixes:
+    def test_ug_service_kind_without_token_goes_through_grants_service_as_sp(self, app_client, mock_user_info, monkeypatch):
+        from backend.config import settings
+        monkeypatch.setattr(settings, "obo_enabled", False)
+        mock_user_info.username, mock_user_info.token = "service-principal", ""
+        with patch("backend.services.grants_service.update_grants", return_value={"ok": True, "via": "app"}) as up, \
+             patch("backend.api.access.grant_permission") as legacy:
+            r = app_client.post("/api/v1/admin/permissions/grant", json={
+                "resource_type": "mcp_service", "resource_name": "c.s.m", "principal": "g", "privileges": ["EXECUTE"]})
+        assert r.status_code == 200
+        assert up.call_args.kwargs["user_token"] == ""
+        legacy.assert_not_called()
+
+    def test_resource_permissions_include_inherited(self):
+        from backend.services import access_service
+        body = {"grants": [{"principal": "g", "privileges": ["EXECUTE"],
+                            "inherited": [{"privilege": "USE CATALOG", "from": "catalog c"}]},
+                           {"principal": "h", "privileges": [], "inherited": [{"privilege": "EXECUTE", "from": "schema c.s"}]}]}
+        with patch("backend.services.grants_service.get_grants", return_value=body):
+            rows = access_service.get_resource_permissions("model_service", "c.s.m", "tok")
+        assert {"principal": "h", "principal_type": "group", "permission": "EXECUTE",
+                "inherited": True, "inherited_from": "schema c.s"} in rows
+        assert any(r["principal"] == "g" and not r["inherited"] for r in rows)
+
+    def test_principals_matrix_includes_inherited_access(self):
+        from backend.services import access_service
+        body = {"grants": [{"principal": "h", "privileges": [], "inherited": [{"privilege": "EXECUTE", "from": "schema c.s"}]}]}
+        with patch.object(access_service, "_ug_service_targets", return_value=[("c.s.m", "model_service")]), \
+             patch.object(access_service, "_ug_requesters", return_value=[]), \
+             patch("backend.services.grants_service.get_grants", return_value=body):
+            out = access_service.get_all_principals(days=7)
+        h = next(p for p in out if p["principal"] == "h")
+        assert h["resources"][0]["inherited"] is True and "schema c.s" in h["resources"][0]["permission"]

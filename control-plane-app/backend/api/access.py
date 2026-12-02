@@ -3,7 +3,7 @@
 All write endpoints require workspace-admin privileges (OBO auth).
 Read endpoints require any authenticated user.
 """
-from fastapi import APIRouter, Query, HTTPException, Depends, Request
+from fastapi import APIRouter, Query, HTTPException, Depends
 from pydantic import BaseModel
 from typing import Dict, Any, List, Optional
 from backend.services.access_service import (
@@ -35,23 +35,39 @@ class RevokeRequest(BaseModel):
 
 @router.get("/permissions")
 def list_permissions(
-    resource_type: str = Query(..., description="serving_endpoint, function, table, schema, catalog"),
-    resource_name: str = Query(..., description="Endpoint name or full UC name"),
+    resource_type: str = Query(
+        ..., description="model_service, mcp_service, model_provider_service (Unity Gateway), "
+                         "function, table, schema, catalog, or serving_endpoint (legacy)"),
+    resource_name: str = Query(..., description="UC full name, or endpoint name for serving_endpoint"),
     user: UserInfo = Depends(get_current_user),
 ) -> List[Dict[str, Any]]:
-    """Get permissions on a specific resource."""
+    """Get permissions on a specific resource. UC kinds are read as the caller."""
     from backend.utils.access_scope import sees_deploy_workspace
     if not sees_deploy_workspace(get_allowed_workspace_ids(user)):
         return []
-    return get_resource_permissions(resource_type, resource_name)
+    token = "" if _is_sp_fallback(user) else (user.token or "")
+    return get_resource_permissions(resource_type, resource_name, user_token=token)
+
+
+# Unity Gateway service kinds only exist in grants_service; the legacy app-SP helpers
+# (_grant_uc / _revoke_uc) don't know them.
+_UG_SERVICE_KINDS = {"model_service", "mcp_service", "model_provider_service"}
 
 
 def _as_user(resource_type: str, user: UserInfo) -> Optional[str]:
-    """The caller's token when this resource is a UC securable changed via
-    grants_service (SQL GRANT/REVOKE as the user); None → legacy app-SP path."""
+    """Token for grants_service, or None for the legacy app-SP path.
+
+    UC securables are changed as the caller when there's a user token. Without one
+    (no-OBO deployment; the route is admin-gated), Unity Gateway service kinds still
+    go through grants_service — as the app SP ("") — since the legacy path can't
+    handle them; other UC kinds keep the legacy path."""
     from backend.services.grants_service import UC_KINDS
     token = "" if _is_sp_fallback(user) else (user.token or "")
-    return token if (resource_type in UC_KINDS and token) else None
+    if resource_type in UC_KINDS and token:
+        return token
+    if resource_type in _UG_SERVICE_KINDS:
+        return ""
+    return None
 
 
 def _raise_if_failed(r: Dict[str, Any], action: str) -> None:
@@ -64,7 +80,7 @@ def grant(body: GrantRequest, user: UserInfo = Depends(require_admin)) -> Dict[s
     """Grant permissions on a resource (admin only). UC securables are changed as
     the caller; serving endpoints as the app SP."""
     token = _as_user(body.resource_type, user)
-    if token:
+    if token is not None:
         from backend.services import grants_service
         _raise_if_failed(grants_service.update_grants(
             body.resource_type, body.resource_name, body.principal, add=body.privileges, user_token=token), "Grant")
@@ -86,7 +102,7 @@ def revoke(body: RevokeRequest, user: UserInfo = Depends(require_admin)) -> Dict
     """Revoke permissions from a resource (admin only). UC securables are changed
     as the caller; serving endpoints as the app SP."""
     token = _as_user(body.resource_type, user)
-    if token:
+    if token is not None:
         from backend.services import grants_service
         _raise_if_failed(grants_service.update_grants(
             body.resource_type, body.resource_name, body.principal, remove=body.privileges, user_token=token), "Revoke")

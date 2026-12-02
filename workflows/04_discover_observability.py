@@ -53,7 +53,7 @@ dbutils.widgets.text("trace_retention_days", "90", "Trace cache retention window
 # workspace's gateway rejects cross-workspace REST calls from Databricks
 # Serverless / Apps Compute (HTTP 403 cert validation). Cross-workspace
 # observability is served by the UC SQL paths in the sibling tasks
-# (07_discover_uc_otel_traces, 08_discover_gateway_inference_logs) instead.
+# (07_discover_uc_otel_traces) instead.
 # Set this to "true" only for experimentation when platform constraints lift.
 dbutils.widgets.text("enable_cross_workspace_rest_fanout", "false",
                      "Tier 3 prototype — default false. See module docstring.")

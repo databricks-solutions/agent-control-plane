@@ -167,6 +167,7 @@ AI_AUDIT_SERVICES = [
     "agents", "agentFramework", "agentEvaluation", "supervisorAgent", "supervisor_agent",
     "mlflowExperiment", "mlflowTrace", "mlflowAcledArtifact", "modelRegistry",
     "genie", "genieChat", "aibiGenie", "mcpService", "vectorSearch",
+    "aiGateway", "aiGatewaySkills",
 ]
 AI_AUDIT_SUMMARY_SCHEMA = StructType([
     StructField("service_name",  StringType(), False),

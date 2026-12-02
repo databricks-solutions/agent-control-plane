@@ -761,6 +761,21 @@ function LakebaseHealthSection({ days, wsIds }: { days: number; wsIds: string[] 
 
   const health: LakebaseHealthRow[] = Array.isArray(healthRaw) ? healthRaw : []
   const waits: LakebaseWaitEventRow[] = Array.isArray(waitsRaw) ? waitsRaw : []
+  const waitSort = useSort<string>('wait_event_time', 'desc')
+  const [waitPage, setWaitPage] = useState(0)
+  const [waitPageSize, setWaitPageSize] = useState(10)
+  const sortedWaits = useMemo(() => sortRows(waits, waitSort.sort, (w: LakebaseWaitEventRow, k) => {
+    switch (k) {
+      case 'wait_event_name': return (w.wait_event_name || '').toLowerCase()
+      case 'wait_class_name': return (w.wait_class_name || '').toLowerCase()
+      case 'project': return `${w.project_name || ''} ${w.branch_name || ''}`.toLowerCase()
+      case 'wait_event_count': return Number(w.wait_event_count || 0)
+      case 'wait_event_time': return Number(w.wait_event_time || 0)
+      default: return null
+    }
+  }), [waits, waitSort.sort])
+  const waitPageSafe = Math.min(waitPage, Math.max(0, Math.ceil(sortedWaits.length / waitPageSize) - 1))
+  const pagedWaits = sortedWaits.slice(waitPageSafe * waitPageSize, (waitPageSafe + 1) * waitPageSize)
 
   const projectCount = new Set(health.map((r) => r.project_id)).size
   const peakConnections = health.reduce((m, r) => Math.max(m, Number(r.max_connections || 0)), 0)
@@ -864,16 +879,16 @@ function LakebaseHealthSection({ days, wsIds }: { days: number; wsIds: string[] 
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                    <th className="pb-2 pr-4 font-medium">Wait Event</th>
-                    <th className="pb-2 pr-4 font-medium">Class</th>
-                    <th className="pb-2 pr-4 font-medium">Project · Branch</th>
-                    <th className="pb-2 pr-4 font-medium text-right">Count</th>
-                    <th className="pb-2 font-medium text-right">Total Wait Time</th>
+                  <tr className="border-b border-gray-200 dark:border-gray-700">
+                    <SortableHeader label="Wait Event" sortKey="wait_event_name" current={waitSort.sort} onToggle={waitSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
+                    <SortableHeader label="Class" sortKey="wait_class_name" current={waitSort.sort} onToggle={waitSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
+                    <SortableHeader label="Project · Branch" sortKey="project" current={waitSort.sort} onToggle={waitSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
+                    <SortableHeader label="Count" sortKey="wait_event_count" current={waitSort.sort} onToggle={waitSort.toggle} align="right" className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
+                    <SortableHeader label="Total Wait Time" sortKey="wait_event_time" current={waitSort.sort} onToggle={waitSort.toggle} align="right" className="py-2 text-gray-500 dark:text-gray-400" />
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                  {waits.map((w, i) => (
+                  {pagedWaits.map((w, i) => (
                     <tr key={`${w.wait_event_name}-${w.project_name}-${i}`} className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
                       <td className="py-2 pr-4 text-xs font-medium text-gray-900 dark:text-gray-100">{w.wait_event_name}</td>
                       <td className="py-2 pr-4 text-xs text-gray-500">{w.wait_class_name}</td>
@@ -884,6 +899,7 @@ function LakebaseHealthSection({ days, wsIds }: { days: number; wsIds: string[] 
                   ))}
                 </tbody>
               </table>
+              <TablePagination page={waitPageSafe} totalItems={sortedWaits.length} pageSize={waitPageSize} onPageChange={setWaitPage} onPageSizeChange={setWaitPageSize} />
             </div>
           )}
         </CardContent>
@@ -1394,6 +1410,23 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
   const visibleInstances = selectedWsIds.length
     ? safeInstances.filter((inst: any) => selectedWsIds.includes(String(inst.workspace_id ?? '')))
     : safeInstances
+  const instSort = useSort<string>('workspace', 'asc')
+  const [instPage, setInstPage] = useState(0)
+  const [instPageSize, setInstPageSize] = useState(10)
+  const sortedInstances = useMemo(() => sortRows(visibleInstances, instSort.sort, (inst: any, k) => {
+    switch (k) {
+      case 'name': return String(inst.instance_name || inst.name || '').toLowerCase()
+      // This workspace's rows first, then by workspace name.
+      case 'workspace': return `${inst.in_workspace_inventory ? '0' : '1'}${workspaceOption(String(inst.workspace_id || ''), wsDir).label.toLowerCase()}`
+      case 'state': return String(inst.state || '').toLowerCase()
+      case 'capacity': return String(inst.capacity || '').toLowerCase()
+      case 'pg_version': return String(inst.pg_version || '').toLowerCase()
+      case 'uc': return (inst.uc_catalogs || []).map((c: any) => c.catalog_name).join(',').toLowerCase()
+      default: return null
+    }
+  }), [visibleInstances, instSort.sort, wsDir])
+  const instPageSafe = Math.min(instPage, Math.max(0, Math.ceil(sortedInstances.length / instPageSize) - 1))
+  const pagedInstances = sortedInstances.slice(instPageSafe * instPageSize, (instPageSafe + 1) * instPageSize)
   const safeCostTrend = Array.isArray(costTrend) ? costTrend : []
   const safeCostByWorkspace = Array.isArray(costByWorkspace) ? costByWorkspace : []
   const safeCostByType = Array.isArray(costByType) ? costByType : []
@@ -1435,7 +1468,6 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
     return rows
   }, [safeCostByWorkspace, sortCol, sortDir])
 
-  const pagedWorkspaces = sortedWorkspaces.slice(wsPage * wsPageSize, (wsPage + 1) * wsPageSize)
 
   const handleSort = (col: string) => {
     if (sortCol === col) {
@@ -1463,10 +1495,14 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
   }, [lbTopWsDaily])
 
   // Filter workspaces by selected workspace
-  const filteredLbWorkspaces = useMemo(() => {
-    if (!selectedWsIds.length) return pagedWorkspaces
-    return sortedWorkspaces.filter((w: any) => selectedWsIds.includes(String(w.workspace_id)))
-  }, [sortedWorkspaces, pagedWorkspaces, selectedWsIds])
+  // Filter by the page's workspace selection, then paginate (always).
+  const filteredLbWorkspaces = useMemo(() => (
+    selectedWsIds.length
+      ? sortedWorkspaces.filter((w: any) => selectedWsIds.includes(String(w.workspace_id)))
+      : sortedWorkspaces
+  ), [sortedWorkspaces, selectedWsIds])
+  const wsPageSafe = Math.min(wsPage, Math.max(0, Math.ceil(filteredLbWorkspaces.length / wsPageSize) - 1))
+  const pagedLbWorkspaces = filteredLbWorkspaces.slice(wsPageSafe * wsPageSize, (wsPageSafe + 1) * wsPageSize)
 
   if (isLoading) {
     return (
@@ -1580,21 +1616,22 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
           {visibleInstances.length === 0 ? (
             <div className="text-center py-8 text-gray-400 dark:text-gray-500">No instances found.</div>
           ) : (
+            <>
             <div className="overflow-x-auto">
               <table className="w-full text-sm">
                 <thead>
-                  <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                    <th className="pb-2 pr-4 font-medium">Name</th>
-                    <th className="pb-2 pr-4 font-medium">Workspace</th>
-                    <th className="pb-2 pr-4 font-medium">State</th>
-                    <th className="pb-2 pr-4 font-medium">Capacity</th>
-                    <th className="pb-2 pr-4 font-medium">PG Version</th>
-                    <th className="pb-2 pr-4 font-medium">Unity Catalog</th>
-                    <th className="pb-2 font-medium">Access</th>
+                  <tr className="border-b border-gray-200 dark:border-gray-700">
+                    <SortableHeader label="Name" sortKey="name" current={instSort.sort} onToggle={instSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
+                    <SortableHeader label="Workspace" sortKey="workspace" current={instSort.sort} onToggle={instSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
+                    <SortableHeader label="State" sortKey="state" current={instSort.sort} onToggle={instSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
+                    <SortableHeader label="Capacity" sortKey="capacity" current={instSort.sort} onToggle={instSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
+                    <SortableHeader label="PG Version" sortKey="pg_version" current={instSort.sort} onToggle={instSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
+                    <SortableHeader label="Unity Catalog" sortKey="uc" current={instSort.sort} onToggle={instSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
+                    <th className="py-2 font-medium text-left text-gray-500 dark:text-gray-400">Access</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                  {visibleInstances.map((inst: any, i: number) => {
+                  {pagedInstances.map((inst: any, i: number) => {
                     const local = !!inst.in_workspace_inventory
                     const state = (inst.state || inst.status || (local ? 'UNKNOWN' : '')).toUpperCase()
                     const isAvailable = state === 'AVAILABLE' || state === 'RUNNING' || state === 'ACTIVE'
@@ -1666,6 +1703,8 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
                 </tbody>
               </table>
             </div>
+            <TablePagination page={instPageSafe} totalItems={sortedInstances.length} pageSize={instPageSize} onPageChange={setInstPage} onPageSizeChange={setInstPageSize} />
+            </>
           )}
         </CardContent>
       </Card>
@@ -1688,7 +1727,7 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
                         className="pb-2 pr-4 font-medium cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
                         onClick={() => handleSort('workspace_id')}
                       >
-                        Workspace ID <SortIcon sortCol={sortCol} sortDir={sortDir} col="workspace_id" />
+                        Workspace <SortIcon sortCol={sortCol} sortDir={sortDir} col="workspace_id" />
                       </th>
                       <th
                         className="pb-2 pr-4 font-medium text-right cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
@@ -1705,9 +1744,9 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                    {filteredLbWorkspaces.map((row: any, i: number) => (
+                    {pagedLbWorkspaces.map((row: any, i: number) => (
                       <tr key={row.workspace_id || i} className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                        <td className="py-2 pr-4 font-medium text-gray-900 dark:text-gray-100">{row.workspace_id || '\u2014'}</td>
+                        <td className="py-2 pr-4 font-medium text-gray-900 dark:text-gray-100" title={row.workspace_id}>{row.workspace_id ? workspaceOption(row.workspace_id, wsDir).label : '\u2014'}</td>
                         <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtNumber(row.total_dbus)}</td>
                         <td className="py-2 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCost(row.total_cost_usd)}</td>
                       </tr>
@@ -1715,15 +1754,13 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
                   </tbody>
                 </table>
               </div>
-              {selectedWsIds.length === 0 && (
-                <TablePagination
-                  page={wsPage}
-                  totalItems={sortedWorkspaces.length}
-                  pageSize={wsPageSize}
-                  onPageChange={setWsPage}
-                  onPageSizeChange={setWsPageSize}
-                />
-              )}
+              <TablePagination
+                page={wsPageSafe}
+                totalItems={filteredLbWorkspaces.length}
+                pageSize={wsPageSize}
+                onPageChange={setWsPage}
+                onPageSizeChange={setWsPageSize}
+              />
             </>
           )}
         </CardContent>

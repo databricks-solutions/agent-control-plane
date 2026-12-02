@@ -43,7 +43,16 @@ import {
   type ExplorerBreakdownRow,
   type CodingSessionRow,
   type ModelPerformanceRow,
+  useLegacyTraffic,
+  type LegacyTrafficEndpoint,
+  useTokenEfficiency,
+  type TokenEfficiencyRow,
+  useRequestTagCoverage,
+  type RequestTagServiceRow,
 } from '@/api/hooks'
+import { OperationsTab } from './Agents'
+import OperationsRTPage from './OperationsRT'
+import { useSearchParams } from 'react-router-dom'
 import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
 import { RefreshButton } from '@/components/RefreshButton'
 import { formatAsOf } from '@/lib/formatters'
@@ -58,6 +67,7 @@ import { BarChart } from '@/components/charts/BarChart'
 import { PrincipalAutocomplete } from '@/components/PrincipalAutocomplete'
 import { AccessPanel } from '@/components/AccessPanel'
 import { DB_CHART } from '@/lib/brand'
+import { ServingEndpointCostSection } from '@/components/legacy/ServingEndpointCostSection'
 import { format } from 'date-fns'
 import {
   Shield,
@@ -87,6 +97,7 @@ import {
   Activity,
   Terminal,
   Gauge,
+  Tag,
 } from 'lucide-react'
 
 /* ── tab definitions ─────────────────────────────────────────── */
@@ -118,8 +129,12 @@ function fmtCost(v: number): string {
 
 // Secondary nav inside the Legacy AI Gateway tab — the per-serving-endpoint views
 // (endpoint ACLs, endpoint-level rate limits/guardrails, system.serving.* usage).
+// Model Usage and Operations were Agents tabs; they're per-serving-endpoint views,
+// so they live here now.
 const legacyTabs = [
   { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+  { id: 'usage', label: 'Model Usage', icon: Activity },
+  { id: 'operations', label: 'Operations', icon: Server },
   { id: 'inventory', label: 'Endpoint Inventory', icon: Server },
   { id: 'metrics', label: 'Metrics', icon: Cpu },
   { id: 'permissions', label: 'Permissions', icon: Shield },
@@ -127,10 +142,15 @@ const legacyTabs = [
 ] as const
 
 type TabId = 'services' | 'unity' | 'coding' | 'performance' | 'budgets' | 'legacy'
-type LegacyTabId = 'overview' | 'inventory' | 'metrics' | 'permissions' | 'rate-limits'
+type LegacyTabId = 'overview' | 'usage' | 'operations' | 'inventory' | 'metrics' | 'permissions' | 'rate-limits'
 
 export default function AIGatewayPage() {
-  const [activeTab, setActiveTab] = useState<TabId>('services')
+  // Deep links such as /ai-gateway?tab=unity (used by the Tools and AgentDetail pages).
+  const [searchParams] = useSearchParams()
+  const [activeTab, setActiveTab] = useState<TabId>(() => {
+    const requested = searchParams.get('tab')
+    return baseTabs.some((t) => t.id === requested) ? (requested as TabId) : 'services'
+  })
   const [legacyTab, setLegacyTab] = useState<LegacyTabId>('overview')
   const [days, setDays] = useState(7)
   const [searchQuery, setSearchQuery] = useState('')
@@ -240,15 +260,17 @@ export default function AIGatewayPage() {
         <div className="space-y-6">
           <UsageExplorerSection />
           <UnityUsageSection />
+          <RequestTagCoverageCard />
         </div>
       )}
 
       {/* Coding agents — session_metadata */}
       {activeTab === 'coding' && <CodingAgentsTab />}
 
-      {/* Performance — per-model latency / TTFB / throughput, throttling, fallbacks */}
+      {/* Performance — per-model latency / TTFB / throughput, token mix, throttling, fallbacks */}
       {activeTab === 'performance' && (
         <div className="space-y-6">
+          <TokenEfficiencyCard />
           <ModelPerformanceCard />
           <ThrottlingCard />
           <FallbackRoutingCard />
@@ -261,6 +283,12 @@ export default function AIGatewayPage() {
       {/* Legacy AI Gateway — the per-endpoint serving-gateway views, consolidated */}
       {activeTab === 'legacy' && (
         <div className="space-y-4">
+          {/* Migration readiness — serving traffic still bypassing Unity Gateway */}
+          <MigrationReadinessPanel />
+
+          {/* Serving endpoint cost (moved from Governance) */}
+          <ServingEndpointCostSection />
+
           {/* Secondary sub-nav */}
           <div className="flex flex-wrap gap-1">
             {legacyTabs.map(({ id, label, icon: Icon }) => (
@@ -291,6 +319,8 @@ export default function AIGatewayPage() {
             </div>
           )}
 
+          {legacyTab === 'usage' && <OperationsTab />}
+          {legacyTab === 'operations' && <OperationsRTPage />}
           {legacyTab === 'inventory' && <EndpointInventorySection />}
           {legacyTab === 'overview' && <OverviewSection endpoints={endpoints} overview={overview} workspaceUrl={workspaceUrl} loading={pageLoading} searchQuery={searchQuery} days={days} />}
           {legacyTab === 'metrics' && <MetricsSection />}
@@ -860,7 +890,7 @@ function ServicesSection() {
               <span role="tooltip" className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 hidden w-80 rounded-lg border border-gray-200 bg-white p-3 text-left text-[11px] font-normal leading-relaxed text-gray-600 shadow-lg group-hover:block group-focus-within:block dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300">
                 Every Unity Gateway service in Unity Catalog — model, MCP, model-provider and agent services —
                 with its owner, rate limits, inference table and routing (discovered by the workflow), plus
-                7-day traffic from <code>system.ai_gateway.usage</code>. UC grants are read live. Read-only.
+                7-day traffic from <code>system.ai_gateway.usage</code>. Expand a service to see and change who can use it (as you).
               </span>
             </span>
             {data?.as_of && <span className="ml-auto text-[10px] font-normal text-gray-400 dark:text-gray-500">as of {formatAsOf(data.as_of)}</span>}
@@ -1412,6 +1442,277 @@ function ModelPerformanceCard() {
                 </table>
               </div>
               <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+            </>
+          )}
+      </CardContent>
+    </Card>
+  )
+}
+
+/* ── Token efficiency (Performance) — uag_token_efficiency, 30d, non-MCP ── */
+
+function TokenEfficiencyCard() {
+  const [codingAgent, setCodingAgent] = useState('')
+  const { data, isLoading } = useTokenEfficiency(codingAgent)
+  const { sort, toggle } = useSort<string>('requests', 'desc')
+  const [page, setPage] = useState(0)
+  const [pageSize, setPageSize] = useState(10)
+  const models = data?.models ?? []
+  const sorted = useMemo(() => sortRows(models, sort, (r: TokenEfficiencyRow, k) =>
+    k === 'destination_model' ? r.destination_model.toLowerCase() : Number((r as any)[k] ?? -1)), [models, sort])
+  const totals = data?.totals
+  const pct = (v: number | null | undefined) => (v == null ? '—' : `${v.toFixed(1)}%`)
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base flex items-center gap-2"><Sparkles className="w-4 h-4 text-db-red" /> Token efficiency</CardTitle>
+        <p className="text-[11px] text-gray-400 dark:text-gray-500">
+          Per model, last 30 days, excluding MCP calls. Reasoning share is reasoning tokens over output tokens;
+          cache-read share is cache-read tokens over the whole prompt (input + cache reads).
+        </p>
+        <div className="pt-2">
+          <select
+            value={codingAgent}
+            onChange={(e) => { setCodingAgent(e.target.value); setPage(0) }}
+            className="border dark:border-gray-600 rounded-lg px-3 py-1.5 text-xs dark:bg-gray-800 dark:text-gray-200"
+          >
+            <option value="">All traffic</option>
+            {(data?.coding_agents ?? []).map((a) => <option key={a} value={a}>{a}</option>)}
+          </select>
+        </div>
+      </CardHeader>
+      <CardContent>
+        {isLoading ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">Loading…</div>
+          : data?.restricted ? <RestrictedNotice />
+          : !data?.available ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">
+              Token-efficiency data isn't synced yet. It appears after the next usage discovery run.
+            </div>
+          : models.length === 0 ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">
+              No model token usage in the last 30 days{codingAgent ? ` for ${codingAgent}` : ''}.
+            </div>
+          : (
+            <>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="border-b dark:border-gray-700">
+                    <tr>
+                      <SortableHeader label="Model" sortKey="destination_model" current={sort} onToggle={toggle} />
+                      <SortableHeader label="Requests" sortKey="requests" current={sort} onToggle={toggle} align="right" />
+                      <SortableHeader label="Tokens / request" sortKey="tokens_per_request" current={sort} onToggle={toggle} align="right" />
+                      <SortableHeader label="Reasoning % of output" sortKey="reasoning_share" current={sort} onToggle={toggle} align="right" />
+                      <SortableHeader label="Cache-read % of input" sortKey="cache_read_share" current={sort} onToggle={toggle} align="right" />
+                      <SortableHeader label="Cache-write tokens" sortKey="cache_write_tokens" current={sort} onToggle={toggle} align="right" />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sorted.slice(page * pageSize, (page + 1) * pageSize).map((m) => (
+                      <tr key={m.destination_model} className="border-b border-gray-100 dark:border-gray-700/50">
+                        <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[260px]" title={m.destination_model}>{m.destination_model}</td>
+                        <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(m.requests)}</td>
+                        <td className="py-1.5 px-2 text-right tabular-nums">{m.tokens_per_request == null ? '—' : fmtInt(m.tokens_per_request)}</td>
+                        <td className="py-1.5 px-2 text-right tabular-nums">{pct(m.reasoning_share)}</td>
+                        <td className="py-1.5 px-2 text-right tabular-nums">{pct(m.cache_read_share)}</td>
+                        <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(m.cache_write_tokens)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                  {totals && (
+                    <tfoot className="border-t dark:border-gray-700 font-medium">
+                      <tr>
+                        <td className="py-1.5 px-2 text-xs text-gray-500">All models</td>
+                        <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(totals.requests ?? 0)}</td>
+                        <td className="py-1.5 px-2 text-right tabular-nums">{totals.tokens_per_request == null ? '—' : fmtInt(totals.tokens_per_request)}</td>
+                        <td className="py-1.5 px-2 text-right tabular-nums">{pct(totals.reasoning_share)}</td>
+                        <td className="py-1.5 px-2 text-right tabular-nums">{pct(totals.cache_read_share)}</td>
+                        <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(totals.cache_write_tokens ?? 0)}</td>
+                      </tr>
+                    </tfoot>
+                  )}
+                </table>
+              </div>
+              <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+            </>
+          )}
+      </CardContent>
+    </Card>
+  )
+}
+
+/* ── Request-tag coverage (Usage) — uag_request_tag_coverage / _keys, 30d ── */
+
+function RequestTagCoverageCard() {
+  const { data, isLoading } = useRequestTagCoverage()
+  const { sort, toggle } = useSort<string>('coverage_pct', 'asc')
+  const services = data?.services ?? []
+  const sorted = useMemo(() => sortRows(services, sort, (s: RequestTagServiceRow, k) =>
+    k === 'service_name' ? (s.service_name || '').toLowerCase() : Number((s as any)[k] ?? 0)), [services, sort])
+  const t = data?.totals ?? {}
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base flex items-center gap-2"><Tag className="w-4 h-4 text-db-red" /> Request-tag coverage</CardTitle>
+        <p className="text-[11px] text-gray-400 dark:text-gray-500">
+          Share of requests carrying request tags, last 30 days, lowest coverage first. Service policies can
+          require request tags (Beta), so check low-coverage services before turning that on.
+        </p>
+      </CardHeader>
+      <CardContent>
+        {isLoading ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">Loading…</div>
+          : data?.restricted ? <RestrictedNotice />
+          : !data?.available ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">
+              Request-tag data isn't synced yet. It appears after the next usage discovery run.
+            </div>
+          : services.length === 0 ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">No requests in the last 30 days.</div>
+          : (
+            <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+              <div className="space-y-3">
+                <KpiCard title="Requests with tags" value={t.coverage_pct == null ? 0 : t.coverage_pct} format="percentage" />
+                <p className="text-xs text-gray-500 dark:text-gray-400">
+                  {fmtCompact(t.tagged_requests ?? 0)} of {fmtCompact(t.requests ?? 0)} requests ·{' '}
+                  {t.untagged_services ?? 0} of {t.services ?? 0} services have no tagged requests
+                </p>
+              </div>
+              <div className="lg:col-span-2 overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead className="border-b dark:border-gray-700">
+                    <tr>
+                      <SortableHeader label="Service" sortKey="service_name" current={sort} onToggle={toggle} />
+                      <SortableHeader label="Requests" sortKey="requests" current={sort} onToggle={toggle} align="right" />
+                      <SortableHeader label="Tagged" sortKey="coverage_pct" current={sort} onToggle={toggle} align="right" />
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {sorted.slice(0, 15).map((s) => (
+                      <tr key={s.service_name} className="border-b border-gray-100 dark:border-gray-700/50">
+                        <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[280px]" title={s.service_name}>{s.service_name}</td>
+                        <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(s.requests)}</td>
+                        <td className={`py-1.5 px-2 text-right tabular-nums ${s.coverage_pct === 0 ? 'text-red-600 dark:text-red-400' : s.coverage_pct < 50 ? 'text-amber-600 dark:text-amber-400' : ''}`}>
+                          {s.coverage_pct.toFixed(1)}%
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {(data?.tag_keys?.length ?? 0) > 0 && (
+                  <div className="mt-4">
+                    <div className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1.5">Top tag keys</div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(data?.tag_keys ?? []).slice(0, 12).map((k) => (
+                        <Badge key={k.tag_key} variant="default" className="text-xs" title={`${k.requests} requests across ${k.services} services`}>
+                          {k.tag_key} · {fmtCompact(k.requests)}
+                        </Badge>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+      </CardContent>
+    </Card>
+  )
+}
+
+/* ── Migration readiness (Legacy) — serving traffic still bypassing Unity Gateway ── */
+
+function MigrationReadinessPanel() {
+  const { data, isLoading } = useLegacyTraffic()
+  const { data: wsDir } = useWorkspaceDirectory()
+  const { sort, toggle } = useSort<string>('request_count', 'desc')
+  const [page, setPage] = useState(0)
+  const [pageSize, setPageSize] = useState(10)
+  const endpoints = data?.endpoints ?? []
+  const sorted = useMemo(() => sortRows(endpoints, sort, (e: LegacyTrafficEndpoint, k) => {
+    if (k === 'endpoint_name') return e.endpoint_name.toLowerCase()
+    if (k === 'last_seen') return e.last_seen ?? ''
+    if (k === 'is_pay_per_token') return e.is_pay_per_token ? 1 : 0
+    return Number((e as any)[k] ?? 0)
+  }), [endpoints, sort])
+  const t = data?.totals
+  const pay = t?.pay_per_token_endpoints ?? 0
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base flex items-center gap-2"><ShieldCheck className="w-4 h-4 text-db-red" /> Migration readiness</CardTitle>
+        <p className="text-[11px] text-gray-400 dark:text-gray-500">
+          Serving endpoints still receiving traffic that bypasses Unity Gateway, last {data?.window_days ?? 30} days.
+          Enforce Unity Gateway disables legacy pay-per-token endpoints, so move these callers to Unity Gateway first.{' '}
+          <a href={data?.docs_url ?? 'https://docs.databricks.com/aws/en/ai-gateway/'} target="_blank" rel="noopener noreferrer"
+            className="text-blue-600 hover:underline inline-flex items-center gap-0.5">
+            AI Gateway docs <ExternalLink className="w-3 h-3" />
+          </a>
+        </p>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        {isLoading ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">Loading…</div>
+          : !data?.available ? (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-800 dark:border-amber-800 dark:bg-amber-900/20 dark:text-amber-300">
+              <Info className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
+              {data?.note ?? "Legacy traffic data isn't available yet."}
+            </div>
+          ) : (
+            <>
+              {data.note && (
+                <div className="text-xs text-gray-500 dark:text-gray-400">{data.note}</div>
+              )}
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <KpiCard title="Endpoints still bypassing" value={t?.endpoints ?? 0} format="number" />
+                <KpiCard title="Callers (requesters)" value={t?.requesters ?? 0} format="number" />
+                <KpiCard title="Requests (30d)" value={t?.requests ?? 0} format="number" />
+                <KpiCard title="Pay-per-token / custom" value={`${pay} / ${t?.custom_endpoints ?? 0}`} />
+              </div>
+              {endpoints.length === 0 ? (
+                <div className="py-6 text-center text-sm text-gray-400 dark:text-gray-500">
+                  No serving traffic bypasses Unity Gateway in the last 30 days, so nothing blocks Enforce Unity Gateway.
+                </div>
+              ) : (
+                <>
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-sm">
+                      <thead className="border-b dark:border-gray-700">
+                        <tr>
+                          <SortableHeader label="Endpoint" sortKey="endpoint_name" current={sort} onToggle={toggle} />
+                          <SortableHeader label="Kind" sortKey="is_pay_per_token" current={sort} onToggle={toggle} />
+                          <SortableHeader label="Requests" sortKey="request_count" current={sort} onToggle={toggle} align="right" />
+                          <SortableHeader label="Callers" sortKey="requesters" current={sort} onToggle={toggle} align="right" />
+                          <SortableHeader label="Last seen" sortKey="last_seen" current={sort} onToggle={toggle} />
+                          <th className="pb-2 font-medium text-xs text-gray-500 dark:text-gray-400 text-left">Top callers</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {sorted.slice(page * pageSize, (page + 1) * pageSize).map((e) => (
+                          <tr key={`${e.workspace_id}/${e.endpoint_name}`} className="border-b border-gray-100 dark:border-gray-700/50 align-top">
+                            <td className="py-1.5 px-2 font-mono text-xs">
+                              <div className="truncate max-w-[240px]" title={e.endpoint_name}>{e.endpoint_name}</div>
+                              <div className="text-[10px] text-gray-400" title={e.workspace_id}>{workspaceOption(String(e.workspace_id), wsDir).label}</div>
+                            </td>
+                            <td className="py-1.5 px-2">
+                              <Badge variant={e.is_pay_per_token ? 'warning' : 'default'} className="text-[10px]">
+                                {e.is_pay_per_token ? 'Pay-per-token' : 'Custom'}
+                              </Badge>
+                            </td>
+                            <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(e.request_count)}</td>
+                            <td className="py-1.5 px-2 text-right tabular-nums">{e.requesters}</td>
+                            <td className="py-1.5 px-2 text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">{e.last_seen ? e.last_seen.slice(0, 10) : '—'}</td>
+                            <td className="py-1.5 px-2 text-xs">
+                              {e.top_requesters.length === 0 ? <span className="text-gray-400">—</span> : (
+                                <div className="space-y-0.5">
+                                  {e.top_requesters.map((r) => (
+                                    <div key={r.requester} className="truncate max-w-[260px]" title={r.requester}>
+                                      {r.requester} <span className="text-gray-400 tabular-nums">({fmtCompact(r.request_count)})</span>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+                </>
+              )}
             </>
           )}
       </CardContent>

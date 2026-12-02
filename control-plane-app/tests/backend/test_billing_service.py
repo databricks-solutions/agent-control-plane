@@ -1,9 +1,106 @@
-"""Tests for backend.services.billing_service after the workflow refactor.
+"""Tests for backend.services.billing_service.
 
-The billing data refresh now runs in workflows/09_discover_billing.py +
-02_sync_to_lakebase.py (Phase 7). The app-side service is read-only.
+The billing data refresh runs in workflows/09_discover_billing.py + 02_sync_to_lakebase.py;
+the app-side service is read-only.
+
+Governance page data is Unity Gateway-only: cost comes from billing_gateway_cost_daily
+and token/request figures from uag_usage_daily_fact. The v1 tables (billing_serving_daily,
+billing_token_daily, billing_user_endpoint_daily, billing_cost_by_tag) are read only by the
+Legacy serving summary, never by get_all_page_data.
 """
+from contextlib import contextmanager
+from unittest.mock import MagicMock, patch
+
 import pytest
+
+V1_TABLES = (
+    "billing_serving_daily",
+    "billing_token_daily",
+    "billing_user_endpoint_daily",
+    "billing_cost_by_tag",
+)
+SCOPED = ["ws1", "ws2"]
+
+
+class _FakeCursor:
+    """Minimal psycopg2 cursor stand-in.
+
+    ``routes``: ordered (substring, rows) pairs; the first substring found in the
+    normalised SQL decides the rows returned by fetchall(). ``fail``: substrings whose
+    statement raises, the way a missing relation does. Every statement is recorded in
+    ``log`` as (normalised_sql, params).
+    """
+
+    def __init__(self, routes=(), fail=()):
+        self.routes = list(routes)
+        self.fail = tuple(fail)
+        self.log: list = []
+        self._rows: list = []
+
+    def execute(self, sql, params=None):
+        flat = " ".join(sql.split())
+        self.log.append((flat, params))
+        self._rows = []
+        if flat.split()[0] in ("SAVEPOINT", "RELEASE", "ROLLBACK"):
+            return
+        for key in self.fail:
+            if key in flat:
+                raise Exception(f'relation "{key}" does not exist')
+        for key, rows in self.routes:
+            if key in flat:
+                self._rows = list(rows)
+                return
+
+    def fetchall(self):
+        return list(self._rows)
+
+    def fetchone(self):
+        return self._rows[0] if self._rows else None
+
+    def close(self):
+        pass
+
+    @property
+    def sqls(self):
+        return [s for s, _ in self.log]
+
+
+def _happy_routes():
+    return [
+        ("JOIN uag_endpoint_service_map", [{"service_name": "system.ai.claude-opus-4-8", "service_type": "MODEL_SERVICE",
+                                            "total_dbus": 1, "total_cost_usd": 3061.85, "users": 7,
+                                            "request_count": 0}]),
+        ("GROUP BY workspace_id ORDER BY SUM(total_dbus) DESC", [{"workspace_id": "ws1", "total_dbus": 10, "endpoint_count": 2}]),
+        ("AS endpoint_count, SUM(total_dbus)", [{"endpoint_count": 3, "total_dbus": 12.5, "total_cost_usd": 40.25}]),
+        ("AS day, SUM(total_dbus)", [{"day": "2026-12-01", "total_dbus": 12.5, "total_cost_usd": 40.25}]),
+        ("GROUP BY sku_name", [{"sku_name": "SERVERLESS_REAL_TIME_INFERENCE", "total_dbus": 12.5, "total_cost_usd": 40.25}]),
+        ("SELECT service_name, MAX(service_type)", [{"service_name": "svc-a", "service_type": "MODEL_SERVICE",
+                                                     "request_count": 100, "total_tokens": 5000}]),
+        ("AS day, SUM(request_count)", [{"day": "2026-12-01", "request_count": 100}]),
+        ("GROUP BY requester_type", [{"requester_type": "AGENT", "request_count": 100, "total_tokens": 5000}]),
+        ("FROM billing_product_daily", [{"billing_origin_product": "MODEL_SERVING", "total_dbus": 1, "total_cost_usd": 2}]),
+        ("GROUP BY run_by ORDER BY total_cost_usd DESC LIMIT 25", [{"user_identity": "alice@x", "total_dbus": 3, "total_cost_usd": 9}]),
+        ("GROUP BY u.run_by, m.service_name", [{"user_identity": "alice@x", "service_name": "svc-a", "total_cost_usd": 9}]),
+        ("billing_external_model_spend", [{"provider": "OpenAI", "model": "gpt", "endpoint_name": "e", "call_count": 1,
+                                           "total_cost_usd": 0.5, "last_seen": "2026-12-01"}]),
+        ("billing_cache_meta", []),
+    ]
+
+
+def _run_page(cur, allowed=None, workspace_id=None, days=30):
+    from backend.services import billing_service as b
+
+    conn = MagicMock()
+    conn.cursor.return_value = cur
+
+    @contextmanager
+    def _conn():
+        yield conn
+
+    with patch.object(b.DatabasePool, "get_connection", _conn), \
+         patch.object(b, "maybe_refresh_async", lambda *a, **k: None), \
+         patch.object(b, "get_current_workspace_id", lambda: "ws-home"):
+        return b.get_all_page_data(days=days, workspace_id=workspace_id, allowed_workspace_ids=allowed)
 
 
 class TestRefreshIsNowANoOp:
@@ -11,23 +108,16 @@ class TestRefreshIsNowANoOp:
 
     def test_maybe_refresh_async_is_noop(self):
         from backend.services import billing_service
-        # Must not raise, must return None, must not mutate _refresh_in_progress.
         before = billing_service._refresh_in_progress
         assert billing_service.maybe_refresh_async() is None
         assert billing_service._refresh_in_progress is before
         assert billing_service._refresh_in_progress is False
 
-    def test_force_refresh_async_is_noop(self):
-        from backend.services import billing_service
-        # Accepts the legacy ``days`` kwarg for compat but ignores it.
-        assert billing_service.force_refresh_async() is None
-        assert billing_service.force_refresh_async(days=30) is None
-        assert billing_service._refresh_in_progress is False
-
     def test_refresh_functions_no_longer_exported(self):
-        """The old refresh_* helpers must not exist on the module — they live in the workflow."""
+        """The refresh helpers must not exist on the module — they live in the workflow."""
         from backend.services import billing_service
         for name in (
+            "force_refresh_async",
             "refresh_serving_daily",
             "refresh_token_daily",
             "refresh_product_daily",
@@ -53,7 +143,7 @@ class TestSharedSqlHelpersPreserved:
 
 
 class TestReadFunctionsStillPresent:
-    """All read-side functions still importable and callable (smoke test)."""
+    """Read-side functions still importable; removed v1 per-user functions are gone."""
 
     @pytest.mark.parametrize("name", [
         "ensure_billing_tables",
@@ -62,8 +152,7 @@ class TestReadFunctionsStillPresent:
         "get_serving_cost_by_sku",
         "get_serving_token_usage",
         "get_serving_daily_tokens",
-        "get_serving_cost_by_user",
-        "get_token_usage_by_user",
+        "get_cost_by_user",
         "get_all_product_costs",
         "get_cache_status",
         "get_all_page_data",
@@ -75,73 +164,209 @@ class TestReadFunctionsStillPresent:
         assert hasattr(billing_service, name), f"{name} missing from billing_service"
         assert callable(getattr(billing_service, name))
 
+    @pytest.mark.parametrize("name", [
+        "get_serving_cost_by_user",   # v1 token-share estimate — removed
+        "get_actual_cost_by_user",    # folded into get_cost_by_user
+        "get_token_usage_by_user",    # billing_user_endpoint_daily — removed
+    ])
+    def test_v1_user_functions_removed(self, name):
+        from backend.services import billing_service
+        assert not hasattr(billing_service, name)
 
-class TestCostByServiceSavepoint:
-    """cost_by_service joins uag_endpoint_service_map, which may not exist until the
-    first workflow run after deploy. Its failure must roll back only its SAVEPOINT —
-    not abort the shared transaction the rest of the Governance page reads with."""
 
-    class _Cur:
-        def __init__(self, fail_map: bool, map_rows=None):
-            self.sql_log, self.fail_map, self.map_rows, self._last = [], fail_map, map_rows or [], ""
+class TestGetAllPageDataShape:
+    def test_response_keys_are_gateway_only(self):
+        out = _run_page(_FakeCursor(_happy_routes()))
+        assert set(out) == {
+            "current_workspace_id", "cache_status", "workspaces", "summary", "trend", "by_sku",
+            "tokens", "daily_tokens", "tokens_by_requester", "products", "cost_by_user",
+            "cost_by_service", "cost_by_user_service", "external_model_spend",
+        }
+        # the estimate source flag and the v1 tag / per-user token blocks are gone
+        for gone in ("cost_by_user_source", "tokens_by_user", "cost_by_tag"):
+            assert gone not in out
 
-        def execute(self, sql, params=None):
-            self.sql_log.append(" ".join(sql.split()))
-            self.params_log = getattr(self, "params_log", []) + [params]
-            self._last = sql
-            if self.fail_map and "uag_endpoint_service_map" in sql:
-                raise Exception('relation "uag_endpoint_service_map" does not exist')
+    def test_summary_and_trend_values(self):
+        out = _run_page(_FakeCursor(_happy_routes()))
+        assert out["summary"] == {"total_cost_usd": 40.25, "total_dbus": 12.5, "endpoint_count": 3}
+        assert out["trend"][0]["day"] == "2026-12-01"
+        assert out["by_sku"][0]["sku_name"] == "SERVERLESS_REAL_TIME_INFERENCE"
+        assert out["cost_by_user"][0]["user_identity"] == "alice@x"
+        assert out["tokens_by_requester"][0]["requester_type"] == "AGENT"
 
-        def fetchall(self):
-            return self.map_rows if "uag_endpoint_service_map" in self._last else []
+    def test_no_v1_table_is_read_by_governance_page(self):
+        cur = _FakeCursor(_happy_routes())
+        _run_page(cur, allowed=None)
+        for sql in cur.sqls:
+            for table in V1_TABLES:
+                assert table not in sql, f"Governance page-data must not read {table}: {sql[:120]}"
 
-        def fetchone(self):
-            return None
+    def test_gateway_cost_is_read_from_gateway_table(self):
+        cur = _FakeCursor(_happy_routes())
+        _run_page(cur, allowed=None)
+        assert any("FROM billing_gateway_cost_daily" in s for s in cur.sqls)
+        assert any("FROM uag_usage_daily_fact" in s for s in cur.sqls)
 
-        def close(self):
-            pass
 
-    def _run(self, cur, allowed=None):
-        from contextlib import contextmanager
-        from unittest.mock import patch, MagicMock
+class TestPageDataScoping:
+    """Workspace scoping: every workspace-keyed read is filtered; account-wide-only data is suppressed."""
+
+    def _scoped_reads(self, cur):
+        return [(s, p) for s, p in cur.log
+                if any(t in s for t in ("billing_gateway_cost_daily", "uag_usage_daily_fact", "billing_product_daily"))
+                and s.split()[0] not in ("SAVEPOINT", "RELEASE", "ROLLBACK")]
+
+    def test_scoped_caller_filters_every_workspace_keyed_read(self):
+        cur = _FakeCursor(_happy_routes())
+        _run_page(cur, allowed=SCOPED)
+        reads = self._scoped_reads(cur)
+        assert len(reads) >= 10
+        for sql, params in reads:
+            assert "workspace_id = ANY(%s)" in sql, sql[:120]
+            assert params is not None and SCOPED in list(params), (sql[:80], params)
+
+    def test_scoped_caller_gets_no_account_wide_external_spend(self):
+        cur = _FakeCursor(_happy_routes())
+        out = _run_page(cur, allowed=SCOPED)
+        assert out["external_model_spend"] == []
+        assert not any("billing_external_model_spend" in s for s in cur.sqls)
+
+    def test_account_admin_is_unfiltered_and_gets_external_spend(self):
+        cur = _FakeCursor(_happy_routes())
+        out = _run_page(cur, allowed=None)
+        assert not any("workspace_id = ANY" in s for s in cur.sqls)
+        assert out["external_model_spend"][0]["provider"] == "OpenAI"
+
+    def test_requested_workspace_is_intersected_with_scope(self):
+        cur = _FakeCursor(_happy_routes())
+        _run_page(cur, allowed=SCOPED, workspace_id="ws1")
+        reads = self._scoped_reads(cur)
+        assert reads and all(p[-1] == ["ws1"] for _, p in reads)
+
+    def test_requested_workspace_outside_scope_returns_empty_without_db(self):
         from backend.services import billing_service as b
 
-        conn = MagicMock()
-        conn.cursor.return_value = cur
+        @contextmanager
+        def _boom():
+            raise AssertionError("must not touch Lakebase")
+            yield  # pragma: no cover
+
+        with patch.object(b.DatabasePool, "get_connection", _boom), \
+             patch.object(b, "maybe_refresh_async", lambda *a, **k: None), \
+             patch.object(b, "get_current_workspace_id", lambda: "ws-home"):
+            out = b.get_all_page_data(days=30, workspace_id="ws-other", allowed_workspace_ids=SCOPED)
+        assert out["workspaces"] == [] and out["summary"]["total_cost_usd"] == 0.0
+
+    def test_empty_scope_short_circuits_without_db(self):
+        from backend.services import billing_service as b
 
         @contextmanager
-        def _conn():
-            yield conn
+        def _boom():
+            raise AssertionError("must not touch Lakebase")
+            yield  # pragma: no cover
 
-        with patch.object(b.DatabasePool, "get_connection", _conn), \
-             patch.object(b, "maybe_refresh_async", lambda *a, **k: None):
-            return b.get_all_page_data(days=30, allowed_workspace_ids=allowed)
+        with patch.object(b.DatabasePool, "get_connection", _boom), \
+             patch.object(b, "maybe_refresh_async", lambda *a, **k: None), \
+             patch.object(b, "get_current_workspace_id", lambda: "ws-home"):
+            out = b.get_all_page_data(days=30, allowed_workspace_ids=[])
+        assert out["summary"] == {"total_cost_usd": 0.0, "total_dbus": 0.0, "endpoint_count": 0}
+        assert out["tokens"] == [] and out["cost_by_user"] == [] and out["external_model_spend"] == []
 
-    def test_missing_map_table_rolls_back_savepoint_only(self):
-        cur = self._Cur(fail_map=True)
-        out = self._run(cur)
+
+class TestMissingGatewayTables:
+    """Optional gateway tables may not be synced yet. A missing one must empty only its own
+    block, roll back only its SAVEPOINT, and leave the rest of the page-data read intact."""
+
+    def test_missing_fact_table_empties_token_blocks_only(self):
+        cur = _FakeCursor(_happy_routes(), fail=["FROM uag_usage_daily_fact"])
+        out = _run_page(cur, allowed=None)
+        assert out["tokens"] == [] and out["daily_tokens"] == [] and out["tokens_by_requester"] == []
+        # cost blocks still populated
+        assert out["trend"] and out["by_sku"] and out["cost_by_user"]
+        assert "ROLLBACK TO SAVEPOINT sp_gw_tok" in cur.sqls
+        # the transaction kept going: cache meta read happened after the failures
+        assert any("billing_cache_meta" in s for s in cur.sqls)
+
+    def test_missing_service_map_empties_service_blocks_only(self):
+        cur = _FakeCursor(_happy_routes(), fail=["uag_endpoint_service_map"])
+        out = _run_page(cur, allowed=None)
         assert out["cost_by_service"] == [] and out["cost_by_user_service"] == []
-        log = cur.sql_log
-        assert "SAVEPOINT svc_cost" in log and "ROLLBACK TO SAVEPOINT svc_cost" in log
-        # queries after the failed one still ran (transaction not left aborted)
-        after = log[log.index("ROLLBACK TO SAVEPOINT svc_cost") + 1:]
-        assert any("billing_user_endpoint_daily" in s for s in after)
+        assert out["by_sku"] and out["tokens"]
+        assert "SAVEPOINT sp_gw_svc" in cur.sqls and "ROLLBACK TO SAVEPOINT sp_gw_svc" in cur.sqls
+        assert "ROLLBACK TO SAVEPOINT sp_gw_usvc" in cur.sqls
 
-    def test_rows_returned_when_map_present(self):
-        rows = [{"service_name": "system.ai.claude-opus-4-8", "service_type": "MODEL_SERVICE",
-                 "total_dbus": 1, "total_cost_usd": 3061.85, "users": 7}]
-        cur = self._Cur(fail_map=False, map_rows=rows)
-        out = self._run(cur)
+    def test_service_rows_returned_when_map_present(self):
+        cur = _FakeCursor(_happy_routes())
+        out = _run_page(cur, allowed=None)
         assert out["cost_by_service"][0]["service_name"] == "system.ai.claude-opus-4-8"
-        assert "RELEASE SAVEPOINT svc_cost" in cur.sql_log
+        assert "RELEASE SAVEPOINT sp_gw_svc" in cur.sqls
+        assert "ROLLBACK TO SAVEPOINT sp_gw_svc" not in cur.sqls
+
+    def test_missing_external_spend_table_is_tolerated(self):
+        out = _run_page(_FakeCursor(_happy_routes(), fail=["billing_external_model_spend"]), allowed=None)
+        assert out["external_model_spend"] == []
+        assert out["summary"]["total_cost_usd"] == 40.25
 
 
-    def test_scoped_caller_filters_service_cost_by_workspace(self):
-        """A workspace-scoped caller must only see gateway cost for their workspaces."""
-        cur = self._Cur(fail_map=False)
-        self._run(cur, allowed=["ws1"])
-        svc = [(sql, prm) for sql, prm in zip(cur.sql_log, cur.params_log) if "uag_endpoint_service_map" in sql]
+class TestStandaloneReads:
+    def test_get_cost_by_user_is_scoped_and_returns_list(self):
+        from backend.services import billing_service as b
+        with patch.object(b, "execute_query", return_value=[{"user_identity": "a", "total_cost_usd": 1}]) as eq:
+            out = b.get_cost_by_user(30, allowed_workspace_ids=SCOPED)
+        assert out == [{"user_identity": "a", "total_cost_usd": 1}]
+        sql, params = eq.call_args[0]
+        assert "FROM billing_gateway_cost_daily" in sql and "workspace_id = ANY(%s)" in sql
+        assert params == (30, SCOPED)
+
+    def test_get_cost_by_user_missing_table_returns_empty(self):
+        from backend.services import billing_service as b
+        with patch.object(b, "execute_query", side_effect=Exception("relation does not exist")):
+            assert b.get_cost_by_user(30) == []
+
+    def test_get_cost_by_user_empty_scope_returns_empty_without_query(self):
+        from backend.services import billing_service as b
+        with patch.object(b, "execute_query", side_effect=AssertionError("no query")):
+            assert b.get_cost_by_user(30, allowed_workspace_ids=[]) == []
+
+    def test_get_available_workspaces_missing_table_returns_empty(self):
+        from backend.services import billing_service as b
+        with patch.object(b, "execute_query", side_effect=Exception("missing")), \
+             patch.object(b, "maybe_refresh_async", lambda *a, **k: None):
+            assert b.get_available_workspaces(30) == []
+
+    def test_get_available_workspaces_scoped_passes_list(self):
+        from backend.services import billing_service as b
+        with patch.object(b, "execute_query", return_value=[]) as eq, \
+             patch.object(b, "maybe_refresh_async", lambda *a, **k: None):
+            b.get_available_workspaces(30, allowed_workspace_ids=SCOPED)
+        sql, params = eq.call_args[0]
+        assert "FROM billing_gateway_cost_daily" in sql and params == (30, SCOPED)
+
+    def test_multi_select_is_intersected_with_allow_list_for_v1_summary(self):
+        """Legacy /serving/summary takes a multi-select; it must never widen the caller's scope."""
+        from backend.services import billing_service as b
+        with patch.object(b, "execute_query", return_value=[]) as eq, \
+             patch.object(b, "maybe_refresh_async", lambda *a, **k: None):
+            b.get_serving_cost_summary(30, workspace_id=["ws1", "ws9"], allowed_workspace_ids=["ws1"])
+        _, params = eq.call_args[0]
+        assert params == (30, ["ws1"])
+
+    def test_multi_select_with_no_overlap_returns_zero_summary(self):
+        from backend.services import billing_service as b
+        with patch.object(b, "execute_query", side_effect=AssertionError("no query")), \
+             patch.object(b, "maybe_refresh_async", lambda *a, **k: None):
+            out = b.get_serving_cost_summary(30, workspace_id=["ws9"], allowed_workspace_ids=["ws1"])
+        assert out["total_cost_usd"] == 0.0 and out["endpoint_count"] == 0
+
+
+class TestCostByServiceSavepoint:
+    """Kept as a focused regression: the service join must not abort the shared transaction."""
+
+    def test_scoped_service_queries_filter_by_workspace(self):
+        cur = _FakeCursor(_happy_routes())
+        _run_page(cur, allowed=["ws1"])
+        svc = [(s, p) for s, p in cur.log if "uag_endpoint_service_map" in s]
         assert len(svc) == 2
-        for sql, prm in svc:
+        for sql, params in svc:
             assert "u.workspace_id = ANY(%s)" in sql
-            assert any(p == ["ws1"] for p in (prm or ())), prm
+            assert params == (30, ["ws1"])
