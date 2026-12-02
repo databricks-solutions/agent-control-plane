@@ -847,9 +847,22 @@ def _creator_case(col: str) -> str:
 
 # 1. Filterable daily fact — drives the Usage tab's date / workspace / service-tag filters.
 #    est_spend_usd = tokens × the gateway endpoint's attributed $/token (same estimate as
-#    coding-session spend); NULL rate (no attributed billing) counts as 0.
+#    coding-session spend); NULL rate (no attributed billing) counts as 0. The estimate
+#    needs system.billing; without read access the fact still builds, with spend = 0,
+#    rather than failing the whole Usage view.
+try:
+    spark.sql("SELECT 1 FROM system.billing.usage LIMIT 1").collect()
+    spark.sql("SELECT 1 FROM system.billing.list_prices LIMIT 1").collect()
+    BILLING_READABLE = True
+except Exception as exc:
+    BILLING_READABLE = False
+    print(f"  ⚠️  system.billing not readable — usage fact built without spend estimates: {str(exc)[:200]}")
+_fact_with = f"WITH {_RATE_CTE}" if BILLING_READABLE else ""
+_fact_spend = ("COALESCE(SUM((COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) * r.usd_per_token), 0)"
+               if BILLING_READABLE else "CAST(0 AS DOUBLE)")
+_fact_join = "LEFT JOIN rate r ON u.endpoint_id = r.endpoint_id" if BILLING_READABLE else ""
 n_fact = _spark_snapshot(f"""
-    WITH {_RATE_CTE}
+    {_fact_with}
     SELECT CAST(CAST(event_time AS DATE) AS STRING)               AS usage_date,
            COALESCE(CAST(workspace_id AS STRING), '')            AS workspace_id,
            COALESCE(service_type, '')                            AS service_type,
@@ -867,9 +880,9 @@ n_fact = _spark_snapshot(f"""
            COALESCE(SUM(output_tokens), 0)                       AS output_tokens,
            COALESCE(SUM(COALESCE(token_details.cache_read_input_tokens, 0)
                       + COALESCE(token_details.cache_creation_input_tokens, 0)), 0) AS cached_tokens,
-           COALESCE(SUM((COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) * r.usd_per_token), 0) AS est_spend_usd
+           {_fact_spend} AS est_spend_usd
     FROM (SELECT * FROM {_U}) u
-    LEFT JOIN rate r ON u.endpoint_id = r.endpoint_id
+    {_fact_join}
     GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 """, T("uag_usage_daily_fact"),
     "usage_date STRING, workspace_id STRING, service_type STRING, service_name STRING, destination_model STRING, "
@@ -1117,7 +1130,7 @@ parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_acti
 
 # COMMAND ----------
 
-result = {"status": "success", "parity": parity_counts, "uag_service_rows": len(sv_rows_raw), "uag_endpoint_service_map_rows": len(map_rows_raw), "kept_previous": _KEPT_PREVIOUS, "uag_endpoint_rows": len(rows_raw), "uag_breakdown_rows": len(bd_rows),
+result = {"status": "success", "billing_readable": BILLING_READABLE, "parity": parity_counts, "uag_service_rows": len(sv_rows_raw), "uag_endpoint_service_map_rows": len(map_rows_raw), "kept_previous": _KEPT_PREVIOUS, "uag_endpoint_rows": len(rows_raw), "uag_breakdown_rows": len(bd_rows),
           "uag_mcp_tool_rows": len(mcp_rows_raw), "uag_guardrail_rows": len(gr_rows_raw),
           "uag_timeseries_rows": len(ts_rows_raw), "uag_coding_agent_rows": len(ca_rows_raw),
           "uag_throttling_rows": len(th_rows_raw), "uag_fallback_rows": len(fb_rows_raw),

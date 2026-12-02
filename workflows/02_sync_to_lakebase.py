@@ -2140,7 +2140,9 @@ def _mirror(delta_table: str, pg_table: str, ddl: str, cols: list) -> int:
             cur.execute(ddl)
         uag_conn.commit()
         src = spark.read.table(delta_table).collect()
-        values = [tuple(getattr(r, c) for c in cols) + (now,) for r in src]
+        # getattr default: a Delta table still on an older schema (a newly added column
+        # not written yet) syncs with NULLs instead of failing and freezing the copy.
+        values = [tuple(getattr(r, c, None) for c in cols) + (now,) for r in src]
         with uag_conn.cursor() as cur:
             cur.execute(f"TRUNCATE TABLE {pg_table}")
             if values:
