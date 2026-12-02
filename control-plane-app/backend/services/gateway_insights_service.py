@@ -388,19 +388,34 @@ def get_legacy_traffic(allowed_workspace_ids: Optional[List[str]] = None) -> Dic
         })
 
     pay = sum(1 for e in endpoints if e["is_pay_per_token"])
+    totals = {
+        "endpoints": len(endpoints),
+        "requesters": _int(requester_rows[0].get("requesters")) if requester_rows else 0,
+        "requests": sum(e["request_count"] for e in endpoints),
+        "input_tokens": sum(e["input_tokens"] for e in endpoints),
+        "output_tokens": sum(e["output_tokens"] for e in endpoints),
+        "pay_per_token_endpoints": pay,
+        "custom_endpoints": len(endpoints) - pay,
+    }
+    # The per-caller table is a capped ranking, so its sums undercount; prefer the exact
+    # totals workflow 06 writes (account row '*', or the caller's workspaces summed —
+    # requesters is then a per-workspace sum and can count one caller more than once).
+    exact = _try(
+        "SELECT SUM(endpoints) AS endpoints, SUM(pay_per_token_endpoints) AS pay_per_token_endpoints, "
+        "SUM(requesters) AS requesters, SUM(requests) AS requests, SUM(input_tokens) AS input_tokens, "
+        "SUM(output_tokens) AS output_tokens FROM legacy_endpoint_traffic_totals "
+        + ("WHERE workspace_id = ANY(%(ws)s)" if scoped else "WHERE workspace_id = '*'"),
+        params, "legacy traffic totals")
+    if exact and exact[0].get("requests") is not None:
+        t = exact[0]
+        totals = {k: _int(t.get(k)) for k in
+                  ("endpoints", "requesters", "requests", "input_tokens", "output_tokens", "pay_per_token_endpoints")}
+        totals["custom_endpoints"] = totals["endpoints"] - totals["pay_per_token_endpoints"]
     return {
         "available": True,
         "scoped": scoped,
         "window_days": LEGACY_TRAFFIC_DAYS,
-        "totals": {
-            "endpoints": len(endpoints),
-            "requesters": _int(requester_rows[0].get("requesters")) if requester_rows else 0,
-            "requests": sum(e["request_count"] for e in endpoints),
-            "input_tokens": sum(e["input_tokens"] for e in endpoints),
-            "output_tokens": sum(e["output_tokens"] for e in endpoints),
-            "pay_per_token_endpoints": pay,
-            "custom_endpoints": len(endpoints) - pay,
-        },
+        "totals": totals,
         "endpoints": endpoints[:_LEGACY_ENDPOINT_ROWS],
         "note": None,
         "docs_url": LEGACY_DOCS_URL,

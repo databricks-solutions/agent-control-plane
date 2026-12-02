@@ -271,3 +271,23 @@ def test_v3_routes_account_wide_for_admin(app_client):
         r = app_client.get("/api/v1/gateway/request-tag-coverage")
     assert r.status_code == 200
     assert r.json()["restricted"] is False and r.json()["totals"]["requests"] == 190
+
+
+def test_legacy_traffic_prefers_exact_totals_over_capped_sums():
+    """The per-caller table is a capped ranking; KPIs come from legacy_endpoint_traffic_totals."""
+    from backend.services import gateway_insights_service as g
+    answers = {**LEGACY_ROWS, "FROM legacy_endpoint_traffic_totals": [
+        {"endpoints": 3267, "pay_per_token_endpoints": 3000, "requesters": 9000, "requests": 99_000_000,
+         "input_tokens": 1, "output_tokens": 2}]}
+    rec = _Fake(answers)
+    with patch(f"{SVC}.execute_query", rec):
+        out = g.get_legacy_traffic(allowed_workspace_ids=None)
+    assert out["totals"] == {"endpoints": 3267, "requesters": 9000, "requests": 99_000_000, "input_tokens": 1,
+                             "output_tokens": 2, "pay_per_token_endpoints": 3000, "custom_endpoints": 267}
+    assert any("workspace_id = '*'" in c[0] for c in rec.calls if "legacy_endpoint_traffic_totals" in c[0])
+
+    rec = _Fake(answers)
+    with patch(f"{SVC}.execute_query", rec):
+        g.get_legacy_traffic(allowed_workspace_ids=["ws1"])
+    q = [c for c in rec.calls if "legacy_endpoint_traffic_totals" in c[0]][0]
+    assert "ANY(%(ws)s)" in q[0] and q[1]["ws"] == ["ws1"]

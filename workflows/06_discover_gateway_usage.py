@@ -53,6 +53,7 @@ spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.{SCHEMA}")
 GW_USAGE_DAILY_TABLE = f"{CATALOG}.{SCHEMA}.gateway_usage_daily"
 GW_USAGE_HOURLY_TABLE = f"{CATALOG}.{SCHEMA}.gateway_usage_hourly"
 LEGACY_TRAFFIC_TABLE = f"{CATALOG}.{SCHEMA}.legacy_endpoint_traffic"
+LEGACY_TOTALS_TABLE = f"{CATALOG}.{SCHEMA}.legacy_endpoint_traffic_totals"
 
 print(f"Target tables: {GW_USAGE_DAILY_TABLE}, {GW_USAGE_HOURLY_TABLE}, {LEGACY_TRAFFIC_TABLE}")
 
@@ -101,6 +102,19 @@ LEGACY_TRAFFIC_SCHEMA = StructType([
     StructField("discovered_at", TimestampType(), False),
 ])
 LEGACY_TRAFFIC_CAP = 5000  # top rows by request_count; the panel is a ranking, not an export
+
+# Exact totals for the panel's KPIs (the capped ranking above can't be summed): one row
+# per workspace plus an account-wide row with workspace_id = '*'.
+LEGACY_TOTALS_SCHEMA = StructType([
+    StructField("workspace_id", StringType(), False),
+    StructField("endpoints", LongType(), True),
+    StructField("pay_per_token_endpoints", LongType(), True),
+    StructField("requesters", LongType(), True),
+    StructField("requests", LongType(), True),
+    StructField("input_tokens", LongType(), True),
+    StructField("output_tokens", LongType(), True),
+    StructField("discovered_at", TimestampType(), False),
+])
 
 # COMMAND ----------
 
@@ -339,6 +353,22 @@ legacy_rows = _execute_sql(_legacy_traffic_sql("date_sub(current_date(), 30)") +
 """)
 print(f"  {'✅ ' + str(len(legacy_rows)) + ' legacy traffic rows' if legacy_rows is not None else '⚠️  legacy traffic query failed'}")
 
+legacy_totals = _execute_sql(_legacy_traffic_sql("date_sub(current_date(), 30)") + """
+    SELECT
+        CASE WHEN GROUPING(workspace_id) = 1 THEN '*' ELSE COALESCE(workspace_id, '') END AS workspace_id,
+        COUNT(DISTINCT workspace_id, endpoint_name)                         AS endpoints,
+        COUNT(DISTINCT CASE WHEN endpoint_name LIKE 'databricks-%'
+                            THEN CONCAT(workspace_id, '/', endpoint_name) END) AS pay_per_token_endpoints,
+        COUNT(DISTINCT requester)                                           AS requesters,
+        COUNT(*)                                                            AS requests,
+        COALESCE(SUM(input_token_count), 0)                                 AS input_tokens,
+        COALESCE(SUM(output_token_count), 0)                                AS output_tokens
+    FROM legacy
+    WHERE endpoint_name IS NOT NULL
+    GROUP BY GROUPING SETS ((workspace_id), ())
+""")
+print(f"  {'✅ ' + str(len(legacy_totals)) + ' legacy total rows' if legacy_totals is not None else '⚠️  legacy totals query failed'}")
+
 # COMMAND ----------
 
 # MAGIC %md
@@ -387,6 +417,18 @@ else:
         .option("overwriteSchema", "true").saveAsTable(LEGACY_TRAFFIC_TABLE)
     legacy_count = len(rows)
     print(f"✅ Wrote {legacy_count} rows to {LEGACY_TRAFFIC_TABLE}")
+
+if legacy_totals is None and spark.catalog.tableExists(LEGACY_TOTALS_TABLE):
+    print(f"  ↺ legacy totals query failed — keeping previous snapshot of {LEGACY_TOTALS_TABLE}")
+else:
+    rows = [(r.get("workspace_id", "") or "", int(r.get("endpoints") or 0),
+             int(r.get("pay_per_token_endpoints") or 0), int(r.get("requesters") or 0),
+             int(r.get("requests") or 0), int(r.get("input_tokens") or 0),
+             int(r.get("output_tokens") or 0), now)
+            for r in (legacy_totals or [])]
+    spark.createDataFrame(rows, LEGACY_TOTALS_SCHEMA).write.mode("overwrite") \
+        .option("overwriteSchema", "true").saveAsTable(LEGACY_TOTALS_TABLE)
+    print(f"✅ Wrote {len(rows)} rows to {LEGACY_TOTALS_TABLE}")
 
 result = {
     "status": "success",

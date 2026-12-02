@@ -2354,6 +2354,23 @@ legacy_traffic_count = _mirror(
     ["workspace_id", "endpoint_name", "requester", "request_count", "input_tokens", "output_tokens",
      "first_seen", "last_seen", "is_pay_per_token", "gateway_readable", "discovered_at"],
 )
+
+# Exact totals for the migration-readiness KPIs (per workspace + '*' account row).
+legacy_totals_count = _mirror(
+    f"{CATALOG}.{SCHEMA}.legacy_endpoint_traffic_totals", "legacy_endpoint_traffic_totals",
+    """CREATE TABLE IF NOT EXISTS legacy_endpoint_traffic_totals (
+        workspace_id            TEXT   PRIMARY KEY,
+        endpoints               BIGINT NOT NULL DEFAULT 0,
+        pay_per_token_endpoints BIGINT NOT NULL DEFAULT 0,
+        requesters              BIGINT NOT NULL DEFAULT 0,
+        requests                BIGINT NOT NULL DEFAULT 0,
+        input_tokens            BIGINT NOT NULL DEFAULT 0,
+        output_tokens           BIGINT NOT NULL DEFAULT 0,
+        discovered_at           TIMESTAMP WITH TIME ZONE,
+        last_synced             TIMESTAMP WITH TIME ZONE DEFAULT NOW())""",
+    ["workspace_id", "endpoints", "pay_per_token_endpoints", "requesters", "requests",
+     "input_tokens", "output_tokens", "discovered_at"],
+)
 try:
     with uag_conn.cursor() as cur:
         cur.execute("CREATE INDEX IF NOT EXISTS idx_uudf_date ON uag_usage_daily_fact (usage_date)")
