@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from copy import deepcopy
 from typing import Any, Dict, List, Optional
@@ -48,118 +49,73 @@ from uuid import uuid4
 
 SPACE_TITLE = "Agent Control Plane Analytics"
 SPACE_DESCRIPTION = (
-    "Natural-language interface to the Agent Control Plane's aggregated data: "
-    "agents, users, usage, observability, billing, and knowledge bases. "
-    "Tables are refreshed every 30 min by the ACP discovery workflow."
+    "Natural-language interface to Unity Gateway (v3) usage and spend: services, users, "
+    "tokens, cost by service and tag, and coding agents. Also agents, observability and "
+    "knowledge bases. Tables are refreshed every 30 min by the ACP discovery workflow."
 )
 
 # Top-of-space instructions. Genie injects these as a system prompt.
 INSTRUCTIONS = """\
 This space queries the Agent Control Plane's analytical Delta tables in {catalog}.{schema}.
-Data is refreshed every ~30 minutes by a discovery workflow.
-system.billing.usage data lags ~24h on the platform side; downstream
-tables here inherit that lag.
+Data is refreshed every ~30 minutes by a discovery workflow. Usage and spend are Unity Gateway (v3)
+traffic: UC services (models, MCP servers, providers, agents) routed through the gateway.
+system.billing.usage data lags ~24h on the platform side; downstream tables inherit that lag.
 
 KEY CONVENTIONS:
-- Unity Gateway (UC services) tables — prefer these for model / MCP / AI-service questions:
-    gateway_services_inventory  every UC service (model, MCP, provider, agent): owner, rate limits, inference table, routing
-    uag_service_usage           7-day traffic per service: requests, errors, 429s, users, tokens, p95 latency
-    uag_usage_summary           per gateway endpoint usage incl. cached tokens and latency percentiles
-    uag_usage_timeseries_daily  daily gateway requests / tokens
-    billing_user_cost_daily     ACTUAL $ per user (Unity Gateway-attributed, run_by) per endpoint per day
-    billing_external_model_spend  actual $ for external models (OpenAI, Bedrock, Foundry, ...) via the gateway
-- gateway_usage_daily / user_analytics_daily hold ALL model traffic per endpoint and user:
-  Unity Gateway calls (system.ai_gateway.usage, incl. ai_query retries) plus serving-endpoint
-  calls the gateway didn't log. Gateway endpoints are named by UC service (system.ai.<model>),
-  serving endpoints by endpoint name (databricks-<model>), so one model can appear under both.
-- billing_serving_daily is the source for $ MODEL-SERVING cost per serving endpoint.
-- billing_product_daily is the source for $ ALL-PRODUCT cost (Model Serving, Jobs, SQL, Vector Search, ...).
+- Services: gateway_services_inventory lists every Unity Gateway service (model, MCP, provider, agent)
+  with owner, rate limits, inference table and routing. uag_service_usage is 7-day traffic per service:
+  requests, errors, 429s, unique users, tokens, p95 latency.
+- Usage: uag_usage_daily_fact is the filterable daily fact (30d) by service, destination model,
+  requester type, source and API type. uag_usage_timeseries_daily is the daily requests / tokens series.
+  uag_usage_summary is per gateway endpoint, incl. cached tokens and latency percentiles.
+- Users: user_analytics_daily and user_analytics_heatmap show who called which gateway endpoint and when
+  (requester, requests, tokens). user_analytics_heatmap is day-of-week x hour.
+- Tokens and coding agents: uag_token_efficiency is per destination model x coding agent (30d):
+  requests, input / output tokens, reasoning tokens, cache read / creation tokens, unique users.
+  coding_agent = '' means the traffic did not come from a coding agent.
+- Cost: billing_gateway_cost_daily is ACTUAL $ per day x gateway endpoint x SKU x user (run_by).
+  billing_user_cost_daily is the per-user $ view. uag_service_unit_cost gives $ per 1M tokens and per
+  1k requests per service. uag_cost_by_service_tag rolls service cost up by service tag (team, project, ...).
+  billing_external_model_spend is actual $ for external models (OpenAI, Bedrock, Foundry, ...) via the gateway.
+  billing_product_daily is ALL-PRODUCT $ and is only for cross-product context.
 - usage_date is a DATE; trends should bucket by usage_date or DATE_TRUNC.
-
-When asked about cost per user, model or AI service, prefer billing_user_cost_daily /
-uag_service_usage; per serving endpoint use billing_serving_daily; cross-product use
-billing_product_daily. For tokens/requests prefer uag_service_usage / uag_usage_summary;
-gateway_usage_daily covers all model traffic per endpoint and user.
+When asked about a service, prefer uag_service_usage; for cost per service use uag_service_unit_cost or
+uag_cost_by_service_tag; for cost per user use billing_user_cost_daily; for tokens by model or coding agent
+use uag_token_efficiency; for daily trends use uag_usage_timeseries_daily or uag_usage_daily_fact.
 """
 
 
+# Kept in sync with workflows/17_setup_genie_space.py (_CURATED_TABLES): Unity Gateway (v3)
+# tables only; v1 (per-serving-endpoint) tables feed the Legacy AI Gateway tab.
+_CURATED_TABLES = [
+    "discovered_agents", "user_analytics_daily", "user_analytics_heatmap",
+    "observability_traces", "vector_search_endpoints", "vector_search_indexes", "kb_billing_daily",
+    "lakebase_instances", "billing_product_daily",
+    # Unity Gateway (UC services) — v3
+    "gateway_services_inventory", "uag_service_usage", "uag_usage_summary", "uag_usage_timeseries_daily",
+    "uag_usage_daily_fact", "uag_token_efficiency", "uag_service_unit_cost", "uag_cost_by_service_tag",
+    "billing_gateway_cost_daily", "billing_user_cost_daily", "billing_external_model_spend",
+]
+
+
 def _tables(catalog: str, schema: str) -> List[str]:
-    """Curated analytical Delta tables Genie can query (incl. Unity Gateway v3)."""
-    return [
-        f"{catalog}.{schema}.discovered_agents",
-        f"{catalog}.{schema}.gateway_usage_daily",
-        f"{catalog}.{schema}.user_analytics_daily",
-        f"{catalog}.{schema}.user_analytics_heatmap",
-        f"{catalog}.{schema}.observability_traces",
-        f"{catalog}.{schema}.vector_search_endpoints",
-        f"{catalog}.{schema}.vector_search_indexes",
-        f"{catalog}.{schema}.kb_billing_daily",
-        f"{catalog}.{schema}.lakebase_instances",
-        f"{catalog}.{schema}.billing_serving_daily",
-        f"{catalog}.{schema}.billing_product_daily",
-        f"{catalog}.{schema}.gateway_services_inventory",
-        f"{catalog}.{schema}.uag_service_usage",
-        f"{catalog}.{schema}.uag_usage_summary",
-        f"{catalog}.{schema}.uag_usage_timeseries_daily",
-        f"{catalog}.{schema}.billing_user_cost_daily",
-        f"{catalog}.{schema}.billing_external_model_spend",
-    ]
+    """Curated analytical Delta tables Genie can query."""
+    return [f"{catalog}.{schema}.{t}" for t in _CURATED_TABLES]
 
 
 SAMPLE_QUESTIONS = [
-    # === INVENTORY ===
-    "How many agents are deployed per workspace, broken down by type?",
-    "List vector search endpoints with their index count",
-    "Show me Genie Spaces grouped by workspace",
-
-    # === USAGE (tokens / requests) ===
-    "Top 10 users by token consumption this week",
-    "Compare total tokens this month vs last month, broken down by endpoint",
+    "Which Unity Gateway services had the most requests in the last 7 days?",
+    "Top 10 users by token consumption this week across all gateway services",
+    "Which services had the highest error or 429 rate in the past 7 days?",
     "Daily active users over the past 30 days",
-
-    # === COST ($) ===
-    "Top 5 endpoints by Model Serving cost last week",
-    "Show me cost trend by SKU over the past 30 days",
-    "Which workspaces spent the most on Model Serving this month?",
-    "Total Databricks spend last month vs this month, broken down by product",
-
-    # === TRENDS / ANOMALIES ===
-    "Show me endpoints with declining token usage in the past 14 days",
-    "Which users had a usage spike yesterday (> 3x their 7d average)?",
-
-    # === OBSERVABILITY ===
-    "Endpoints with the highest trace error rate in the last 24h",
-    "Slowest traces yesterday by P95 latency",
-
-    # === KNOWLEDGE BASES ===
-    "Vector search endpoints by total cost last week",
-
-    # === ADOPTION / DORMANCY ===
-    "List serving endpoints with zero requests in the past 14 days",
-    "Which workspaces have agents deployed but no token usage this month?",
-    "Show vector search indexes that haven't been updated recently",
-
-    # === BEHAVIORAL PATTERNS ===
-    "What's the typical peak hour of day for token consumption?",
-    "Compare weekday vs weekend usage patterns over the past 30 days",
-    "Which users have the most consistent daily activity?",
-
-    # === PERFORMANCE / QUALITY ===
-    "Which endpoints have the highest tail latency (P99) in the past week?",
-    "Show me endpoints with more than 5% error rate in the past 7 days",
-    "Average response latency by endpoint over the last 24 hours",
-
-    # === COST EFFICIENCY ===
-    "What's the cost per 1000 tokens for each Model Serving endpoint?",
-    "Top 10 endpoints by cost per request last month",
-    "Which workspaces have the lowest cost-to-usage ratio?",
-
-    # === GROWTH / ONBOARDING ===
-    "Show me new users (first request in the past 7 days) this month",
-    "Daily new-user count over the past 60 days",
-
-    # === GOVERNANCE / CONCENTRATION ===
-    "Which 5 users account for the largest share of total tokens this quarter?",
+    "Compare total tokens this month vs last month, broken down by destination model",
+    "Which coding agents generate the most reasoning tokens, and what share is cache reads?",
+    "Top 5 services by attributed cost last week",
+    "Total gateway spend last month by service tag (team, project, cost_center)",
+    "What is the cost per 1M tokens for each service?",
+    "Which users spent the most through the gateway this month?",
+    "Show me the daily gateway cost trend by SKU over the past 30 days",
+    "How much external model spend (OpenAI, Bedrock, Foundry) did we incur last month, by model?",
 ]
 
 
@@ -193,7 +149,7 @@ _C = "serverless_b4nc10_catalog.control_plane"  # short alias used in expected S
 def _benchmark_sqls(catalog: str, schema: str) -> List[Dict[str, str]]:
     """Build the benchmarks list with the right catalog/schema baked in."""
     q = f"{catalog}.{schema}"
-    return [
+    benchmarks = [
         # --- Cost vs tokens disambiguation (critical) ---
         {
             "question": "How much did we spend on Model Serving last month?",
@@ -322,6 +278,10 @@ SELECT ROUND(
 FROM ranked""",
         },
     ]
+    # Only keep benchmarks whose tables are still curated (v1 tables were removed).
+    curated = {f"{q}.{t}" for t in _CURATED_TABLES}
+    return [b for b in benchmarks
+            if all(ref in curated for ref in re.findall(rf"{re.escape(q)}\.\w+", b["expected_sql"]))]
 
 
 # =====================================================================
