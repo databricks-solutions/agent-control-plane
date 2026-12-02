@@ -12,7 +12,7 @@ from fastapi import FastAPI, Depends, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from backend.config import settings, get_databricks_host
-from backend.api import agents, requests, kpis, analytics, health, websocket, gateway, mlflow, billing, tools, access, serving, workspaces, user_analytics, topology, operations, vector_search, gateway_logs, genie, grants, settings as settings_api
+from backend.api import agents, health, websocket, gateway, mlflow, billing, tools, access, serving, workspaces, user_analytics, operations, vector_search, genie, grants, settings as settings_api
 from backend.utils.auth import get_current_user
 
 
@@ -111,8 +111,7 @@ async def lifespan(app: FastAPI):
     def _init_app_registries():
         # App-managed tables that the discovery workflow does NOT create — they
         # otherwise exist only via the standalone setup_lakebase_tables.py script.
-        # If that script is skipped on a fresh deploy, /agents, /agents/full,
-        # /kpis, /kpis/overview and /analytics/cost fail with
+        # If that script is skipped on a fresh deploy, /agents and /agents/full fail with
         # `UndefinedTable: agent_registry`. Ensuring them here makes deploy order
         # (workflow vs app) and running the setup script optional.
         try:
@@ -149,13 +148,6 @@ async def lifespan(app: FastAPI):
         except Exception as exc:
             logger.warning("Vector search startup init skipped: %s", exc)
 
-    def _init_gateway_logs():
-        try:
-            from backend.services.gateway_logs_service import ensure_gateway_logs_table
-            ensure_gateway_logs_table()
-        except Exception as exc:
-            logger.warning("Gateway logs startup init skipped: %s", exc)
-
     # Run all init in a background thread with a timeout so a hanging
     # DB connection doesn't prevent the server from starting.
     def _run_all_inits():
@@ -177,7 +169,6 @@ async def lifespan(app: FastAPI):
         _init_gateway()
         _init_observability()
         _init_vector_search()
-        _init_gateway_logs()
 
     t = threading.Thread(target=_run_all_inits, daemon=True)
     t.start()
@@ -330,9 +321,6 @@ async def get_me(request: Request):
 
 # Include routers
 app.include_router(agents.router, prefix=settings.api_prefix)
-app.include_router(requests.router, prefix=settings.api_prefix)
-app.include_router(kpis.router, prefix=settings.api_prefix)
-app.include_router(analytics.router, prefix=settings.api_prefix)
 app.include_router(health.router, prefix=settings.api_prefix)
 app.include_router(gateway.router, prefix=settings.api_prefix)
 app.include_router(mlflow.router, prefix=settings.api_prefix)
@@ -342,10 +330,8 @@ app.include_router(access.router, prefix=settings.api_prefix)
 app.include_router(serving.router, prefix=settings.api_prefix)
 app.include_router(workspaces.router, prefix=settings.api_prefix)
 app.include_router(user_analytics.router, prefix=settings.api_prefix)
-app.include_router(topology.router, prefix=settings.api_prefix)
 app.include_router(operations.router, prefix=settings.api_prefix)
 app.include_router(vector_search.router, prefix=settings.api_prefix)
-app.include_router(gateway_logs.router, prefix=settings.api_prefix)
 app.include_router(genie.router, prefix=settings.api_prefix)
 app.include_router(settings_api.router, prefix=settings.api_prefix)
 app.include_router(grants.router, prefix=settings.api_prefix)

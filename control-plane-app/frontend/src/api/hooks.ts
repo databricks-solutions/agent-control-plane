@@ -172,20 +172,6 @@ export function useAgentsWithPermissions() {
   })
 }
 
-// Requests
-export function useRecentRequests(limit = 20) {
-  return useQuery({
-    queryKey: ['requests', 'recent', limit],
-    queryFn: async () => {
-      const { data } = await apiClient.get('/requests/recent', { params: { limit } })
-      return data
-    },
-    refetchInterval: 5000, // Refetch every 5 seconds
-  })
-}
-
-// KPIs
-// Analytics
 // Health
 export function useHealthStatus() {
   return useQuery({
