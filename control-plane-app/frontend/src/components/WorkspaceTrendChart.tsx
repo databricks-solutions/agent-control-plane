@@ -55,6 +55,9 @@ export function WorkspaceTrendChart({
     [candidates, wsDir],
   )
   const subtitle = selected.length ? `${selected.length} selected` : `Top ${defaultCount} by cost`
+  // The default top N start out ticked, so picking another workspace adds to them
+  // rather than replacing them. Choosing the "Top N" row (an empty list) restores the default.
+  const shown = selected.length ? selected : workspaces
 
   return (
     <Card>
@@ -65,7 +68,7 @@ export function WorkspaceTrendChart({
         </div>
         <WorkspaceSelect
           multiple
-          values={selected}
+          values={shown}
           onChangeMulti={onSelect}
           options={options}
           allValue=""
