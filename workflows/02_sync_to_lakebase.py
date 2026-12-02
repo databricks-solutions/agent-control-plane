@@ -2238,14 +2238,19 @@ uag_endpoint_map_count = _mirror(
 # ── Usage-dashboard parity tables (workflow 11) ──────────────────────────────
 _TS = "discovered_at TIMESTAMP WITH TIME ZONE, last_synced TIMESTAMP WITH TIME ZONE DEFAULT NOW()"
 _PARITY = [
+    # model_creator / est_spend_usd were added later: CREATE TABLE IF NOT EXISTS won't add
+    # columns to an existing table, so ALTER them in (idempotent) before the insert.
     ("uag_usage_daily_fact", f"""CREATE TABLE IF NOT EXISTS uag_usage_daily_fact (
         usage_date DATE NOT NULL, workspace_id TEXT, service_type TEXT, service_name TEXT,
         destination_model TEXT, requester_type TEXT, source TEXT, api_type TEXT, auth_mode TEXT,
-        request_count BIGINT DEFAULT 0, error_count BIGINT DEFAULT 0, throttled_count BIGINT DEFAULT 0,
-        input_tokens BIGINT DEFAULT 0, output_tokens BIGINT DEFAULT 0, cached_tokens BIGINT DEFAULT 0, {_TS})""",
+        model_creator TEXT, request_count BIGINT DEFAULT 0, error_count BIGINT DEFAULT 0, throttled_count BIGINT DEFAULT 0,
+        input_tokens BIGINT DEFAULT 0, output_tokens BIGINT DEFAULT 0, cached_tokens BIGINT DEFAULT 0,
+        est_spend_usd NUMERIC(18,4) DEFAULT 0, {_TS});
+        ALTER TABLE uag_usage_daily_fact ADD COLUMN IF NOT EXISTS model_creator TEXT;
+        ALTER TABLE uag_usage_daily_fact ADD COLUMN IF NOT EXISTS est_spend_usd NUMERIC(18,4) DEFAULT 0""",
      ["usage_date", "workspace_id", "service_type", "service_name", "destination_model", "requester_type", "source",
-      "api_type", "auth_mode", "request_count", "error_count", "throttled_count", "input_tokens", "output_tokens",
-      "cached_tokens", "discovered_at"]),
+      "api_type", "auth_mode", "model_creator", "request_count", "error_count", "throttled_count", "input_tokens",
+      "output_tokens", "cached_tokens", "est_spend_usd", "discovered_at"]),
     ("uag_service_tags", f"""CREATE TABLE IF NOT EXISTS uag_service_tags (
         service_name TEXT NOT NULL, tag_key TEXT NOT NULL, tag_value TEXT, {_TS})""",
      ["service_name", "tag_key", "tag_value", "discovered_at"]),

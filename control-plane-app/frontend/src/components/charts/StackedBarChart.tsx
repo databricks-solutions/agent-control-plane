@@ -21,6 +21,8 @@ interface StackedBarChartProps {
   height?: number
   valueFormatter?: (v: any) => string
   tooltipFormatter?: (v: any) => string
+  /** Fixed colour per series name (falls back to the brand palette). */
+  colors?: Record<string, string>
 }
 
 export function StackedBarChart({
@@ -30,6 +32,7 @@ export function StackedBarChart({
   height = 300,
   valueFormatter,
   tooltipFormatter,
+  colors,
 }: StackedBarChartProps) {
   const ttFmt = tooltipFormatter ?? valueFormatter
   return (
@@ -60,7 +63,7 @@ export function StackedBarChart({
               key={s}
               dataKey={s}
               stackId="x"
-              fill={DB_COLORS[i % DB_COLORS.length]}
+              fill={colors?.[s] ?? DB_COLORS[i % DB_COLORS.length]}
               radius={i === series.length - 1 ? [4, 4, 0, 0] : 0}
             />
           ))}

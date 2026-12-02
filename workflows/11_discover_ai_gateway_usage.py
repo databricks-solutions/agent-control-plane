@@ -824,8 +824,32 @@ def _spark_snapshot(sql: str, table: str, empty_schema: str, label: str) -> int:
 
 T = lambda name: f"{CATALOG}.{SCHEMA}.{name}"  # noqa: E731
 
+# Model creator from the destination model's name. Not a column: the usage table's
+# `provider` is the *host* (Databricks, Bedrock, Vertex AI, ...), not who made the model.
+# No backslashes in the patterns: Spark SQL string literals treat them as escapes.
+# Order matters — open-weight families first (gpt-oss and gemma are open models from
+# OpenAI / Google). Checked against every destination_model on a large account: < 0.1%
+# of model requests fall to "Other" (Mistral, Amazon, AI21, custom models).
+MODEL_CREATOR_RULES = [
+    ("Open source", r"gpt[-_ .]?oss|llama|qwen|deepseek|gemma|glm|kimi|moonshot|minimax|nemotron|openjev|dbrx|phi[-_ ]?[0-9]|olmo|(^|[^a-z])(gte|bge|e5)([-_ ]|$)|z-ai|zai[./]"),
+    ("Anthropic", r"claude|anthropic"),
+    ("OpenAI", r"(^|[^a-z])(gpt|o[134]|codex|openai|text-embedding|dall-e|whisper)([-_ .]|[0-9]|$)|openai"),
+    ("Google", r"gemini|google"),
+    ("xAI", r"grok|(^|[^a-z])xai([-_ .]|$)"),
+]
+
+
+def _creator_case(col: str) -> str:
+    """Spark SQL CASE mapping a model name column to its creator ('' when no model)."""
+    whens = "\n".join(f"        WHEN lower({col}) RLIKE '{rx}' THEN '{label}'" for label, rx in MODEL_CREATOR_RULES)
+    return f"CASE WHEN {col} IS NULL OR {col} = '' THEN ''\n{whens}\n        ELSE 'Other' END"
+
+
 # 1. Filterable daily fact — drives the Usage tab's date / workspace / service-tag filters.
+#    est_spend_usd = tokens × the gateway endpoint's attributed $/token (same estimate as
+#    coding-session spend); NULL rate (no attributed billing) counts as 0.
 n_fact = _spark_snapshot(f"""
+    WITH {_RATE_CTE}
     SELECT CAST(CAST(event_time AS DATE) AS STRING)               AS usage_date,
            COALESCE(CAST(workspace_id AS STRING), '')            AS workspace_id,
            COALESCE(service_type, '')                            AS service_type,
@@ -835,19 +859,23 @@ n_fact = _spark_snapshot(f"""
            COALESCE(invocation_metadata.source, '')              AS source,
            COALESCE(api_type, '')                                AS api_type,
            COALESCE(auth_mode, '')                               AS auth_mode,
+           {_creator_case("destination_model")}                  AS model_creator,
            COUNT(*)                                              AS request_count,
            SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END)   AS error_count,
            SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END)    AS throttled_count,
            COALESCE(SUM(input_tokens), 0)                        AS input_tokens,
            COALESCE(SUM(output_tokens), 0)                       AS output_tokens,
            COALESCE(SUM(COALESCE(token_details.cache_read_input_tokens, 0)
-                      + COALESCE(token_details.cache_creation_input_tokens, 0)), 0) AS cached_tokens
-    FROM {_U}
-    GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
+                      + COALESCE(token_details.cache_creation_input_tokens, 0)), 0) AS cached_tokens,
+           COALESCE(SUM((COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) * r.usd_per_token), 0) AS est_spend_usd
+    FROM (SELECT * FROM {_U}) u
+    LEFT JOIN rate r ON u.endpoint_id = r.endpoint_id
+    GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9, 10
 """, T("uag_usage_daily_fact"),
     "usage_date STRING, workspace_id STRING, service_type STRING, service_name STRING, destination_model STRING, "
-    "requester_type STRING, source STRING, api_type STRING, auth_mode STRING, request_count BIGINT, error_count BIGINT, "
-    "throttled_count BIGINT, input_tokens BIGINT, output_tokens BIGINT, cached_tokens BIGINT",
+    "requester_type STRING, source STRING, api_type STRING, auth_mode STRING, model_creator STRING, request_count BIGINT, "
+    "error_count BIGINT, throttled_count BIGINT, input_tokens BIGINT, output_tokens BIGINT, cached_tokens BIGINT, "
+    "est_spend_usd DOUBLE",
     "Usage daily fact (filterable)")
 
 # 2. Service tags (for the service-tag filter + tag spend).

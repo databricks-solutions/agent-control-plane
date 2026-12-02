@@ -6,6 +6,7 @@ import {
   type ExternalModelSpendRow,
   useUnitEconomics,
   useTagSpend,
+  useUsageExplorer,
   type UnitEconomicsRow,
   type TagSpendRow,
 } from '@/api/hooks'
@@ -20,6 +21,7 @@ import { LineChart } from '@/components/charts/LineChart'
 import { BarChart } from '@/components/charts/BarChart'
 import { PieChart } from '@/components/charts/PieChart'
 import { DB_CHART } from '@/lib/brand'
+import { ModelCreatorCard } from '@/components/ModelCreatorCard'
 import { LayoutDashboard, Zap, Layers, Users, Boxes, Tag } from 'lucide-react'
 
 /* ── helpers ──────────────────────────────────────────────────── */
@@ -191,7 +193,7 @@ export default function GovernancePage() {
 
       {/* Tab content — all data from pageData, zero extra fetches */}
       {tab === 'overview' && <OverviewTab data={pageData} loading={isLoading} />}
-      {tab === 'services' && <ServiceCostTab data={pageData} />}
+      {tab === 'services' && <ServiceCostTab data={pageData} workspaceIds={workspaceIds} />}
       {tab === 'tokens' && <TokenUsageTab data={pageData} />}
       {tab === 'products' && <AllProductsTab data={pageData} />}
     </div>
@@ -480,7 +482,24 @@ const SVC_TYPE_LABEL: Record<string, string> = {
   MODEL_SERVICE: 'Model', MCP_SERVICE: 'MCP', MODEL_PROVIDER_SERVICE: 'Provider', AGENT_SERVICE: 'Agent',
 }
 
-function ServiceCostTab({ data }: { data?: BillingPageData }) {
+/** Model spend share by model creator (30 days). Estimated: billing is attributed per
+ *  gateway endpoint, not per model, so spend is tokens × the endpoint's $/token. */
+function CreatorSpendCard({ workspaceIds }: { workspaceIds: string[] }) {
+  const start = useMemo(() => new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10), [])
+  const { data } = useUsageExplorer({ start_date: start, workspace_ids: workspaceIds })
+  if (!data?.by_creator?.totals?.length) return null
+  return (
+    <ModelCreatorCard
+      title="Model Spend by Model Creator (30 days)"
+      subtitle="Estimated from tokens × each gateway endpoint’s $/token, since billing is attributed per endpoint rather than per model."
+      totals={data.by_creator.totals}
+      trend={data.by_creator.trend}
+      defaultMetric="est_spend_usd"
+    />
+  )
+}
+
+function ServiceCostTab({ data, workspaceIds }: { data?: BillingPageData; workspaceIds: string[] }) {
   const rows = useMemo(() => (data?.cost_by_service || []).map((r) => ({
     ...r, cost: Number(r.total_cost_usd || 0), dbus: Number(r.total_dbus || 0), users: Number(r.users || 0),
   })), [data])
@@ -506,6 +525,7 @@ function ServiceCostTab({ data }: { data?: BillingPageData }) {
         <strong> Unity Gateway › Legacy AI Gateway</strong>.
       </CardContent></Card>
       <UnitEconomicsCard />
+      <CreatorSpendCard workspaceIds={workspaceIds} />
       <TagSpendCard />
       </div>
     )
@@ -585,6 +605,7 @@ function ServiceCostTab({ data }: { data?: BillingPageData }) {
         </CardContent>
       </Card>
       <UnitEconomicsCard />
+      <CreatorSpendCard workspaceIds={workspaceIds} />
       <TagSpendCard />
     </div>
   )

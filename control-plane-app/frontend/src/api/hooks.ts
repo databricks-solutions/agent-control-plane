@@ -887,8 +887,15 @@ export interface UsageExplorer {
   trend: Array<{ usage_date: string; requests: number; errors: number; input_tokens: number; output_tokens: number }>
   breakdowns: Record<string, ExplorerBreakdownRow[]>
   top_services: Array<{ service_name: string; service_type: string | null; requests: number; errors: number; tokens: number }>
+  /** Model creator (Anthropic / OpenAI / Google / xAI / Open source / Other) with estimated spend. */
+  by_creator?: {
+    totals: ModelCreatorRow[]
+    trend: Array<ModelCreatorRow & { usage_date: string }>
+  }
   options: { workspaces: string[]; tag_keys: Record<string, string[]> }
 }
+
+export interface ModelCreatorRow { creator: string; requests: number; tokens: number; est_spend_usd: number }
 
 /** Filterable Unity Gateway usage (date range / workspace / service tag). */
 export function useUsageExplorer(f: UsageExplorerFilters) {

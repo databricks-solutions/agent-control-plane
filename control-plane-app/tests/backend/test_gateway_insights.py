@@ -153,3 +153,39 @@ def test_routes_pass_scope(app_client):
             assert r.status_code == 200 and r.json()["restricted"] is True, path
         r = app_client.get("/api/v1/gateway/usage-explorer?workspace_ids=ws9")
         assert r.status_code == 200 and r.json()["totals"] == {}
+
+
+class TestModelCreator:
+    """Usage Explorer's model-creator view (columns added by workflow 11)."""
+
+    def _run(self, answers=None, fail=False):
+        from unittest.mock import patch
+        from backend.services import gateway_insights_service as g
+        calls = []
+        def fake(sql, params=None):
+            flat = " ".join(sql.split())
+            calls.append((flat, params))
+            if fail and "model_creator" in flat:
+                raise Exception('column "model_creator" does not exist')
+            for needle, rows in (answers or {}).items():
+                if needle in flat:
+                    return rows
+            return []
+        with patch.object(g, "execute_query", fake):
+            return g.get_usage_explorer(allowed_workspace_ids=["w1"]), calls
+
+    def test_totals_and_trend_with_spend(self):
+        out, calls = self._run({
+            "GROUP BY model_creator ORDER BY": [{"creator": "Anthropic", "requests": 10, "tokens": 100, "est_spend_usd": 1.234}],
+            "GROUP BY usage_date, model_creator": [{"usage_date": "2026-12-01", "creator": "OpenAI", "requests": 3, "tokens": 9, "est_spend_usd": 0.5}],
+        })
+        assert out["by_creator"]["totals"] == [{"creator": "Anthropic", "requests": 10, "tokens": 100, "est_spend_usd": 1.23}]
+        assert out["by_creator"]["trend"][0]["creator"] == "OpenAI"
+        q = [c for c in calls if "GROUP BY model_creator ORDER BY" in c[0]][0]
+        assert "f.workspace_id = ANY(%(ws)s)" in q[0] and q[1]["ws"] == ["w1"]  # scoped like the rest
+        assert "model_creator" in [d for d in __import__("backend.services.gateway_insights_service", fromlist=["x"])._BREAKDOWN_DIMS]
+
+    def test_missing_columns_do_not_blank_the_view(self):
+        out, _ = self._run({"SUM(throttled_count) AS throttled": [{"requests": 5}]}, fail=True)
+        assert out["by_creator"] == {"totals": [], "trend": []}
+        assert out["totals"]["requests"] == 5

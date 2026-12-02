@@ -8,6 +8,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Model creator** — Unity Gateway usage is now grouped by who made the model
+  (Anthropic, OpenAI, Google, xAI, open source, other), classified from the destination
+  model's name since the usage table's `provider` is the host. Usage Explorer gets a
+  "Model Creator" breakdown and a daily requests / tokens / estimated-spend chart with
+  each creator's share; Governance › By Gateway Service shows model spend by creator
+  (estimated from tokens × each endpoint's $/token, as billing is per endpoint).
 - **Access panels — manage who can use an object, as yourself.** Unity Gateway
   services (model, MCP, model-provider), UC functions, Vector Search indexes and
   endpoints, Lakebase, Genie spaces and apps now show their grants, and you can

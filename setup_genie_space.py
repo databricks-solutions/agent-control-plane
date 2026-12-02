@@ -66,7 +66,9 @@ KEY CONVENTIONS:
   with owner, rate limits, inference table and routing. uag_service_usage is 7-day traffic per service:
   requests, errors, 429s, unique users, tokens, p95 latency.
 - Usage: uag_usage_daily_fact is the filterable daily fact (30d) by service, destination model,
-  requester type, source and API type. uag_usage_timeseries_daily is the daily requests / tokens series.
+  model_creator (Anthropic, OpenAI, Google, xAI, Open source, Other — from the model name; '' for MCP),
+  requester type, source and API type. est_spend_usd is ESTIMATED model spend (tokens × the gateway
+  endpoint's $/token); for actual $ use billing_gateway_cost_daily. uag_usage_timeseries_daily is the daily requests / tokens series.
   uag_usage_summary is per gateway endpoint, incl. cached tokens and latency percentiles.
 - Users: user_analytics_daily and user_analytics_heatmap show who called which gateway endpoint and when
   (requester, requests, tokens). user_analytics_heatmap is day-of-week x hour.
@@ -112,6 +114,7 @@ SAMPLE_QUESTIONS = [
     "Daily active users over the past 30 days",
     "Compare total tokens this month vs last month, broken down by destination model",
     "Which coding agents generate the most reasoning tokens, and what share is cache reads?",
+    "What share of requests and estimated model spend goes to each model creator this month?",
     "Top 5 services by model spend last week",
     "Total model spend via Unity Gateway last month by service tag (team, project, cost_center)",
     "What is the cost per 1M tokens for each service?",
