@@ -266,7 +266,7 @@ function OverviewTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
       vs_cost: Number(w.vs_cost || 0),
       lb_cost: Number(w.lb_cost || 0),
       total_cost: Number(w.total_cost || 0),
-    })).slice(0, 20)
+    }))
   }, [overview])
 
   // Filter workspaces by selected workspace
