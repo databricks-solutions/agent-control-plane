@@ -647,7 +647,7 @@ def get_smart_routing(
 
     # Exact distinct sessions / users: '*' rolls up across workspaces and / or agents.
     # With several scoped workspaces we sum per-workspace rows (a user active in two
-    # workspaces counts twice) and say so.
+    # workspaces counts twice) and say so — same for the daily activity below.
     t_params: Dict[str, Any] = {"d": window, "agent": agent or "*"}
     if scope is None:
         t_where = "workspace_id = '*'"
@@ -700,13 +700,21 @@ def get_smart_routing(
                             "baseline_spend_usd": round(b["baseline_spend_usd"], 2),
                             "est_savings_usd": round(b["baseline_spend_usd"] - b["routed_spend_usd"], 2)})
 
+    # Activity has '*' roll-ups like the totals: read exact rows, never sum agents.
+    a_params: Dict[str, Any] = {"lo": lo, "agent": agent or "*"}
+    if scope is None:
+        a_where = "workspace_id = '*'"
+    else:
+        a_where = "workspace_id = ANY(%(ws)s)"
+        a_params["ws"] = scope
     daily = [{"usage_date": str(r["usage_date"]), "sessions": _int(r.get("sessions")),
               "routed_sessions": _int(r.get("routed_sessions")), "users": _int(r.get("users")),
               "routed_users": _int(r.get("routed_users"))}
              for r in _q(f"""SELECT usage_date, SUM(sessions) AS sessions, SUM(routed_sessions) AS routed_sessions,
                                     SUM(users) AS users, SUM(routed_users) AS routed_users
-                             FROM uag_smart_routing_activity WHERE {w}
-                             GROUP BY usage_date ORDER BY usage_date""", params, "smart routing activity")
+                             FROM uag_smart_routing_activity
+                             WHERE usage_date >= %(lo)s AND coding_agent = %(agent)s AND {a_where}
+                             GROUP BY usage_date ORDER BY usage_date""", a_params, "smart routing activity")
              if r.get("usage_date")]
 
     mix: Dict[str, Dict[str, Dict[str, Any]]] = {"routed": {}, "not_routed": {}}
@@ -742,7 +750,8 @@ def get_smart_routing(
     if allowed_workspace_ids is not None:
         opt_where, opt_params = "WHERE workspace_id = ANY(%(ws)s)", {"ws": list(allowed_workspace_ids)}
     workspaces = [r["workspace_id"] for r in _q(
-        f"SELECT DISTINCT workspace_id FROM uag_smart_routing_activity {opt_where} ORDER BY workspace_id LIMIT 1000",
+        f"SELECT DISTINCT workspace_id FROM uag_smart_routing_activity {opt_where or 'WHERE TRUE'} "
+        "AND workspace_id <> '*' ORDER BY workspace_id LIMIT 1000",
         opt_params, "smart routing workspace options") if r.get("workspace_id")]
 
     return {

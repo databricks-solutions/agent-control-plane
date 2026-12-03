@@ -230,6 +230,15 @@ class TestSmartRouting:
         tot = [c for c in rec.calls if "uag_smart_routing_totals" in c[0]][0]
         assert tot[1]["agent"] == "codex" and "workspace_id = '*'" in tot[0]
         assert out["kpis"]["approx_distinct"] is False
+        act = [c for c in rec.calls if "FROM uag_smart_routing_activity WHERE usage_date" in c[0]][0]
+        assert act[1]["agent"] == "codex" and "workspace_id = '*'" in act[0]
+
+    def test_daily_activity_reads_rollups_not_sums_of_agents(self):
+        out, rec = self._run(allowed_workspace_ids=None)
+        act = [c for c in rec.calls if "FROM uag_smart_routing_activity WHERE usage_date" in c[0]][0]
+        assert act[1]["agent"] == "*" and "workspace_id = '*'" in act[0]
+        opts = [c for c in rec.calls if "SELECT DISTINCT workspace_id FROM uag_smart_routing_activity" in c[0]][0]
+        assert "workspace_id <> '*'" in opts[0]
 
     def test_window_snaps_up(self):
         out, rec = self._run(days=14, allowed_workspace_ids=None)

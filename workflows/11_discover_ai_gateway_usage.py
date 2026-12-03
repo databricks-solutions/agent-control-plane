@@ -1200,19 +1200,27 @@ n_sr_daily = _spark_snapshot(f"""
     "est_spend_usd DOUBLE, baseline_spend_usd DOUBLE",
     "Smart routing daily")
 
-# 14. Daily sessions / users, all vs routed (distinct counts; per workspace × agent).
+# 14. Daily sessions / users, all vs routed (exact distinct counts). '*' rows roll up
+#     across workspaces and / or agents, so the unfiltered chart doesn't count a person
+#     once per workspace or agent.
 n_sr_activity = _spark_snapshot(f"""
-    SELECT CAST(CAST(event_time AS DATE) AS STRING)                                     AS usage_date,
-           COALESCE(CAST(workspace_id AS STRING), '')                                  AS workspace_id,
-           session_metadata.coding_agent                                               AS coding_agent,
-           COUNT(DISTINCT session_metadata.client_session_id)                          AS sessions,
-           COUNT(DISTINCT CASE WHEN COALESCE(session_metadata.smart_router_name, '') != ''
-                               THEN session_metadata.client_session_id END)            AS routed_sessions,
-           COUNT(DISTINCT requester)                                                   AS users,
-           COUNT(DISTINCT CASE WHEN COALESCE(session_metadata.smart_router_name, '') != ''
-                               THEN requester END)                                     AS routed_users
-    FROM {_SR_U}
-    GROUP BY 1, 2, 3
+    SELECT usage_date,
+           CASE WHEN GROUPING(workspace_id) = 1 THEN '*' ELSE workspace_id END AS workspace_id,
+           CASE WHEN GROUPING(coding_agent) = 1 THEN '*' ELSE coding_agent END AS coding_agent,
+           COUNT(DISTINCT sid)                                    AS sessions,
+           COUNT(DISTINCT CASE WHEN routed THEN sid END)          AS routed_sessions,
+           COUNT(DISTINCT requester)                              AS users,
+           COUNT(DISTINCT CASE WHEN routed THEN requester END)    AS routed_users
+    FROM (
+        SELECT CAST(CAST(event_time AS DATE) AS STRING) AS usage_date, requester,
+               session_metadata.client_session_id AS sid,
+               COALESCE(CAST(workspace_id AS STRING), '') AS workspace_id,
+               session_metadata.coding_agent AS coding_agent,
+               COALESCE(session_metadata.smart_router_name, '') != '' AS routed
+        FROM {_SR_U}
+    ) a
+    GROUP BY GROUPING SETS ((usage_date, workspace_id, coding_agent), (usage_date, workspace_id),
+                            (usage_date, coding_agent), (usage_date))
 """, T("uag_smart_routing_activity"),
     "usage_date STRING, workspace_id STRING, coding_agent STRING, sessions BIGINT, routed_sessions BIGINT, "
     "users BIGINT, routed_users BIGINT",
