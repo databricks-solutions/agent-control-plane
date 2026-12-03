@@ -47,7 +47,6 @@ logger = logging.getLogger(__name__)
 # Apps and SQL are general-purpose, so they're left out.
 AI_PRODUCTS = ("MODEL_SERVING", "AI_FUNCTIONS", "VECTOR_SEARCH", "LAKEBASE", "DATABASE", "GENIE",
                "AGENT_BRICKS", "SUPERVISOR_AGENT", "AGENT_EVALUATION", "AI_GATEWAY", "AI_RUNTIME")
-AI_USER_WINDOWS = (7, 30, 90)  # windows billing_ai_user_cost is rolled up to (workflow 09)
 AI_TOP_USERS = 100
 
 # Legacy global — refresh now runs in the discovery workflow, not in the app.
@@ -736,6 +735,7 @@ def _empty_page_data() -> Dict[str, Any]:
         "by_sku": [],
         "ai_products": [],
         "ai_daily": [],
+        "window": None,
         "ai_users": {"window_days": 30, "attributed_usd": 0.0, "unattributed_usd": 0.0, "user_count": 0, "users": []},
         "external_model_spend": [],
         "cost_by_service": [],
@@ -747,6 +747,9 @@ def get_all_page_data(
     days: int = 30,
     workspace_id: "str | list[str] | None" = None,
     allowed_workspace_ids: Optional[List[str]] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    grain: str = "day",
 ) -> Dict[str, Any]:
     """Return ALL Unity Gateway billing data the Governance page needs in one connection.
 
@@ -771,8 +774,13 @@ def get_all_page_data(
     except _NoAccess:
         return _empty_page_data()
 
+    from backend.utils.time_window import bucket_sql, resolve_window
+    win = resolve_window(start_date, end_date, days, grain)
+    lo, hi = win.start, win.end
+    bucket = bucket_sql("usage_date", win.grain)
+
     scoped = ws_ids is not None
-    base: tuple = (days, ws_ids) if scoped else (days,)
+    base: tuple = (lo, hi, ws_ids) if scoped else (lo, hi)
     ws_g = "AND workspace_id = ANY(%s)" if scoped else ""     # model spend (via Unity Gateway) / products / fact
     ws_gu = "AND u.workspace_id = ANY(%s)" if scoped else ""  # aliased twin for JOIN queries
 
@@ -785,7 +793,7 @@ def get_all_page_data(
                    SUM(total_dbus)::NUMERIC(18,2)        AS total_dbus,
                    COUNT(DISTINCT endpoint_id)::INT      AS endpoint_count
             FROM billing_gateway_cost_daily
-            WHERE usage_date >= CURRENT_DATE - %s {ws_g}
+            WHERE usage_date BETWEEN %s AND %s {ws_g}
             GROUP BY workspace_id ORDER BY SUM(total_dbus) DESC""", base, "gateway workspaces")
 
         # 2. gateway summary totals
@@ -794,7 +802,7 @@ def get_all_page_data(
                    SUM(total_dbus)::NUMERIC(18,2)            AS total_dbus,
                    SUM(total_cost_usd)::NUMERIC(18,2)        AS total_cost_usd
             FROM billing_gateway_cost_daily
-            WHERE usage_date >= CURRENT_DATE - %s {ws_g}""", base, "gateway summary")
+            WHERE usage_date BETWEEN %s AND %s {ws_g}""", base, "gateway summary")
 
         # 4. model spend (via Unity Gateway) by SKU
         by_sku = savepoint_query(cur, "sp_gw_sku", f"""
@@ -802,7 +810,7 @@ def get_all_page_data(
                    SUM(total_dbus)::NUMERIC(18,2)            AS total_dbus,
                    SUM(total_cost_usd)::NUMERIC(18,2)        AS total_cost_usd
             FROM billing_gateway_cost_daily
-            WHERE usage_date >= CURRENT_DATE - %s {ws_g}
+            WHERE usage_date BETWEEN %s AND %s {ws_g}
             GROUP BY sku_name ORDER BY total_cost_usd DESC""", base, "gateway by sku")
 
         # 10. model spend (via Unity Gateway) per UC service (endpoint_id → uag_endpoint_service_map)
@@ -813,7 +821,7 @@ def get_all_page_data(
                    COUNT(DISTINCT u.run_by)             AS users
             FROM billing_gateway_cost_daily u
             JOIN uag_endpoint_service_map m ON m.endpoint_id = u.endpoint_id
-            WHERE u.usage_date >= CURRENT_DATE - %s {ws_gu}
+            WHERE u.usage_date BETWEEN %s AND %s {ws_gu}
             GROUP BY m.service_name ORDER BY total_cost_usd DESC LIMIT 50""", base, "gateway cost by service")
 
         # 11. model spend (via Unity Gateway) per user × service
@@ -822,47 +830,45 @@ def get_all_page_data(
                    SUM(u.total_cost_usd)::NUMERIC(18,2) AS total_cost_usd
             FROM billing_gateway_cost_daily u
             JOIN uag_endpoint_service_map m ON m.endpoint_id = u.endpoint_id
-            WHERE u.usage_date >= CURRENT_DATE - %s {ws_gu}
+            WHERE u.usage_date BETWEEN %s AND %s {ws_gu}
             GROUP BY u.run_by, m.service_name ORDER BY total_cost_usd DESC LIMIT 100""", base, "gateway cost by user x service")
 
         # 13. all AI products (Cost Overview): totals and daily series from billing_product_daily.
-        ai_base: tuple = (days, list(AI_PRODUCTS), ws_ids) if scoped else (days, list(AI_PRODUCTS))
+        ai_base: tuple = (lo, hi, list(AI_PRODUCTS), ws_ids) if scoped else (lo, hi, list(AI_PRODUCTS))
         ai_products = savepoint_query(cur, "sp_ai_prod", f"""
             SELECT billing_origin_product           AS product,
                    SUM(total_dbus)::NUMERIC(18,2)     AS total_dbus,
                    SUM(total_cost_usd)::NUMERIC(18,2) AS total_cost_usd,
                    COUNT(DISTINCT workspace_id)::INT  AS workspaces
             FROM billing_product_daily
-            WHERE usage_date >= CURRENT_DATE - %s AND billing_origin_product = ANY(%s) {ws_g}
+            WHERE usage_date BETWEEN %s AND %s AND billing_origin_product = ANY(%s) {ws_g}
             GROUP BY billing_origin_product ORDER BY total_cost_usd DESC""", ai_base, "AI products")
         ai_daily = savepoint_query(cur, "sp_ai_daily", f"""
-            SELECT usage_date::TEXT AS day, billing_origin_product AS product,
+            SELECT ({bucket})::TEXT AS day, billing_origin_product AS product,
                    SUM(total_cost_usd)::NUMERIC(18,2) AS total_cost_usd
             FROM billing_product_daily
-            WHERE usage_date >= CURRENT_DATE - %s AND billing_origin_product = ANY(%s) {ws_g}
-            GROUP BY usage_date, billing_origin_product ORDER BY usage_date""", ai_base, "AI products daily")
+            WHERE usage_date BETWEEN %s AND %s AND billing_origin_product = ANY(%s) {ws_g}
+            GROUP BY 1, billing_origin_product ORDER BY 1""", ai_base, "AI products daily")
 
-        # 14. AI spend per user (billing_ai_user_cost, rolled up per 7 / 30 / 90-day window).
-        window = next((w for w in AI_USER_WINDOWS if w >= days), AI_USER_WINDOWS[-1])
-        u_base: tuple = (window, ws_ids) if scoped else (window,)
+        # 14. AI spend per user per day (billing_ai_user_daily) over the chosen range.
+        u_base: tuple = (lo, hi, ws_ids) if scoped else (lo, hi)
         ai_user_split = savepoint_query(cur, "sp_ai_users", f"""
             WITH t AS (
                 SELECT principal, SUM(total_cost_usd) AS total
-                FROM billing_ai_user_cost
-                WHERE window_days = %s AND principal <> '' {ws_g}
+                FROM billing_ai_user_daily
+                WHERE usage_date BETWEEN %s AND %s AND principal <> '' {ws_g}
                 GROUP BY principal ORDER BY total DESC LIMIT {AI_TOP_USERS}
             )
-            SELECT c.principal, c.product, MAX(c.basis) AS basis,
+            SELECT c.principal, c.product, MIN(c.basis) AS basis, COUNT(DISTINCT c.basis) AS bases,
                    SUM(c.total_cost_usd)::NUMERIC(18,2) AS total_cost_usd
-            FROM billing_ai_user_cost c JOIN t ON t.principal = c.principal
-            WHERE c.window_days = %s {ws_gu.replace('u.', 'c.')}
-            GROUP BY c.principal, c.product""",
-            (window, ws_ids, window, ws_ids) if scoped else (window, window), "AI spend by user")
+            FROM billing_ai_user_daily c JOIN t ON t.principal = c.principal
+            WHERE c.usage_date BETWEEN %s AND %s {ws_gu.replace('u.', 'c.')}
+            GROUP BY c.principal, c.product""", u_base + u_base, "AI spend by user")
         ai_attr = savepoint_query(cur, "sp_ai_attr", f"""
             SELECT SUM(CASE WHEN principal <> '' THEN total_cost_usd ELSE 0 END)::NUMERIC(18,2) AS attributed,
                    SUM(CASE WHEN principal = ''  THEN total_cost_usd ELSE 0 END)::NUMERIC(18,2) AS unattributed,
                    COUNT(DISTINCT NULLIF(principal, ''))::INT AS users
-            FROM billing_ai_user_cost WHERE window_days = %s {ws_g}""", u_base, "AI spend attribution")
+            FROM billing_ai_user_daily WHERE usage_date BETWEEN %s AND %s {ws_g}""", u_base, "AI spend attribution")
 
         # 12. external-model spend (workspace-agnostic; suppressed for scoped callers)
         if scoped:
@@ -895,14 +901,14 @@ def get_all_page_data(
     for r in ai_user_split:
         u = users.setdefault(r["principal"], {"principal": r["principal"], "total_cost_usd": 0.0,
                                               "basis": r.get("basis"), "products": {}})
-        if r.get("basis") != u["basis"]:
+        if r.get("basis") != u["basis"] or int(r.get("bases") or 1) > 1:
             u["basis"] = "mixed"  # e.g. called a model AND owns a Vector Search endpoint
         cost = float(r.get("total_cost_usd") or 0)
         u["products"][r["product"]] = round(cost, 2)
         u["total_cost_usd"] = round(u["total_cost_usd"] + cost, 2)
     attr = ai_attr[0] if ai_attr else {}
     ai_users = {
-        "window_days": window,
+        "window_days": win.days,
         "attributed_usd": round(float(attr.get("attributed") or 0), 2),
         "unattributed_usd": round(float(attr.get("unattributed") or 0), 2),
         "user_count": int(attr.get("users") or 0),
@@ -915,6 +921,7 @@ def get_all_page_data(
 
     return {
         "current_workspace_id": get_current_workspace_id(),
+        "window": win.as_dict(),
         "cache_status": {"is_refreshing": _refresh_in_progress, "caches": cache_entries},
         "workspaces": workspaces,
         "summary": {

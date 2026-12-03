@@ -33,7 +33,7 @@ variables:
     default: "false"
     description: "Tier 3 prototype (parked). When 'true', the observability discovery task fans out MLflow REST calls across all workspaces using SP creds. Off by default — destination workspaces reject these calls today (HTTP 403 cert validation). Cross-workspace observability is served by UC SQL paths instead (Tier 2)."
   billing_retention_days:
-    default: "90"
+    default: "365"
     description: "Time window (days) for billing data caching. Pulled from system.billing.usage (~24h platform lag)."
   discovery_sp_secret_scope:
     default: ""

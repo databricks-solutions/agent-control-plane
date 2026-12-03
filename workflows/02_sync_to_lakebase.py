@@ -2130,7 +2130,7 @@ except Exception as exc:
     print(f"  ⚠️  model_services_inventory sync failed: {exc}")
 
 
-def _mirror(delta_table: str, pg_table: str, ddl: str, cols: list) -> int:
+def _mirror(delta_table: str, pg_table: str, ddl: str, cols: list, page_size: int = 500) -> int:
     """Delta → Lakebase mirror for a small, workflow-owned table: read Delta FIRST,
     then TRUNCATE + INSERT in one transaction (a failed read never empties the
     Lakebase copy). Missing Delta table / any error → rollback, keep previous."""
@@ -2148,7 +2148,7 @@ def _mirror(delta_table: str, pg_table: str, ddl: str, cols: list) -> int:
             if values:
                 execute_values(cur,
                     f"INSERT INTO {pg_table} ({', '.join(cols)}, last_synced) VALUES %s",
-                    values, page_size=500)
+                    values, page_size=page_size)
         uag_conn.commit()
         print(f"  ✅ {len(values)} rows synced")
         return len(values)
@@ -2382,11 +2382,13 @@ gw_cost_daily_count = _mirror(
      "discovered_at"],
 )
 
-# AI-product spend per user, 7 / 30 / 90-day windows (Governance › Cost Overview) — workflow 09.
+# AI-product spend per user per day (Overview › Cost Overview, any date range) — workflow 09.
+# ~1.25M rows for 12 months on a large account: bigger insert pages, and an index on the
+# date so a range query reads only its days.
 ai_user_cost_count = _mirror(
-    f"{CATALOG}.{SCHEMA}.billing_ai_user_cost", "billing_ai_user_cost",
-    """CREATE TABLE IF NOT EXISTS billing_ai_user_cost (
-        window_days    INT           NOT NULL,
+    f"{CATALOG}.{SCHEMA}.billing_ai_user_daily", "billing_ai_user_daily",
+    """CREATE TABLE IF NOT EXISTS billing_ai_user_daily (
+        usage_date     DATE          NOT NULL,
         workspace_id   TEXT          NOT NULL,
         product        TEXT          NOT NULL,
         principal      TEXT          NOT NULL DEFAULT '',
@@ -2395,8 +2397,11 @@ ai_user_cost_count = _mirror(
         total_cost_usd NUMERIC(18,4) NOT NULL DEFAULT 0,
         discovered_at  TIMESTAMP WITH TIME ZONE,
         last_synced    TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-        PRIMARY KEY (window_days, workspace_id, product, principal, basis))""",
-    ["window_days", "workspace_id", "product", "principal", "basis", "total_dbus", "total_cost_usd", "discovered_at"],
+        PRIMARY KEY (usage_date, workspace_id, product, principal, basis));
+        CREATE INDEX IF NOT EXISTS billing_ai_user_daily_date_idx ON billing_ai_user_daily (usage_date);
+        DROP TABLE IF EXISTS billing_ai_user_cost""",
+    ["usage_date", "workspace_id", "product", "principal", "basis", "total_dbus", "total_cost_usd", "discovered_at"],
+    page_size=5000,
 )
 
 # Legacy (v1) traffic the gateway did NOT log, last 30d — migration-readiness panel

@@ -36,6 +36,9 @@ router = APIRouter(prefix="/billing", tags=["billing"], dependencies=[Depends(ge
 @router.get("/page-data")
 def page_data(
     days: int = Query(default=30, ge=1, le=365),
+    start_date: Optional[str] = Query(default=None, description="YYYY-MM-DD; with end_date overrides days"),
+    end_date: Optional[str] = Query(default=None, description="YYYY-MM-DD, defaults to today"),
+    grain: str = Query(default="day", pattern="^(day|week|month)$"),
     workspace_id: Optional[str] = Query(default=None),
     workspace_ids: Optional[str] = Query(
         default=None,
@@ -44,7 +47,7 @@ def page_data(
     ),
     user: UserInfo = Depends(get_current_user),
 ):
-    """Return ALL billing data the Governance page needs in one round-trip.
+    """Return ALL billing data the Overview page needs in one round-trip.
 
     This avoids 7+ parallel HTTP requests that each open a new Lakebase
     connection (each taking ~1 s SSL handshake from local dev).
@@ -53,7 +56,8 @@ def page_data(
     # is then intersected with the caller's access scope in get_all_page_data.
     ids = [w for w in (workspace_ids.split(",") if workspace_ids else []) if w]
     allowed = resolve_scope(user, None)
-    return get_all_page_data(days, workspace_id=(ids or workspace_id), allowed_workspace_ids=allowed)
+    return get_all_page_data(days, workspace_id=(ids or workspace_id), allowed_workspace_ids=allowed,
+                             start_date=start_date, end_date=end_date, grain=grain)
 
 
 # ── cache management ─────────────────────────────────────────────

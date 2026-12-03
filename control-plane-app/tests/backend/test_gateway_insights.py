@@ -108,8 +108,7 @@ class TestAccountWideViewsSuppressedForScoped:
         from backend.services import gateway_insights_service as g
         rec = _Recorder()
         with patch(f"{SVC}.execute_query", rec):
-            for fn in (g.get_daily_activity, g.get_coding_sessions, g.get_unit_economics,
-                       g.get_cost_by_service_tag, g.get_model_performance, g.get_skills):
+            for fn in (g.get_daily_activity, g.get_coding_sessions, g.get_model_performance, g.get_skills):
                 assert fn(allowed_workspace_ids=["ws1"])["restricted"] is True
         assert rec.calls == []
 
@@ -147,7 +146,7 @@ def test_model_performance_derived_fields():
 def test_routes_pass_scope(app_client):
     with patch("backend.api.gateway.get_allowed_workspace_ids", return_value=["ws1"]), \
          patch(f"{SVC}.execute_query", _Recorder()) as _:
-        for path in ("/api/v1/gateway/coding-sessions", "/api/v1/gateway/unit-economics", "/api/v1/gateway/tag-spend",
+        for path in ("/api/v1/gateway/coding-sessions",
                      "/api/v1/gateway/model-performance", "/api/v1/gateway/skills", "/api/v1/gateway/daily-activity"):
             r = app_client.get(path)
             assert r.status_code == 200 and r.json()["restricted"] is True, path
@@ -355,3 +354,72 @@ class TestUserSpend:
              patch(f"{SVC}.execute_query", _Recorder()):
             assert app_client.get("/api/v1/gateway/user-spend").json()["window_days"] == 30
             assert app_client.get("/api/v1/gateway/user-spend/detail?requester=a%40x.com").json()["requester"] == "a@x.com"
+
+
+
+class TestUnitEconomicsLive:
+    def _run(self, answers, **kw):
+        from backend.services import gateway_insights_service as g
+        rec = _Recorder(answers)
+        with patch(f"{SVC}.execute_query", rec):
+            return g.get_unit_economics(**kw), rec
+
+    def test_ratio_uses_days_both_tables_cover(self):
+        out, rec = self._run({
+            "MIN(usage_date) AS lo": [{"lo": date.today() - timedelta(days=29), "hi": date.today()}],
+            "FROM billing_gateway_cost_daily u JOIN": [{"service_name": "svc", "service_type": "MODEL_SERVICE", "cost_usd": 20.0},
+                                                       {"service_name": "free", "service_type": "MODEL_SERVICE", "cost_usd": 0}],
+            "FROM uag_usage_daily_fact f": [{"service_name": "svc", "requests": 1000, "input_tokens": 1_500_000, "output_tokens": 500_000}],
+        }, days=90, allowed_workspace_ids=None)
+        assert out["coverage"]["partial"] is True and out["window"]["days"] == 90
+        assert out["services"] == [{"service_name": "svc", "service_type": "MODEL_SERVICE", "cost_usd": 20.0,
+                                    "requests": 1000, "input_tokens": 1_500_000, "output_tokens": 500_000,
+                                    "usd_per_1m_tokens": 10.0, "usd_per_1k_requests": 20.0}]
+        cost = [c for c in rec.calls if "billing_gateway_cost_daily" in c[0]][0]
+        assert cost[1]["lo"] == date.today() - timedelta(days=29)   # clipped to the fact's first day
+
+    def test_scoped_and_narrowed(self):
+        out, rec = self._run({"MIN(usage_date) AS lo": [{"lo": date(2026, 1, 1)}]},
+                             workspace_ids=["ws1", "ws9"], allowed_workspace_ids=["ws1", "ws2"])
+        assert all(c[1]["ws"] == ["ws1"] for c in rec.calls if "ws" in c[1])
+        out2, rec2 = self._run({}, workspace_ids=["ws9"], allowed_workspace_ids=["ws1"])
+        assert rec2.calls == [] and out2["services"] == []
+
+
+class TestTagSpendLive:
+    def _run(self, answers=None, **kw):
+        from backend.services import gateway_insights_service as g
+        rec = _Recorder(answers or {})
+        with patch(f"{SVC}.execute_query", rec):
+            return g.get_tag_spend(**kw), rec
+
+    def test_options_only_without_key(self):
+        out, rec = self._run({"GROUP BY t.tag_key, t.tag_value": [{"tag_key": "team", "tag_value": "search", "services": 2, "cost_usd": 5}]},
+                             allowed_workspace_ids=None)
+        assert out["options"] == [{"tag_key": "team", "tag_value": "search", "services": 2, "cost_usd": 5.0}]
+        assert out["detail"] is None and out["values"] == [] and len(rec.calls) == 1
+
+    def test_key_gives_values(self):
+        out, _ = self._run({"GROUP BY t.tag_value": [{"tag_value": "search", "services": 2, "cost_usd": 5}]},
+                           tag_key="team", allowed_workspace_ids=None)
+        assert out["values"][0] == {"tag_value": "search", "services": 2, "cost_usd": 5.0}
+
+    def test_key_value_gives_breakdown_scoped(self):
+        out, rec = self._run({
+            "SUM(u.total_cost_usd) AS cost, COUNT(DISTINCT m.service_name)": [{"cost": 12.5, "services": 2, "users": 3}],
+            "GROUP BY 1 ORDER BY 1": [{"k": "2026-11-30", "cost": 12.5}],
+            "SELECT m.service_name AS k": [{"k": "svc", "cost": 12.5}],
+            "SELECT u.workspace_id AS k": [{"k": "ws1", "cost": 12.5}],
+            "SELECT u.run_by AS k": [{"k": "a@x.com", "cost": 12.5}],
+        }, tag_key="team", tag_value="search", grain="week", allowed_workspace_ids=["ws1"])
+        d = out["detail"]
+        assert (d["total_cost_usd"], d["services"], d["users"]) == (12.5, 2, 3)
+        assert d["trend"] == [{"period": "2026-11-30", "cost_usd": 12.5}] and d["by_user"][0]["user"] == "a@x.com"
+        assert all(c[1].get("ws") == ["ws1"] and c[1].get("tv") in (None, "search") for c in rec.calls)
+        assert any("date_trunc('week', u.usage_date)::date" in c[0] for c in rec.calls)
+
+    def test_routes(self, app_client):
+        with patch("backend.api.gateway.get_allowed_workspace_ids", return_value=None), \
+             patch(f"{SVC}.execute_query", _Recorder()):
+            assert app_client.get("/api/v1/gateway/tag-spend?tag_key=team&grain=month").json()["tag_key"] == "team"
+            assert app_client.get("/api/v1/gateway/unit-economics?start_date=2026-11-01").status_code == 200
