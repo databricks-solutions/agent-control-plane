@@ -72,6 +72,16 @@ RETENTION_DAYS = int(dbutils.widgets.get("billing_retention_days") or "365")
 # through the Statement API's result download.
 LEGACY_RETENTION_DAYS = min(RETENTION_DAYS, 90)
 
+# Incremental refresh for the big Overview tables (all-product, gateway cost, AI spend per
+# user): billing settles within a few days, so most runs re-read only the last
+# INCREMENTAL_DAYS and replace those days (Delta replaceWhere; the sync deletes and
+# re-inserts the same days). A full RETENTION_DAYS reload runs when the last one is older
+# than FULL_REFRESH_EVERY_HOURS, when a table is missing, or when forced with the
+# billing_refresh_mode widget = "full". Runs on a 30-minute schedule stay short.
+dbutils.widgets.text("billing_refresh_mode", "auto", "auto | full")
+INCREMENTAL_DAYS = 3
+FULL_REFRESH_EVERY_HOURS = 20
+
 if not CATALOG or not SCHEMA:
     raise ValueError(f"catalog and schema required (got {CATALOG!r}, {SCHEMA!r})")
 
@@ -86,6 +96,7 @@ TAG_COST_TABLE  = f"{CATALOG}.{SCHEMA}.billing_cost_by_tag"
 EXT_SPEND_TABLE = f"{CATALOG}.{SCHEMA}.billing_external_model_spend"
 GATEWAY_COST_TABLE = f"{CATALOG}.{SCHEMA}.billing_gateway_cost_daily"
 AI_USER_COST_TABLE = f"{CATALOG}.{SCHEMA}.billing_ai_user_daily"
+REFRESH_STATE_TABLE = f"{CATALOG}.{SCHEMA}.billing_refresh_state"
 
 print(f"Target tables:")
 print(f"  {SERVING_TABLE}")
@@ -420,6 +431,39 @@ def _model_requests_cte(since: str) -> str:
 
 now = datetime.now(timezone.utc)
 
+
+def _decide_refresh_mode() -> str:
+    if (dbutils.widgets.get("billing_refresh_mode") or "auto").strip().lower() == "full":
+        return "full"
+    for t in (PRODUCT_TABLE, GATEWAY_COST_TABLE, AI_USER_COST_TABLE):
+        if not spark.catalog.tableExists(t):
+            return "full"
+    try:
+        last = spark.sql(f"SELECT MAX(last_full_refresh) AS t FROM {REFRESH_STATE_TABLE}").collect()[0]["t"]
+    except Exception:
+        return "full"
+    if last is None:
+        return "full"
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return "full" if (now - last).total_seconds() > FULL_REFRESH_EVERY_HOURS * 3600 else "incremental"
+
+
+BILLING_MODE = _decide_refresh_mode()
+WINDOW_DAYS = RETENTION_DAYS if BILLING_MODE == "full" else INCREMENTAL_DAYS
+# The same expression the queries filter on, as an ISO string for replaceWhere / the sync.
+WINDOW_CUTOFF = spark.sql(f"SELECT CAST(current_date() - INTERVAL {WINDOW_DAYS} DAYS AS STRING) AS d").collect()[0]["d"]
+print(f"Billing refresh: {BILLING_MODE} — Overview tables from {WINDOW_CUTOFF} ({WINDOW_DAYS} days)")
+
+
+def _write_window(df, table: str) -> None:
+    """Full refresh → overwrite; incremental → replace only usage_date >= WINDOW_CUTOFF."""
+    w = df.write.mode("overwrite")
+    if BILLING_MODE == "full":
+        w.option("overwriteSchema", "true").saveAsTable(table)
+    else:
+        w.option("replaceWhere", f"usage_date >= '{WINDOW_CUTOFF}'").saveAsTable(table)
+
 # ── Pricing rule (applied identically in every cost query in this file and in
 #    03_discover_knowledge_bases.py / 13_discover_budgets.py) ──────────────────
 #    list price = COALESCE(lp.pricing.effective_list.default, lp.pricing.default)
@@ -488,7 +532,7 @@ print(f"  ✅ {len(token_rows)} token-usage rows")
 
 # COMMAND ----------
 
-print(f"▸ Querying system.billing.usage for all-product costs ({RETENTION_DAYS} days) …")
+print(f"▸ Querying system.billing.usage for all-product costs ({WINDOW_DAYS} days, {BILLING_MODE}) …")
 product_rows = _execute_sql(f"""
     SELECT
         CAST(u.usage_date AS STRING)                AS usage_date,
@@ -504,7 +548,7 @@ product_rows = _execute_sql(f"""
         AND u.cloud   = lp.cloud
         AND u.usage_unit = lp.usage_unit
         AND lp.price_end_time IS NULL
-    WHERE u.usage_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS
+    WHERE u.usage_date >= current_date() - INTERVAL {WINDOW_DAYS} DAYS
       AND u.workspace_id IS NOT NULL
     GROUP BY u.usage_date, u.workspace_id, u.billing_origin_product
 """)
@@ -629,7 +673,7 @@ AI_USER_COST_SCHEMA = StructType([
 
 # COMMAND ----------
 
-print(f"▸ Querying system.billing.usage for gateway-attributed serving cost ({RETENTION_DAYS} days) …")
+print(f"▸ Querying system.billing.usage for gateway-attributed serving cost ({WINDOW_DAYS} days, {BILLING_MODE}) …")
 try:
     gw_cost_rows = _execute_sql(f"""
         SELECT
@@ -649,7 +693,7 @@ try:
             AND u.usage_unit = lp.usage_unit
             AND lp.price_end_time IS NULL
         WHERE u.billing_origin_product = 'MODEL_SERVING'
-          AND u.usage_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS
+          AND u.usage_date >= current_date() - INTERVAL {WINDOW_DAYS} DAYS
           AND u.usage_metadata.ai_gateway.endpoint_id IS NOT NULL
           AND u.workspace_id IS NOT NULL
         -- Group on the COALESCEd sku_name / run_by (same expressions as the SELECT) so
@@ -677,7 +721,7 @@ except Exception as exc:
 # COMMAND ----------
 
 _ai_in = ", ".join(f"'{p}'" for p in AI_PRODUCTS)
-print(f"▸ Querying system.billing.usage for AI-product spend per user per day ({RETENTION_DAYS} days) …")
+print(f"▸ Querying system.billing.usage for AI-product spend per user per day ({WINDOW_DAYS} days, {BILLING_MODE}) …")
 try:
     _ai_df = spark.sql(f"""
         SELECT CAST(u.usage_date AS STRING)                    AS usage_date,
@@ -700,12 +744,12 @@ try:
             AND u.usage_unit = lp.usage_unit
             AND lp.price_end_time IS NULL
         WHERE u.billing_origin_product IN ({_ai_in})
-          AND u.usage_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS
+          AND u.usage_date >= current_date() - INTERVAL {WINDOW_DAYS} DAYS
           AND u.workspace_id IS NOT NULL
         GROUP BY 1, 2, 3, 4, 5
         HAVING SUM(u.usage_quantity * COALESCE(lp.pricing.effective_list.default, lp.pricing.default)) >= 0.01
     """).withColumn("discovered_at", F.lit(now))
-    _ai_df.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(AI_USER_COST_TABLE)
+    _write_window(_ai_df, AI_USER_COST_TABLE)
     ai_user_count = spark.table(AI_USER_COST_TABLE).count()
     print(f"  ✅ {ai_user_count} AI-product user-day rows → {AI_USER_COST_TABLE}")
 except Exception as exc:
@@ -756,9 +800,9 @@ if product_rows:
     rows = [(r.get("usage_date",""), r.get("workspace_id",""), r.get("billing_origin_product",""),
              _dec(r.get("total_dbus"), 4), _dec(r.get("total_cost_usd"), 4), now)
             for r in product_rows]
-    spark.createDataFrame(rows, PRODUCT_SCHEMA).write.mode("overwrite").saveAsTable(PRODUCT_TABLE)
+    _write_window(spark.createDataFrame(rows, PRODUCT_SCHEMA), PRODUCT_TABLE)
 else:
-    spark.createDataFrame([], PRODUCT_SCHEMA).write.mode("overwrite").saveAsTable(PRODUCT_TABLE)
+    _write_window(spark.createDataFrame([], PRODUCT_SCHEMA), PRODUCT_TABLE)
 print(f"✅ Wrote {len(product_rows)} rows to {PRODUCT_TABLE}")
 
 # User × Endpoint
@@ -791,8 +835,8 @@ if gw_cost_rows:
              r.get("sku_name","") or "", r.get("run_by","unknown") or "unknown",
              _dec(r.get("total_dbus"), 4), _dec(r.get("total_cost_usd"), 4), now)
             for r in gw_cost_rows]
-    spark.createDataFrame(rows, GATEWAY_COST_SCHEMA).write.mode("overwrite").saveAsTable(GATEWAY_COST_TABLE)
-    print(f"✅ Wrote {len(gw_cost_rows)} rows to {GATEWAY_COST_TABLE}")
+    _write_window(spark.createDataFrame(rows, GATEWAY_COST_SCHEMA), GATEWAY_COST_TABLE)
+    print(f"✅ Wrote {len(gw_cost_rows)} rows to {GATEWAY_COST_TABLE} ({BILLING_MODE})")
 elif gw_cost_rows is None and spark.catalog.tableExists(GATEWAY_COST_TABLE):
     print(f"  ↺ keeping previous snapshot of {GATEWAY_COST_TABLE}")
 else:
@@ -904,6 +948,16 @@ print(f"✅ Wrote {len(ext_spend_rows)} rows to {EXT_SPEND_TABLE}")
 
 # COMMAND ----------
 
+# Record a completed full refresh, and tell the sync task which days changed.
+if BILLING_MODE == "full" and product_rows and gw_cost_rows is not None and ai_user_count is not None:
+    spark.createDataFrame([(now,)], "last_full_refresh TIMESTAMP") \
+        .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(REFRESH_STATE_TABLE)
+try:
+    dbutils.jobs.taskValues.set(key="billing_mode", value=BILLING_MODE)
+    dbutils.jobs.taskValues.set(key="billing_cutoff", value=WINDOW_CUTOFF)
+except Exception as exc:  # not running as a job task (interactive run)
+    print(f"  (task values not set: {exc})")
+
 result = {
     "status": "success",
     "serving_rows": len(serving_rows),
@@ -917,6 +971,8 @@ result = {
     "ext_spend_rows": len(ext_spend_rows),
     "retention_days": RETENTION_DAYS,
     "legacy_retention_days": LEGACY_RETENTION_DAYS,
+    "refresh_mode": BILLING_MODE,
+    "window_cutoff": WINDOW_CUTOFF,
     "discovered_at": now.isoformat(),
 }
 print(json.dumps(result, indent=2))
