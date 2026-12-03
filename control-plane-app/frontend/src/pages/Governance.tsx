@@ -440,12 +440,12 @@ function ServiceCostTab({ data, workspaceIds }: { data?: BillingPageData; worksp
   }
   return (
     <div className="space-y-6">
-      <CreatorSpendCard workspaceIds={workspaceIds} />
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <KpiCard title="Model Spend via Unity Gateway" value={fmtCost(total)} />
         <KpiCard title="Services Billed" value={rows.length} format="number" />
         <KpiCard title="Top Service Share" value={total ? `${Math.round((sorted[0]?.cost || 0) / total * 100)}%` : '—'} />
       </div>
+      <CreatorSpendCard workspaceIds={workspaceIds} />
       <UserServiceStackCard rows={data?.cost_by_user_service || []} />
       <Card>
         <CardHeader><CardTitle className="text-base">Cost by Service</CardTitle></CardHeader>
