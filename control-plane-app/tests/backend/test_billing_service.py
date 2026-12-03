@@ -72,14 +72,14 @@ def _happy_routes():
                                             "request_count": 0}]),
         ("GROUP BY workspace_id ORDER BY SUM(total_dbus) DESC", [{"workspace_id": "ws1", "total_dbus": 10, "endpoint_count": 2}]),
         ("AS endpoint_count, SUM(total_dbus)", [{"endpoint_count": 3, "total_dbus": 12.5, "total_cost_usd": 40.25}]),
-        ("AS day, SUM(total_dbus)", [{"day": "2026-12-01", "total_dbus": 12.5, "total_cost_usd": 40.25}]),
         ("GROUP BY sku_name", [{"sku_name": "SERVERLESS_REAL_TIME_INFERENCE", "total_dbus": 12.5, "total_cost_usd": 40.25}]),
-        ("SELECT service_name, MAX(service_type)", [{"service_name": "svc-a", "service_type": "MODEL_SERVICE",
-                                                     "request_count": 100, "total_tokens": 5000}]),
-        ("AS day, SUM(request_count)", [{"day": "2026-12-01", "request_count": 100}]),
-        ("GROUP BY requester_type", [{"requester_type": "AGENT", "request_count": 100, "total_tokens": 5000}]),
-        ("FROM billing_product_daily", [{"billing_origin_product": "MODEL_SERVING", "total_dbus": 1, "total_cost_usd": 2}]),
-        ("GROUP BY run_by ORDER BY total_cost_usd DESC LIMIT 25", [{"user_identity": "alice@x", "total_dbus": 3, "total_cost_usd": 9}]),
+        ("GROUP BY billing_origin_product ORDER BY", [{"product": "MODEL_SERVING", "total_dbus": 1, "total_cost_usd": 20, "workspaces": 1},
+                                                      {"product": "VECTOR_SEARCH", "total_dbus": 1, "total_cost_usd": 5, "workspaces": 1}]),
+        ("GROUP BY usage_date, billing_origin_product", [{"day": "2026-12-01", "product": "MODEL_SERVING", "total_cost_usd": 20}]),
+        ("GROUP BY c.principal, c.product", [{"principal": "alice@x", "product": "MODEL_SERVING", "basis": "invoked", "total_cost_usd": 9},
+                                             {"principal": "alice@x", "product": "GENIE", "basis": "run_as", "total_cost_usd": 1},
+                                             {"principal": "bob@x", "product": "VECTOR_SEARCH", "basis": "owner", "total_cost_usd": 4}]),
+        ("AS attributed", [{"attributed": 14, "unattributed": 6, "users": 2}]),
         ("GROUP BY u.run_by, m.service_name", [{"user_identity": "alice@x", "service_name": "svc-a", "total_cost_usd": 9}]),
         ("billing_external_model_spend", [{"provider": "OpenAI", "model": "gpt", "endpoint_name": "e", "call_count": 1,
                                            "total_cost_usd": 0.5, "last_seen": "2026-12-01"}]),
@@ -178,21 +178,42 @@ class TestGetAllPageDataShape:
     def test_response_keys_are_gateway_only(self):
         out = _run_page(_FakeCursor(_happy_routes()))
         assert set(out) == {
-            "current_workspace_id", "cache_status", "workspaces", "summary", "trend", "by_sku",
-            "tokens", "daily_tokens", "tokens_by_requester", "products", "cost_by_user",
+            "current_workspace_id", "cache_status", "workspaces", "summary", "by_sku",
+            "ai_products", "ai_daily", "ai_users",
             "cost_by_service", "cost_by_user_service", "external_model_spend",
         }
-        # the estimate source flag and the v1 tag / per-user token blocks are gone
-        for gone in ("cost_by_user_source", "tokens_by_user", "cost_by_tag"):
+        # Token Usage / All Products tabs are gone, and with them their blocks
+        for gone in ("cost_by_user_source", "tokens_by_user", "cost_by_tag", "tokens", "daily_tokens",
+                     "tokens_by_requester", "products", "cost_by_user", "trend"):
             assert gone not in out
 
     def test_summary_and_trend_values(self):
         out = _run_page(_FakeCursor(_happy_routes()))
         assert out["summary"] == {"total_cost_usd": 40.25, "total_dbus": 12.5, "endpoint_count": 3}
-        assert out["trend"][0]["day"] == "2026-12-01"
         assert out["by_sku"][0]["sku_name"] == "SERVERLESS_REAL_TIME_INFERENCE"
-        assert out["cost_by_user"][0]["user_identity"] == "alice@x"
-        assert out["tokens_by_requester"][0]["requester_type"] == "AGENT"
+        assert [p["product"] for p in out["ai_products"]] == ["MODEL_SERVING", "VECTOR_SEARCH"]
+        assert out["ai_daily"][0]["product"] == "MODEL_SERVING"
+
+    def test_ai_users_are_stacked_by_product(self):
+        out = _run_page(_FakeCursor(_happy_routes()), days=30)
+        u = out["ai_users"]
+        assert u["window_days"] == 30 and u["attributed_usd"] == 14.0 and u["unattributed_usd"] == 6.0
+        assert [x["principal"] for x in u["users"]] == ["alice@x", "bob@x"]
+        assert u["users"][0]["products"] == {"MODEL_SERVING": 9.0, "GENIE": 1.0} and u["users"][0]["total_cost_usd"] == 10.0
+
+    def test_ai_user_window_snaps_up(self):
+        cur = _FakeCursor(_happy_routes())
+        out = _run_page(cur, days=14)
+        assert out["ai_users"]["window_days"] == 30
+        assert any("window_days = %s" in s and p and p[0] == 30 for s, p in cur.log)
+
+    def test_ai_products_filter_to_ai_set(self):
+        from backend.services import billing_service as b
+        cur = _FakeCursor(_happy_routes())
+        _run_page(cur)
+        q = [(s, p) for s, p in cur.log if "billing_origin_product = ANY(%s)" in s]
+        assert q and all(list(p)[1] == list(b.AI_PRODUCTS) for _, p in q)
+        assert "APPS" not in b.AI_PRODUCTS and "SQL" not in b.AI_PRODUCTS
 
     def test_no_v1_table_is_read_by_governance_page(self):
         cur = _FakeCursor(_happy_routes())
@@ -205,7 +226,6 @@ class TestGetAllPageDataShape:
         cur = _FakeCursor(_happy_routes())
         _run_page(cur, allowed=None)
         assert any("FROM billing_gateway_cost_daily" in s for s in cur.sqls)
-        assert any("FROM uag_usage_daily_fact" in s for s in cur.sqls)
 
 
 class TestPageDataScoping:
@@ -213,14 +233,14 @@ class TestPageDataScoping:
 
     def _scoped_reads(self, cur):
         return [(s, p) for s, p in cur.log
-                if any(t in s for t in ("billing_gateway_cost_daily", "uag_usage_daily_fact", "billing_product_daily"))
+                if any(t in s for t in ("billing_gateway_cost_daily", "billing_ai_user_cost", "billing_product_daily"))
                 and s.split()[0] not in ("SAVEPOINT", "RELEASE", "ROLLBACK")]
 
     def test_scoped_caller_filters_every_workspace_keyed_read(self):
         cur = _FakeCursor(_happy_routes())
         _run_page(cur, allowed=SCOPED)
         reads = self._scoped_reads(cur)
-        assert len(reads) >= 10
+        assert len(reads) >= 8
         for sql, params in reads:
             assert "workspace_id = ANY(%s)" in sql, sql[:120]
             assert params is not None and SCOPED in list(params), (sql[:80], params)
@@ -270,20 +290,20 @@ class TestPageDataScoping:
              patch.object(b, "get_current_workspace_id", lambda: "ws-home"):
             out = b.get_all_page_data(days=30, allowed_workspace_ids=[])
         assert out["summary"] == {"total_cost_usd": 0.0, "total_dbus": 0.0, "endpoint_count": 0}
-        assert out["tokens"] == [] and out["cost_by_user"] == [] and out["external_model_spend"] == []
+        assert out["ai_products"] == [] and out["ai_users"]["users"] == [] and out["external_model_spend"] == []
 
 
 class TestMissingGatewayTables:
     """Optional gateway tables may not be synced yet. A missing one must empty only its own
     block, roll back only its SAVEPOINT, and leave the rest of the page-data read intact."""
 
-    def test_missing_fact_table_empties_token_blocks_only(self):
-        cur = _FakeCursor(_happy_routes(), fail=["FROM uag_usage_daily_fact"])
+    def test_missing_ai_user_table_empties_only_the_user_block(self):
+        cur = _FakeCursor(_happy_routes(), fail=["FROM billing_ai_user_cost"])
         out = _run_page(cur, allowed=None)
-        assert out["tokens"] == [] and out["daily_tokens"] == [] and out["tokens_by_requester"] == []
-        # cost blocks still populated
-        assert out["trend"] and out["by_sku"] and out["cost_by_user"]
-        assert "ROLLBACK TO SAVEPOINT sp_gw_tok" in cur.sqls
+        assert out["ai_users"]["users"] == [] and out["ai_users"]["attributed_usd"] == 0.0
+        # the rest of the page still populated
+        assert out["ai_products"] and out["by_sku"] and out["cost_by_service"]
+        assert "ROLLBACK TO SAVEPOINT sp_ai_users" in cur.sqls
         # the transaction kept going: cache meta read happened after the failures
         assert any("billing_cache_meta" in s for s in cur.sqls)
 
@@ -291,7 +311,7 @@ class TestMissingGatewayTables:
         cur = _FakeCursor(_happy_routes(), fail=["uag_endpoint_service_map"])
         out = _run_page(cur, allowed=None)
         assert out["cost_by_service"] == [] and out["cost_by_user_service"] == []
-        assert out["by_sku"] and out["tokens"]
+        assert out["by_sku"] and out["ai_products"]
         assert "SAVEPOINT sp_gw_svc" in cur.sqls and "ROLLBACK TO SAVEPOINT sp_gw_svc" in cur.sqls
         assert "ROLLBACK TO SAVEPOINT sp_gw_usvc" in cur.sqls
 

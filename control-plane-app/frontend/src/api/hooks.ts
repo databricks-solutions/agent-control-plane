@@ -1452,26 +1452,36 @@ export interface BillingPageData {
   workspaces: Array<{ workspace_id: string; total_dbus: string; endpoint_count: string }>
   /** Gateway totals: total_cost_usd, total_dbus, endpoint_count (distinct gateway endpoints) */
   summary: { total_cost_usd?: number; total_dbus?: number; endpoint_count?: number }
-  /** Daily gateway cost: day, total_dbus, total_cost_usd */
-  trend: any[]
-  /** Gateway cost by SKU: sku_name, total_dbus, total_cost_usd */
+  /** Model spend via Unity Gateway by SKU: sku_name, total_dbus, total_cost_usd */
   by_sku: any[]
-  /** Gateway requests + tokens per UC service: service_name, service_type, request_count, total_*_tokens, avg_*_tokens */
-  tokens: any[]
-  /** Gateway requests + tokens per day: day, request_count, total_input_tokens, total_output_tokens */
-  daily_tokens: any[]
-  /** Gateway requests + tokens per requester type (no per-user identity in the gateway fact) */
-  tokens_by_requester: any[]
-  /** All-product cost (neutral; includes non-gateway spend) */
-  products: any[]
-  /** Gateway cost per user (run_by): user_identity, total_dbus, total_cost_usd */
-  cost_by_user: any[]
+  /** Spend per AI product in the window (Model Serving, Vector Search, Lakebase, Genie, …) */
+  ai_products: Array<{ product: string; total_dbus: number; total_cost_usd: number; workspaces: number }>
+  /** Daily spend per AI product */
+  ai_daily: Array<{ day: string; product: string; total_cost_usd: number }>
+  /** AI spend per user, stacked by product (rolled up to a 7 / 30 / 90-day window) */
+  ai_users: AiUsersSummary
   /** External LLM spend routed through the Unity Gateway (account-wide; suppressed when scoped) */
   external_model_spend: ExternalModelSpendRow[]
   /** Gateway-attributed cost per UC service (endpoint_id → uag_endpoint_service_map) */
   cost_by_service: ServiceCostRow[]
   /** Gateway-attributed cost per user × service (top 100) */
   cost_by_user_service: UserServiceCostRow[]
+}
+
+export interface AiUserRow {
+  principal: string
+  total_cost_usd: number
+  /** How billing names this person: invoked (called it), run_as (ran it), owner (owns the resource) */
+  basis: string | null
+  products: Record<string, number>
+}
+
+export interface AiUsersSummary {
+  window_days: number
+  attributed_usd: number
+  unattributed_usd: number
+  user_count: number
+  users: AiUserRow[]
 }
 
 export interface ServiceCostRow {
@@ -1523,13 +1533,10 @@ export function useBillingPageData(days = 30, workspaceIds?: string[] | null) {
         cache_status: { is_refreshing: false, caches: {} },
         workspaces: [],
         summary: {},
-        trend: [],
         by_sku: [],
-        tokens: [],
-        daily_tokens: [],
-        tokens_by_requester: [],
-        products: [],
-        cost_by_user: [],
+        ai_products: [],
+        ai_daily: [],
+        ai_users: { window_days: 30, attributed_usd: 0, unattributed_usd: 0, user_count: 0, users: [] },
         external_model_spend: [],
         cost_by_service: [],
         cost_by_user_service: [],

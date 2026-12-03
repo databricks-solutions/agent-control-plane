@@ -2340,6 +2340,23 @@ gw_cost_daily_count = _mirror(
      "discovered_at"],
 )
 
+# AI-product spend per user, 7 / 30 / 90-day windows (Governance › Cost Overview) — workflow 09.
+ai_user_cost_count = _mirror(
+    f"{CATALOG}.{SCHEMA}.billing_ai_user_cost", "billing_ai_user_cost",
+    """CREATE TABLE IF NOT EXISTS billing_ai_user_cost (
+        window_days    INT           NOT NULL,
+        workspace_id   TEXT          NOT NULL,
+        product        TEXT          NOT NULL,
+        principal      TEXT          NOT NULL DEFAULT '',
+        basis          TEXT          NOT NULL DEFAULT 'none',
+        total_dbus     NUMERIC(18,4) NOT NULL DEFAULT 0,
+        total_cost_usd NUMERIC(18,4) NOT NULL DEFAULT 0,
+        discovered_at  TIMESTAMP WITH TIME ZONE,
+        last_synced    TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        PRIMARY KEY (window_days, workspace_id, product, principal, basis))""",
+    ["window_days", "workspace_id", "product", "principal", "basis", "total_dbus", "total_cost_usd", "discovered_at"],
+)
+
 # Legacy (v1) traffic the gateway did NOT log, last 30d — migration-readiness panel
 # on the Legacy AI Gateway tab. Written by 06_discover_gateway_usage.
 legacy_traffic_count = _mirror(
