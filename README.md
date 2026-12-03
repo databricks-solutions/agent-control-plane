@@ -18,9 +18,9 @@ Built natively on Databricks: **Lakebase**, **system tables**, **MLflow**, **Uni
 
 ## Features
 
-### Governance
+### Overview
 
-Cost attribution and billing analytics powered by `system.billing.usage`. Track DBU spend per endpoint, token usage trends, and cost breakdown by SKU across all workspaces in the account. Drill into daily cost trends, product-level breakdown, and top consumers.
+Cost attribution and billing analytics powered by `system.billing.usage`. Cost Overview shows daily spend across every AI product (Model Serving, Vector Search, Lakebase, Genie, AI Functions, Agent Bricks and more) and the top users by AI spend. By Gateway Service shows model spend through Unity Gateway by model creator, service, SKU and service tag, plus spend per user (estimated and billed, cache hit rate, long-context spend).
 
 ### Agents
 

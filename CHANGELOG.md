@@ -73,6 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   require request tags.
 
 ### Changed
+- **Governance is now "Overview"** in the sidebar and page title; the route (`/`) is unchanged.
 - **Unity Gateway data everywhere except the Legacy tab.** Pages outside Unity Gateway ›
   Legacy AI Gateway no longer read per-serving-endpoint (v1) data:
   - Governance cost, cost by user and workspace costs are **model spend via Unity

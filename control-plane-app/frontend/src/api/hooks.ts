@@ -2441,7 +2441,7 @@ export function useSmartRouting(f: { days: number; workspace_ids?: string[]; cod
   })
 }
 
-/* ── Spend per user (Governance › By Gateway Service) ── */
+/* ── Spend per user (Overview › By Gateway Service) ── */
 export interface UserSpendRow {
   requester: string; est_spend_usd: number; billed_usd: number | null; share: number | null
   active_days: number; avg_daily_usd: number | null; requests: number; mcp_requests: number; tokens: number

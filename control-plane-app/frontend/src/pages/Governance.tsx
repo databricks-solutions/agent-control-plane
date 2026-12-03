@@ -140,7 +140,7 @@ export default function GovernancePage() {
       {/* Header */}
       <div className="flex items-center justify-between flex-wrap gap-4">
         <div>
-          <h2 className="text-2xl font-bold text-gray-900 dark:text-gray-100">Governance</h2>
+          <h2 className="text-2xl font-bold text-gray-900 dark:text-gray-100">Overview</h2>
           <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
             Spend across every AI product, who drives it, and model spend through Unity Gateway by service and model creator. Unity Gateway itself only bills inference-table and trace ingestion; model spend is the cost of the models it routes to.
           </p>

@@ -22,7 +22,7 @@ import AskGenieOverlay from './AskGenieOverlay'
 import genieIcon from '@/assets/genie-icon.svg'
 
 const navItems = [
-  { to: '/', label: 'Governance', icon: Shield, exact: true },
+  { to: '/', label: 'Overview', icon: Shield, exact: true },
   { to: '/agents', label: 'Agents', icon: Bot },
   { to: '/ai-gateway', label: 'Unity Gateway', icon: Waypoints },
   { to: '/vector-search', label: 'Retrieval & Memory', icon: Database },
