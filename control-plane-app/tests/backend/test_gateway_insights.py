@@ -288,3 +288,70 @@ class TestSmartRouting:
              patch(f"{SVC}.execute_query", _Recorder()):
             r = app_client.get("/api/v1/gateway/smart-routing?days=7&coding_agent=codex")
         assert r.status_code == 200 and r.json()["window_days"] == 7 and r.json()["coding_agent"] == "codex"
+
+
+class TestUserSpend:
+    ROWS = [
+        {"requester": "a@x.com", "requests": 100, "mcp_requests": 5, "input_tokens": 1000, "output_tokens": 50,
+         "cache_read_tokens": 900, "est_spend_usd": 60.0, "unpriced_tokens": 0, "active_days": 20,
+         "long_ctx_requests": 2, "long_ctx_spend_usd": 15.0, "last_seen": "2026-12-03"},
+        {"requester": "sp-uuid", "requests": 10, "mcp_requests": 0, "input_tokens": 100, "output_tokens": 10,
+         "cache_read_tokens": 0, "est_spend_usd": 40.0, "unpriced_tokens": 7, "active_days": 0,
+         "long_ctx_requests": 0, "long_ctx_spend_usd": 0.0, "last_seen": "2026-12-01"},
+    ]
+
+    def _run(self, answers=None, **kw):
+        from backend.services import gateway_insights_service as g
+        base = {"FROM uag_user_spend": self.ROWS,
+                "FROM billing_gateway_cost_daily": [{"run_by": "a@x.com", "cost": 55.5}],
+                "SELECT DISTINCT ON (requester) requester, destination_model": [{"requester": "a@x.com", "k": "claude-opus-5-5"}],
+                "SELECT DISTINCT ON (requester) requester, service_name": [{"requester": "a@x.com", "k": "system.ai.claude"}]}
+        rec = _Recorder({**base, **(answers or {})})
+        with patch(f"{SVC}.execute_query", rec):
+            return g.get_user_spend(**kw), rec
+
+    def test_derived_fields_billed_and_top_model(self):
+        out, rec = self._run(allowed_workspace_ids=None)
+        a, sp = out["users"]
+        assert (a["requester"], a["share"], a["avg_daily_usd"], a["cache_hit_rate"]) == ("a@x.com", 60.0, 3.0, 90.0)
+        assert a["billed_usd"] == 55.5 and a["top_model"] == "claude-opus-5-5" and a["top_service"] == "system.ai.claude"
+        assert sp["billed_usd"] is None and sp["avg_daily_usd"] is None and sp["cache_hit_rate"] == 0.0
+        t = out["totals"]
+        assert (t["users"], t["est_spend_usd"], t["long_ctx_share"], t["billed_usd"]) == (2, 100.0, 15.0, 55.5)
+        main = [c for c in rec.calls if "FROM uag_user_spend" in c[0]][0]
+        assert "workspace_id = '*'" in main[0]                    # account-wide view reads the roll-up rows
+
+    def test_scoped_caller_reads_own_workspaces_everywhere(self):
+        out, rec = self._run(workspace_ids=["ws1", "ws9"], allowed_workspace_ids=["ws1", "ws2"])
+        scoped = [c for c in rec.calls if "uag_user_spend" in c[0] or "billing_gateway_cost_daily" in c[0]
+                  or "uag_user_mix" in c[0]]
+        assert scoped and all(c[1].get("ws") == ["ws1"] for c in scoped)
+        assert out["approx_active_days"] is False
+        out2, _ = self._run(allowed_workspace_ids=["ws1", "ws2"])
+        assert out2["approx_active_days"] is True
+
+    def test_scoped_caller_cannot_widen(self):
+        out, rec = self._run(workspace_ids=["ws9"], allowed_workspace_ids=["ws1"])
+        assert rec.calls == [] and out["available"] is False
+
+    def test_missing_table_is_empty(self):
+        from backend.services import gateway_insights_service as g
+        with patch(f"{SVC}.execute_query", _Recorder(fail=True)):
+            out = g.get_user_spend(allowed_workspace_ids=None)
+        assert out["available"] is False and out["users"] == []
+
+    def test_detail_is_scoped_and_shaped(self):
+        from backend.services import gateway_insights_service as g
+        rec = _Recorder({"GROUP BY destination_model": [{"k": "glm-5-3", "requests": 3, "tokens": 30, "est_spend_usd": 0.5, "creator": "Open source"}],
+                         "GROUP BY service_name": [{"k": "svc", "requests": 3, "tokens": 30, "est_spend_usd": 0.5, "service_type": "MODEL_SERVICE"}]})
+        with patch(f"{SVC}.execute_query", rec):
+            out = g.get_user_spend_detail("a@x.com", [], allowed_workspace_ids=["ws1"])
+        assert out["models"] == [{"name": "glm-5-3", "requests": 3, "tokens": 30, "est_spend_usd": 0.5, "creator": "Open source"}]
+        assert out["services"][0]["service_type"] == "MODEL_SERVICE"
+        assert all(c[1]["u"] == "a@x.com" and c[1]["ws"] == ["ws1"] for c in rec.calls)
+
+    def test_routes(self, app_client):
+        with patch("backend.api.gateway.get_allowed_workspace_ids", return_value=None), \
+             patch(f"{SVC}.execute_query", _Recorder()):
+            assert app_client.get("/api/v1/gateway/user-spend").json()["window_days"] == 30
+            assert app_client.get("/api/v1/gateway/user-spend/detail?requester=a%40x.com").json()["requester"] == "a@x.com"

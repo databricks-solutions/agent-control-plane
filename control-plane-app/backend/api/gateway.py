@@ -456,6 +456,28 @@ def smart_routing(
         days, selected, coding_agent or None, allowed_workspace_ids=get_allowed_workspace_ids(user))
 
 
+@router.get("/user-spend")
+def user_spend(
+    workspace_ids: Optional[str] = Query(None, description="comma-separated; intersected with the caller's scope"),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Per-user model spend (30d): estimated and billed, cache hit, long context, top model."""
+    selected = [w.strip() for w in (workspace_ids or "").split(",") if w.strip()]
+    return gateway_insights_service.get_user_spend(selected, allowed_workspace_ids=get_allowed_workspace_ids(user))
+
+
+@router.get("/user-spend/detail")
+def user_spend_detail(
+    requester: str = Query(..., min_length=1),
+    workspace_ids: Optional[str] = Query(None),
+    user: UserInfo = Depends(get_current_user),
+):
+    """One user's model, service and workspace mix (30d), within the caller's scope."""
+    selected = [w.strip() for w in (workspace_ids or "").split(",") if w.strip()]
+    return gateway_insights_service.get_user_spend_detail(
+        requester, selected, allowed_workspace_ids=get_allowed_workspace_ids(user))
+
+
 @router.get("/daily-activity")
 def daily_activity(user: UserInfo = Depends(get_current_user)):
     """Daily active / MCP / coding-agent users (account-wide)."""

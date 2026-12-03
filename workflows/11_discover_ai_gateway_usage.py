@@ -1138,7 +1138,14 @@ SMART_ROUTING_BASELINES = {
 _SR_U = (f"system.ai_gateway.usage WHERE event_time >= current_timestamp() - INTERVAL {SR_DAYS} DAYS "
          "AND session_metadata.coding_agent IS NOT NULL AND session_metadata.coding_agent != ''")
 _sr_baselines = ", ".join(f"('{a}', '{m}')" for a, m in SMART_ROUTING_BASELINES.items())
-_SR_RATE_CTE = f"""
+def _model_rate_cte(days: int) -> str:
+    """CTEs ending in `mrate(model, usd_per_token)`: a blended $/token per model from
+    billing (usage_metadata.ai_gateway.destination_model) over `days`. Per model, not
+    per endpoint — one endpoint can serve many models. Empty without billing access."""
+    if not BILLING_READABLE:
+        return """
+    mrate AS (SELECT CAST(NULL AS STRING) AS model, CAST(NULL AS DOUBLE) AS usd_per_token WHERE 1 = 0),"""
+    return f"""
     mbill AS (
         SELECT u.usage_metadata.ai_gateway.destination_model AS model,
                SUM(u.usage_quantity * COALESCE(lp.pricing.effective_list.default, lp.pricing.default)) AS cost
@@ -1147,21 +1154,23 @@ _SR_RATE_CTE = f"""
             ON u.sku_name = lp.sku_name AND u.cloud = lp.cloud
             AND u.usage_unit = lp.usage_unit AND lp.price_end_time IS NULL
         WHERE u.billing_origin_product = 'MODEL_SERVING'
-          AND u.usage_date >= current_date() - INTERVAL {SR_DAYS} DAYS
+          AND u.usage_date >= current_date() - INTERVAL {days} DAYS
           AND u.usage_metadata.ai_gateway.destination_model IS NOT NULL
         GROUP BY 1
     ),
     mtoks AS (
         SELECT destination_model AS model, SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens
         FROM system.ai_gateway.usage
-        WHERE event_time >= current_timestamp() - INTERVAL {SR_DAYS} DAYS AND destination_model IS NOT NULL
+        WHERE event_time >= current_timestamp() - INTERVAL {days} DAYS AND destination_model IS NOT NULL
         GROUP BY 1
     ),
     mrate AS (
         SELECT b.model, CAST(b.cost AS DOUBLE) / NULLIF(t.tokens, 0) AS usd_per_token
         FROM mbill b JOIN mtoks t ON b.model = t.model
-    ),""" if BILLING_READABLE else """
-    mrate AS (SELECT CAST(NULL AS STRING) AS model, CAST(NULL AS DOUBLE) AS usd_per_token WHERE 1 = 0),"""
+    ),"""
+
+
+_SR_RATE_CTE = _model_rate_cte(SR_DAYS)
 
 # 13. Daily × workspace × agent × routed × router × model: requests, tokens, est. spend and
 #     the baseline spend (routed rows only; equals est. spend on unrouted rows; NULL when
@@ -1252,13 +1261,85 @@ n_sr_totals = _spark_snapshot(f"""
     "users BIGINT, routed_users BIGINT",
     "Smart routing totals")
 
+# 16–17. Spend per user (30d, Governance › By Gateway Service). Estimated at the same
+# per-model blended $/token as smart routing; billed $ per user comes from
+# billing_gateway_cost_daily (run_by) in the app. Cache hit rate = cache reads / input
+# tokens (input includes cached). "Long context" = requests with > 400k input tokens,
+# which most providers price at a premium.
+LONG_CONTEXT_TOKENS = 400_000
+_USER_RATE_CTE = _model_rate_cte(DETAIL_DAYS)
+_USER_BASE = f"""
+    base AS (
+        SELECT u.requester,
+               COALESCE(CAST(u.workspace_id AS STRING), '')                         AS workspace_id,
+               CAST(u.event_time AS DATE)                                          AS d,
+               u.event_time,
+               COALESCE(u.destination_model, '')                                   AS destination_model,
+               COALESCE(u.service_name, '')                                        AS service_name,
+               COALESCE(u.service_type, '')                                        AS service_type,
+               COALESCE(u.input_tokens, 0)                                         AS input_tokens,
+               COALESCE(u.output_tokens, 0)                                        AS output_tokens,
+               COALESCE(u.token_details.cache_read_input_tokens, 0)                AS cache_read_tokens,
+               (COALESCE(u.input_tokens, 0) + COALESCE(u.output_tokens, 0)) * r.usd_per_token AS spend
+        FROM system.ai_gateway.usage u
+        LEFT JOIN mrate r ON r.model = u.destination_model
+        WHERE u.event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
+          AND u.requester IS NOT NULL AND u.requester != ''
+    )"""
+
+# 16. One row per user × workspace, plus '*' (all workspaces) rows so active days stay
+#     exact distinct counts for the account-wide view.
+n_user_spend = _spark_snapshot(f"""
+    WITH {_USER_RATE_CTE}
+    {_USER_BASE}
+    SELECT requester,
+           CASE WHEN GROUPING(workspace_id) = 1 THEN '*' ELSE workspace_id END     AS workspace_id,
+           COUNT(*)                                                                AS requests,
+           SUM(CASE WHEN service_type = 'MCP_SERVICE' THEN 1 ELSE 0 END)           AS mcp_requests,
+           SUM(input_tokens)                                                       AS input_tokens,
+           SUM(output_tokens)                                                      AS output_tokens,
+           SUM(cache_read_tokens)                                                  AS cache_read_tokens,
+           ROUND(COALESCE(SUM(spend), 0), 4)                                       AS est_spend_usd,
+           SUM(CASE WHEN destination_model != '' AND spend IS NULL
+                    THEN input_tokens + output_tokens ELSE 0 END)                  AS unpriced_tokens,
+           COUNT(DISTINCT d)                                                       AS active_days,
+           SUM(CASE WHEN input_tokens > {LONG_CONTEXT_TOKENS} THEN 1 ELSE 0 END)   AS long_ctx_requests,
+           ROUND(COALESCE(SUM(CASE WHEN input_tokens > {LONG_CONTEXT_TOKENS} THEN spend END), 0), 4)
+                                                                                   AS long_ctx_spend_usd,
+           CAST(MIN(event_time) AS STRING)                                         AS first_seen,
+           CAST(MAX(event_time) AS STRING)                                         AS last_seen
+    FROM base
+    GROUP BY GROUPING SETS ((requester, workspace_id), (requester))
+""", T("uag_user_spend"),
+    "requester STRING, workspace_id STRING, requests BIGINT, mcp_requests BIGINT, input_tokens BIGINT, "
+    "output_tokens BIGINT, cache_read_tokens BIGINT, est_spend_usd DOUBLE, unpriced_tokens BIGINT, active_days BIGINT, "
+    "long_ctx_requests BIGINT, long_ctx_spend_usd DOUBLE, first_seen STRING, last_seen STRING",
+    "User spend")
+
+# 17. Each user's model and service mix (drill-down, top model / service).
+n_user_mix = _spark_snapshot(f"""
+    WITH {_USER_RATE_CTE}
+    {_USER_BASE}
+    SELECT requester, workspace_id, destination_model, service_name, MAX(service_type) AS service_type,
+           {_creator_case("destination_model")}                                    AS model_creator,
+           COUNT(*)                                                                AS requests,
+           SUM(input_tokens + output_tokens)                                       AS tokens,
+           ROUND(COALESCE(SUM(spend), 0), 4)                                       AS est_spend_usd
+    FROM base
+    GROUP BY requester, workspace_id, destination_model, service_name
+""", T("uag_user_mix"),
+    "requester STRING, workspace_id STRING, destination_model STRING, service_name STRING, service_type STRING, "
+    "model_creator STRING, requests BIGINT, tokens BIGINT, est_spend_usd DOUBLE",
+    "User model / service mix")
+
 parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_activity": n_activity,
                  "coding_sessions_daily": n_coding_daily, "coding_sessions_top": n_coding_top,
                  "service_unit_cost": n_unit, "cost_by_service_tag": n_tag_cost,
                  "model_performance": n_perf, "skill_usage": n_skills, "skill_users": n_skill_users,
                  "token_efficiency": n_token_eff, "request_tag_coverage": n_tag_cov,
                  "request_tag_keys": n_tag_keys, "smart_routing_daily": n_sr_daily,
-                 "smart_routing_activity": n_sr_activity, "smart_routing_totals": n_sr_totals}
+                 "smart_routing_activity": n_sr_activity, "smart_routing_totals": n_sr_totals,
+                 "user_spend": n_user_spend, "user_mix": n_user_mix}
 
 # COMMAND ----------
 

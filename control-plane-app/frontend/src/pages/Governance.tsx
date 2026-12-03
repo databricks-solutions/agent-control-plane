@@ -23,6 +23,7 @@ import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
 import { BarChart } from '@/components/charts/BarChart'
 import { DB_CHART } from '@/lib/brand'
 import { ModelCreatorCard } from '@/components/ModelCreatorCard'
+import { UserSpendCard } from '@/components/UserSpendCard'
 import { StackedBarChart } from '@/components/charts/StackedBarChart'
 import { useChartColor } from '@/lib/useChartColor'
 import { AI_PRODUCT_COLOR, AI_PRODUCT_LABEL, ATTRIBUTION_LABEL, sortAiProducts } from '@/lib/aiProducts'
@@ -447,6 +448,7 @@ function ServiceCostTab({ data, workspaceIds }: { data?: BillingPageData; worksp
       </div>
       <CreatorSpendCard workspaceIds={workspaceIds} />
       <UserServiceStackCard rows={data?.cost_by_user_service || []} />
+      <UserSpendCard workspaceIds={workspaceIds} />
       <Card>
         <CardHeader><CardTitle className="text-base">Cost by Service</CardTitle></CardHeader>
         <CardContent>

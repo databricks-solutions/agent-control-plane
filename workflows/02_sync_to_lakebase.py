@@ -2340,6 +2340,24 @@ _PARITY = [
         PRIMARY KEY (window_days, workspace_id, coding_agent))""",
      ["window_days", "workspace_id", "coding_agent", "sessions", "routed_sessions", "users", "routed_users",
       "discovered_at"]),
+    # Spend per user, 30d (Governance › By Gateway Service).
+    ("uag_user_spend", f"""CREATE TABLE IF NOT EXISTS uag_user_spend (
+        requester TEXT NOT NULL, workspace_id TEXT NOT NULL, requests BIGINT DEFAULT 0, mcp_requests BIGINT DEFAULT 0,
+        input_tokens BIGINT DEFAULT 0, output_tokens BIGINT DEFAULT 0, cache_read_tokens BIGINT DEFAULT 0,
+        est_spend_usd DOUBLE PRECISION DEFAULT 0, unpriced_tokens BIGINT DEFAULT 0, active_days BIGINT DEFAULT 0,
+        long_ctx_requests BIGINT DEFAULT 0, long_ctx_spend_usd DOUBLE PRECISION DEFAULT 0, first_seen TEXT,
+        last_seen TEXT, {_TS},
+        PRIMARY KEY (requester, workspace_id))""",
+     ["requester", "workspace_id", "requests", "mcp_requests", "input_tokens", "output_tokens", "cache_read_tokens",
+      "est_spend_usd", "unpriced_tokens", "active_days", "long_ctx_requests", "long_ctx_spend_usd", "first_seen",
+      "last_seen", "discovered_at"]),
+    ("uag_user_mix", f"""CREATE TABLE IF NOT EXISTS uag_user_mix (
+        requester TEXT NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', destination_model TEXT NOT NULL DEFAULT '',
+        service_name TEXT NOT NULL DEFAULT '', service_type TEXT, model_creator TEXT, requests BIGINT DEFAULT 0,
+        tokens BIGINT DEFAULT 0, est_spend_usd DOUBLE PRECISION DEFAULT 0, {_TS},
+        PRIMARY KEY (requester, workspace_id, destination_model, service_name))""",
+     ["requester", "workspace_id", "destination_model", "service_name", "service_type", "model_creator", "requests",
+      "tokens", "est_spend_usd", "discovered_at"]),
 ]
 parity_sync_counts = {}
 for _tbl, _ddl, _cols in _PARITY:

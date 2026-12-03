@@ -768,3 +768,148 @@ def get_smart_routing(
         "options": {"workspaces": workspaces,
                     "agents": [a["coding_agent"] for a in agents if a["routed_requests"] > 0]},
     }
+
+
+# ── Spend per user (Governance › By Gateway Service) ─────────────────────────
+
+USER_SPEND_LIMIT = 500
+USER_DAYS = 30  # window workflow 11 keeps in uag_user_spend / uag_user_mix
+
+
+def _user_scope_where(scope: Optional[List[str]], params: Dict[str, Any], col: str = "workspace_id") -> str:
+    """'*' roll-up rows when unscoped; the caller's workspaces otherwise."""
+    if scope is None:
+        return f"{col} = '*'"
+    params["ws"] = scope
+    return f"{col} = ANY(%(ws)s)"
+
+
+def get_user_spend(
+    workspace_ids: Optional[List[str]] = None,
+    allowed_workspace_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Per-user model spend over the last 30 days: estimated (tokens × per-model $/token)
+    and billed (system.billing run_by), share, active days, average daily spend, cache
+    hit rate, long-context (> 400k input tokens) spend, top model and top service."""
+    scope = _scope(workspace_ids or [], allowed_workspace_ids)
+    empty: Dict[str, Any] = {"window_days": USER_DAYS, "scoped": allowed_workspace_ids is not None,
+                             "available": False, "totals": {}, "users": [], "approx_active_days": False}
+    if scope is not None and not scope:
+        return empty
+    params: Dict[str, Any] = {}
+    w = _user_scope_where(scope, params)
+    rows = _q(f"""SELECT requester, SUM(requests) AS requests, SUM(mcp_requests) AS mcp_requests,
+                         SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+                         SUM(cache_read_tokens) AS cache_read_tokens, SUM(est_spend_usd) AS est_spend_usd,
+                         SUM(unpriced_tokens) AS unpriced_tokens, MAX(active_days) AS active_days,
+                         SUM(long_ctx_requests) AS long_ctx_requests, SUM(long_ctx_spend_usd) AS long_ctx_spend_usd,
+                         MAX(last_seen) AS last_seen
+                  FROM uag_user_spend WHERE {w}
+                  GROUP BY requester""", params, "user spend")
+    if not rows:
+        return empty
+    total_spend = sum(_num(r.get("est_spend_usd")) for r in rows)
+    total_long = sum(_num(r.get("long_ctx_spend_usd")) for r in rows)
+    tot_in = sum(_int(r.get("input_tokens")) for r in rows)
+    tot_cache = sum(_int(r.get("cache_read_tokens")) for r in rows)
+    rows.sort(key=lambda r: (-_num(r.get("est_spend_usd")), -_int(r.get("requests"))))
+    top = rows[:USER_SPEND_LIMIT]
+    names = [r["requester"] for r in top]
+
+    # Billed $ per person: gateway-attributed MODEL_SERVING billing, by run_by.
+    b_params: Dict[str, Any] = {"lo": date.today() - timedelta(days=USER_DAYS)}
+    b_where = "usage_date >= %(lo)s"
+    if scope is not None:
+        b_where += " AND workspace_id = ANY(%(ws)s)"
+        b_params["ws"] = scope
+    billed_rows = _q(f"""SELECT run_by, SUM(total_cost_usd) AS cost FROM billing_gateway_cost_daily
+                         WHERE {b_where} GROUP BY run_by""", b_params, "user billed spend")
+    billed = {r["run_by"]: _num(r.get("cost")) for r in billed_rows if r.get("run_by")}
+
+    # Top model and top service per user (by estimated spend, then requests).
+    def _top(col: str) -> Dict[str, str]:
+        p: Dict[str, Any] = {"users": names}
+        sw = "" if scope is None else " AND workspace_id = ANY(%(ws)s)"
+        if scope is not None:
+            p["ws"] = scope
+        out: Dict[str, str] = {}
+        for r in _q(f"""SELECT DISTINCT ON (requester) requester, {col} AS k
+                        FROM (SELECT requester, {col}, SUM(est_spend_usd) AS s, SUM(requests) AS n
+                              FROM uag_user_mix WHERE requester = ANY(%(users)s) AND {col} <> ''{sw}
+                              GROUP BY requester, {col}) x
+                        ORDER BY requester, s DESC, n DESC""", p, f"user top {col}"):
+            out[r["requester"]] = r.get("k")
+        return out
+    top_model, top_service = _top("destination_model"), _top("service_name")  # fixed column names
+
+    users = []
+    for r in top:
+        spend, days = _num(r.get("est_spend_usd")), _int(r.get("active_days"))
+        inp, cache = _int(r.get("input_tokens")), _int(r.get("cache_read_tokens"))
+        name = r["requester"]
+        users.append({
+            "requester": name,
+            "est_spend_usd": round(spend, 2),
+            "billed_usd": round(billed[name], 2) if name in billed else None,
+            "share": _pct(spend, total_spend, 2),
+            "active_days": days,
+            "avg_daily_usd": round(spend / days, 2) if days else None,
+            "requests": _int(r.get("requests")),
+            "mcp_requests": _int(r.get("mcp_requests")),
+            "tokens": inp + _int(r.get("output_tokens")),
+            "cache_hit_rate": _pct(cache, inp),
+            "long_ctx_requests": _int(r.get("long_ctx_requests")),
+            "long_ctx_spend_usd": round(_num(r.get("long_ctx_spend_usd")), 2),
+            "unpriced_tokens": _int(r.get("unpriced_tokens")),
+            "top_model": top_model.get(name),
+            "top_service": top_service.get(name),
+            "last_seen": r.get("last_seen"),
+        })
+    return {
+        **empty,
+        "available": True,
+        "approx_active_days": scope is not None and len(scope) > 1,
+        "totals": {
+            "users": len(rows),
+            "est_spend_usd": round(total_spend, 2),
+            "billed_usd": round(sum(billed.values()), 2),
+            "long_ctx_spend_usd": round(total_long, 2),
+            "long_ctx_share": _pct(total_long, total_spend),
+            "cache_hit_rate": _pct(tot_cache, tot_in),
+            "top10_share": _pct(sum(_num(r.get("est_spend_usd")) for r in rows[:10]), total_spend),
+        },
+        "users": users,
+        "truncated": len(rows) > USER_SPEND_LIMIT,
+    }
+
+
+def get_user_spend_detail(
+    requester: str,
+    workspace_ids: Optional[List[str]] = None,
+    allowed_workspace_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """One user's model and service mix over the last 30 days (within the caller's scope)."""
+    scope = _scope(workspace_ids or [], allowed_workspace_ids)
+    out: Dict[str, Any] = {"requester": requester, "models": [], "services": [], "workspaces": []}
+    if not requester or (scope is not None and not scope):
+        return out
+    params: Dict[str, Any] = {"u": requester}
+    w = "requester = %(u)s"
+    if scope is not None:
+        w += " AND workspace_id = ANY(%(ws)s)"
+        params["ws"] = scope
+    for key, col, extra in (("models", "destination_model", ", MAX(model_creator) AS creator"),
+                            ("services", "service_name", ", MAX(service_type) AS service_type"),
+                            ("workspaces", "workspace_id", "")):
+        out[key] = [
+            {"name": r.get("k"), "requests": _int(r.get("requests")), "tokens": _int(r.get("tokens")),
+             "est_spend_usd": round(_num(r.get("est_spend_usd")), 2),
+             **({"creator": r.get("creator")} if "creator" in r else {}),
+             **({"service_type": r.get("service_type")} if "service_type" in r else {})}
+            for r in _q(f"""SELECT {col} AS k, SUM(requests) AS requests, SUM(tokens) AS tokens,
+                                   SUM(est_spend_usd) AS est_spend_usd{extra}
+                            FROM uag_user_mix WHERE {w} AND {col} <> ''
+                            GROUP BY {col} ORDER BY est_spend_usd DESC, requests DESC LIMIT 25""",
+                        params, f"user detail {key}")
+        ]
+    return out

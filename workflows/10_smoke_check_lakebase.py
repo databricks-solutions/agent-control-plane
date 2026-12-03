@@ -130,6 +130,8 @@ EXPECTED = [
     "uag_smart_routing_daily",       # coding-agent requests / spend / baseline spend, routed vs not (90d)
     "uag_smart_routing_activity",    # daily sessions / users, all vs routed
     "uag_smart_routing_totals",      # exact 7/30/90-day session / user counts, all vs routed
+    "uag_user_spend",                # est. spend, cache hit, active days, long-context per user (30d)
+    "uag_user_mix",                  # per-user model / service mix (30d)
     "billing_cache_meta",
     # App-managed tables created in Phase 7 of 02_sync_to_lakebase. These were
     # historically created lazily by the app's startup hook, but the app SP

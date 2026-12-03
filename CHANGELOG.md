@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Model spend by user** (Governance › By Gateway Service). Every person and service
+  principal calling Unity Gateway in the last 30 days, with estimated spend (tokens ×
+  each model's $/token) next to billed spend, share, active days, average daily spend,
+  cache hit rate, spend on long-context requests (> 400k input tokens) and their top
+  model. Search, sort, and click a user for their model, service and workspace mix.
 - **Unity Gateway › Smart Routing.** For coding agents that run through the gateway:
   estimated savings against each agent's baseline model (Claude Opus 5.5 for Claude
   Code, GPT 6.1 Sol for Codex), the share of requests, sessions and users routed, weekly
