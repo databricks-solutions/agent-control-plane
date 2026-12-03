@@ -215,3 +215,25 @@ def test_range_grain_and_prior_window():
     assert prior[:2] == (date(2026, 10, 18), date(2026, 10, 31))
     assert any("date_trunc('week', usage_date)::date" in s for s, _ in dated if "AS day" in s)
     assert not any("CURRENT_DATE" in s for s, _ in log)
+
+
+def test_product_trend_groups_tail_as_other_and_scopes():
+    from unittest.mock import patch
+    from backend.services import workspace_service as w
+    rows = [{"day": "2026-11-02", "product": f"P{i}", "cost": 100 - i} for i in range(12)]
+    with patch("backend.database.execute_query", return_value=rows) as q:
+        out = w.get_workspace_product_trend(["ws1", "ws9"], allowed_workspace_ids=["ws1", "ws2"],
+                                            start_date="2026-11-01", end_date="2026-11-30", grain="week")
+    sql, params = q.call_args.args
+    assert "date_trunc('week', usage_date)::date" in sql and params[2] == ["ws1"]
+    assert out["products"][:2] == ["P0", "P1"] and out["products"][-1] == "OTHER" and len(out["products"]) == 11
+    other = [r for r in out["rows"] if r["product"] == "OTHER"][0]
+    assert other["cost"] == (100 - 10) + (100 - 11)
+    assert out["total_cost"] == sum(100 - i for i in range(12))
+    with patch("backend.database.execute_query") as q2:
+        empty = w.get_workspace_product_trend(["ws9"], allowed_workspace_ids=["ws1"])
+    q2.assert_not_called() and None
+    assert empty["rows"] == []
+    with patch("backend.database.execute_query", return_value=[]) as q3:
+        w.get_workspace_product_trend([], allowed_workspace_ids=None)
+    assert "workspace_id = ANY" not in q3.call_args.args[0]       # all workspaces by default

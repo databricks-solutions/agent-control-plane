@@ -362,3 +362,61 @@ def get_workspace_cost_trend(
     except Exception as exc:
         logger.warning("workspace cost trend unavailable: %s", exc)
         return []
+
+
+# Products the product-trend chart gives their own segment; the rest stack as "Other".
+_MAX_TREND_PRODUCTS = 10
+
+
+def get_workspace_product_trend(
+    workspace_ids: Optional[List[str]] = None,
+    allowed_workspace_ids: Optional[List[str]] = None,
+    start_date: Optional[str] = None, end_date: Optional[str] = None,
+    grain: str = "day", days: int = 30,
+) -> Dict[str, Any]:
+    """All-product list cost per period (day / week / month), split by billing product,
+    for every workspace in scope or the ones the user picked. The top products get their
+    own segment; the rest are summed as "Other" so each period adds up to the total."""
+    from backend.database import execute_query
+    from backend.utils.time_window import bucket_sql, resolve_window
+    win = resolve_window(start_date, end_date, days, grain)
+    picked = [w for w in dict.fromkeys(str(x) for x in (workspace_ids or []) if x)]
+    if allowed_workspace_ids is not None:
+        allowed = set(allowed_workspace_ids)
+        scope: Optional[List[str]] = [w for w in picked if w in allowed] if picked else list(allowed_workspace_ids)
+    else:
+        scope = picked or None
+    out: Dict[str, Any] = {"window": win.as_dict(), "products": [], "rows": [], "total_cost": 0.0}
+    if scope is not None and not scope:
+        return out
+    params: list = [win.start, win.end]
+    ws = ""
+    if scope is not None:
+        ws = "AND workspace_id = ANY(%s)"
+        params.append(scope)
+    try:
+        rows = execute_query(
+            f"""SELECT ({bucket_sql("usage_date", win.grain)})::TEXT AS day, billing_origin_product AS product,
+                       SUM(total_cost_usd)::NUMERIC(18,2) AS cost
+                FROM billing_product_daily
+                WHERE usage_date BETWEEN %s AND %s {ws}
+                GROUP BY 1, 2 ORDER BY 1""",
+            tuple(params),
+        )
+    except Exception as exc:
+        logger.warning("workspace product trend unavailable: %s", exc)
+        return out
+    totals: Dict[str, float] = {}
+    for r in rows:
+        totals[r["product"]] = totals.get(r["product"], 0.0) + _f(r.get("cost"))
+    top = [p for p, _ in sorted(totals.items(), key=lambda kv: -kv[1])][:_MAX_TREND_PRODUCTS]
+    keep = set(top)
+    merged: Dict[tuple, float] = {}
+    for r in rows:
+        key = (str(r["day"]), r["product"] if r["product"] in keep else "OTHER")
+        merged[key] = merged.get(key, 0.0) + _f(r.get("cost"))
+    has_other = any(k[1] == "OTHER" for k in merged)
+    out["products"] = top + (["OTHER"] if has_other else [])
+    out["rows"] = [{"day": d, "product": p, "cost": round(c, 2)} for (d, p), c in sorted(merged.items())]
+    out["total_cost"] = round(sum(totals.values()), 2)
+    return out

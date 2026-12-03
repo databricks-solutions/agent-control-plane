@@ -12,9 +12,6 @@ import {
   useGatewayUsageTimeseries,
   useGatewayUsageByUser,
   useUnityUsage,
-  useUnityTimeseries,
-  useUagMcpTools,
-  useGuardrailCoverage,
   useThrottling,
   useFallbackRouting,
   type UagBreakdownRow,
@@ -36,6 +33,7 @@ import {
   useCurrentUser,
   useSeesAccountWide,
   useUsageExplorer,
+  type UsageExplorer,
   useDailyActivity,
   useCodingSessions,
   useModelPerformance,
@@ -263,7 +261,6 @@ export default function AIGatewayPage() {
       {activeTab === 'unity' && (
         <div className="space-y-6">
           <UsageExplorerSection />
-          <UnityUsageSection />
           <RequestTagCoverageCard />
         </div>
       )}
@@ -1131,8 +1128,14 @@ const EXPLORER_DIM_LABELS: Record<string, { title: string; labels?: Record<strin
   workspace_id: { title: 'Workspace' },
 }
 
-function ExplorerBreakdown({ dim, rows }: { dim: string; rows: ExplorerBreakdownRow[] }) {
-  const meta = EXPLORER_DIM_LABELS[dim] || { title: dim }
+const EXPLORER_EXTRA_LABELS: Record<string, { title: string; labels?: Record<string, string> }> = {
+  status_code: { title: 'Status Code' },
+  route_action: { title: 'Routing Outcomes (attempts)', labels: { INITIAL_ATTEMPT: 'Initial', FALLBACK: 'Fallback' } },
+  mcp_method: { title: 'MCP Methods' },
+}
+
+function ExplorerBreakdown({ dim, rows }: { dim: string; rows: Array<{ key: string; requests: number }> }) {
+  const meta = EXPLORER_DIM_LABELS[dim] || EXPLORER_EXTRA_LABELS[dim] || { title: dim }
   const total = rows.reduce((t, r) => t + r.requests, 0)
   return (
     <Card>
@@ -1159,6 +1162,88 @@ function ExplorerBreakdown({ dim, rows }: { dim: string; rows: ExplorerBreakdown
   )
 }
 
+/** Per-tool MCP activity for the Explorer's filters (uag_mcp_tool_usage_daily). */
+function ExplorerMcpToolsCard({ data }: { data?: UsageExplorer['mcp_tools'] }) {
+  const { sort, toggle } = useSort<string>('requests', 'desc')
+  const [page, setPage] = useState(0)
+  const [pageSize, setPageSize] = useState(10)
+  const rows = data?.tools ?? []
+  const sorted = useMemo(() => sortRows(rows, sort, (r: any, k) =>
+    typeof r[k] === 'number' ? r[k] : String(r[k] || '').toLowerCase()), [rows, sort])
+  if (!rows.length) return null
+  const tt = data!.totals
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-sm">MCP Tools</CardTitle>
+        <p className="text-[11px] text-gray-400 dark:text-gray-500">
+          {fmtInt(tt.requests ?? 0)} MCP calls across {fmtInt(tt.tools ?? 0)} tools on {fmtInt(tt.services ?? 0)} services
+          {tt.requests ? ` · ${((tt.errors ?? 0) * 100 / tt.requests).toFixed(1)}% errors` : ''}. Users = the most on any one day.
+        </p>
+      </CardHeader>
+      <CardContent>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="border-b dark:border-gray-700">
+              <tr>
+                <SortableHeader label="Service" sortKey="service_name" current={sort} onToggle={toggle} />
+                <SortableHeader label="Tool" sortKey="tool_name" current={sort} onToggle={toggle} />
+                <SortableHeader label="Requests" sortKey="requests" current={sort} onToggle={toggle} align="right" />
+                <SortableHeader label="Errors" sortKey="errors" current={sort} onToggle={toggle} align="right" />
+                <SortableHeader label="Avg latency" sortKey="avg_latency_ms" current={sort} onToggle={toggle} align="right" />
+                <SortableHeader label="Users" sortKey="peak_daily_users" current={sort} onToggle={toggle} align="right" />
+              </tr>
+            </thead>
+            <tbody>
+              {sorted.slice(page * pageSize, (page + 1) * pageSize).map((r) => (
+                <tr key={`${r.service_name}|${r.tool_name}`} className="border-b border-gray-100 dark:border-gray-700/50">
+                  <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[280px]" title={r.service_name}>{r.service_name}</td>
+                  <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[220px]" title={r.tool_name ?? ''}>{r.tool_name || '—'}</td>
+                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(r.requests)}</td>
+                  <td className="py-1.5 px-2 text-right tabular-nums">{r.errors ? `${fmtInt(r.errors)} (${(r.errors * 100 / r.requests).toFixed(1)}%)` : '0'}</td>
+                  <td className="py-1.5 px-2 text-right tabular-nums">{r.avg_latency_ms == null ? '—' : `${fmtInt(r.avg_latency_ms)} ms`}</td>
+                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(r.peak_daily_users)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+      </CardContent>
+    </Card>
+  )
+}
+
+/** Services with Unity Gateway guardrails running, for the Explorer's filters. Coverage
+ *  only: the block / mask verdict isn't in system.ai_gateway.usage. */
+function ExplorerGuardrailsCard({ rows }: { rows: NonNullable<UsageExplorer['guardrails']> }) {
+  if (!rows.length) return null
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-sm">Guardrail Coverage</CardTitle>
+        <p className="text-[11px] text-gray-400 dark:text-gray-500">Requests a guardrail checked, and the judge models used. Outcomes (blocked / masked) aren't logged in usage.</p>
+      </CardHeader>
+      <CardContent>
+        <table className="w-full text-sm">
+          <thead className="border-b dark:border-gray-700 text-left text-xs text-gray-500 dark:text-gray-400">
+            <tr><th className="py-2 px-2">Service</th><th className="py-2 px-2">Judge models</th><th className="py-2 px-2 text-right">Checked requests</th></tr>
+          </thead>
+          <tbody>
+            {rows.slice(0, 20).map((r: NonNullable<UsageExplorer['guardrails']>[number]) => (
+              <tr key={r.service_name} className="border-b border-gray-100 dark:border-gray-700/50">
+                <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[320px]" title={r.service_name}>{r.service_name || '—'}</td>
+                <td className="py-1.5 px-2 text-xs text-gray-500 dark:text-gray-400 truncate max-w-[320px]" title={r.judge_models ?? ''}>{r.judge_models || '—'}</td>
+                <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(r.checked_requests)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </CardContent>
+    </Card>
+  )
+}
+
 function UsageExplorerSection() {
   const today = new Date()
   const [start, setStart] = useState(isoDay(new Date(today.getTime() - 7 * 864e5)))
@@ -1172,6 +1257,7 @@ function UsageExplorerSection() {
   const t = data?.totals ?? {}
   const tagKeys = data?.options.tag_keys ?? {}
   const trend = (data?.trend ?? []).map((r) => ({ timestamp: r.usage_date, value: r.requests, errors: r.errors }))
+  const tokenTrend = (data?.trend ?? []).map((r) => ({ timestamp: r.usage_date, value: r.input_tokens, output: r.output_tokens }))
   const inputCls = 'text-xs border border-gray-300 dark:border-gray-600 rounded-md px-2.5 py-1.5 bg-white dark:bg-gray-800 dark:text-gray-200'
 
   return (
@@ -1228,7 +1314,17 @@ function UsageExplorerSection() {
                 <KpiCard title="Output Tokens" value={fmtCompact(t.output_tokens)} />
                 <KpiCard title="Cached Share" value={t.cache_share == null ? '—' : `${t.cache_share}%`} />
               </div>
-              <LineChart data={trend} name="Requests" series={{ errors: 'Errors' }} color={DB_CHART.primary} height={220} />
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <div>
+                  <div className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Requests and errors per day</div>
+                  <LineChart data={trend} name="Requests" series={{ errors: 'Errors' }} color={DB_CHART.primary} height={220} />
+                </div>
+                <div>
+                  <div className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Tokens per day</div>
+                  <LineChart data={tokenTrend} name="Input tokens" series={{ output: 'Output tokens' }} color={DB_CHART.secondary}
+                             height={220} valueFormatter={(v) => fmtCompact(Number(v))} />
+                </div>
+              </div>
             </div>
           )}
         </CardContent>
@@ -1238,6 +1334,9 @@ function UsageExplorerSection() {
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
             {Object.keys(EXPLORER_DIM_LABELS).map((dim) => (
               <ExplorerBreakdown key={dim} dim={dim} rows={data?.breakdowns[dim] ?? []} />
+            ))}
+            {Object.keys(EXPLORER_EXTRA_LABELS).map((dim) => (
+              <ExplorerBreakdown key={dim} dim={dim} rows={data?.extra_breakdowns?.[dim] ?? []} />
             ))}
           </div>
           {data?.by_creator && (
@@ -1266,10 +1365,9 @@ function UsageExplorerSection() {
           </Card>
         </>
       )}
+      {!!t.requests && <ExplorerMcpToolsCard data={data?.mcp_tools} />}
+      {!!t.requests && <ExplorerGuardrailsCard rows={data?.guardrails ?? []} />}
       <DailyActivityCard />
-      <div className="text-[11px] text-gray-400 dark:text-gray-500 px-1">
-        Below: all gateway traffic over the last 7 days (not affected by the filters above) — latency percentiles, routing and guardrail coverage.
-      </div>
     </div>
   )
 }
@@ -1730,274 +1828,12 @@ function MigrationReadinessPanel() {
     </Card>
   )
 }
-
-/* ── Unity Gateway Section ───────────────────────── */
-
-function UnityUsageSection() {
-  const { data: uag, isLoading } = useUnityUsage()
-  const seesAccountWide = useSeesAccountWide()
-  const uagSort = useSort('request_count', 'desc')
-  const [uagPage, setUagPage] = useState(0)
-  const [uagPageSize, setUagPageSize] = useState(10)
-
-  const uagEndpoints: any[] = uag?.endpoints || []
-  const sortedUag = useMemo(() => sortRows(uagEndpoints, uagSort.sort, (e: any, key) => {
-    if (key === 'endpoint_name') return (e.endpoint_name || '').toLowerCase()
-    if (key === 'cached') return Number((e.cache_read_tokens || 0) + (e.cache_creation_tokens || 0))
-    return Number(e[key] || 0)
-  }), [uagEndpoints, uagSort.sort])
-  const uagTotalPages = Math.max(1, Math.ceil(sortedUag.length / uagPageSize))
-  const uagSafePage = Math.min(uagPage, uagTotalPages - 1)
-  const pagedUag = sortedUag.slice(uagSafePage * uagPageSize, (uagSafePage + 1) * uagPageSize)
-  const hasData = (uag?.totals?.request_count ?? 0) > 0
-
-  return (
-    <div className="space-y-6">
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base flex items-center gap-2">
-            Unity Gateway Usage
-            <span className="group relative inline-flex">
-              <Info className="w-3.5 h-3.5 text-gray-400 cursor-help" tabIndex={0} />
-              <span role="tooltip" className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 hidden w-72 rounded-lg border border-gray-200 bg-white p-3 text-left text-[11px] font-normal leading-relaxed text-gray-600 shadow-lg group-hover:block group-focus-within:block dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300">
-                Only requests routed through <strong>Unity Gateway</strong> endpoints (~20-min fresh) — a subset of all serving. Broader serving usage is under <strong>Metrics</strong>; dollar cost is under <strong>Overview</strong>. Cached-token % and TTFB come only from this source.
-              </span>
-            </span>
-            {uag?.as_of && (
-              <span className="ml-auto text-[10px] font-normal text-gray-400 dark:text-gray-500">
-                as of {formatAsOf(uag.as_of)}
-              </span>
-            )}
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          {isLoading ? (
-            <div className="py-12 text-center text-gray-400 dark:text-gray-500">Loading…</div>
-          ) : !hasData && seesAccountWide === false ? (
-            <RestrictedNotice />
-          ) : !hasData ? (
-            <div className="py-12 text-center text-gray-400 dark:text-gray-500">
-              No Unity Gateway usage yet — either no gateway-routed traffic in this account, or the discovery workflow hasn't synced <code>system.ai_gateway.usage</code> yet.
-            </div>
-          ) : (
-            <>
-              <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 mb-4">
-                <KpiCard title="Requests" value={uag!.totals.request_count ?? 0} format="number" />
-                <KpiCard title="Input Tokens" value={uag!.totals.input_tokens ?? 0} format="number" />
-                <KpiCard title="Output Tokens" value={uag!.totals.output_tokens ?? 0} format="number" />
-                <KpiCard title="Cached Tokens" value={uag!.totals.cached_tokens ?? 0} format="number" />
-                <KpiCard title="Cache Read %" value={uag!.totals.cache_read_pct ?? 0} format="percentage" />
-                <KpiCard title="Endpoints" value={uag!.totals.endpoints ?? 0} format="number" />
-              </div>
-              <div className="mb-4">
-                <UnityTrendCard />
-              </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                      <SortableHeader label="Endpoint" sortKey="endpoint_name" current={uagSort.sort} onToggle={uagSort.toggle} />
-                      <SortableHeader label="Requests" sortKey="request_count" current={uagSort.sort} onToggle={uagSort.toggle} align="right" />
-                      <SortableHeader label="Cached Tokens" sortKey="cached" current={uagSort.sort} onToggle={uagSort.toggle} align="right" />
-                      <SortableHeader label="p50" sortKey="p50_latency_ms" current={uagSort.sort} onToggle={uagSort.toggle} align="right" />
-                      <SortableHeader label="p90" sortKey="p90_latency_ms" current={uagSort.sort} onToggle={uagSort.toggle} align="right" />
-                      <SortableHeader label="p95" sortKey="p95_latency_ms" current={uagSort.sort} onToggle={uagSort.toggle} align="right" />
-                      <SortableHeader label="p99" sortKey="p99_latency_ms" current={uagSort.sort} onToggle={uagSort.toggle} align="right" />
-                      <SortableHeader label="p95 TTFB" sortKey="p95_ttfb_ms" current={uagSort.sort} onToggle={uagSort.toggle} align="right" />
-                      <SortableHeader label="Users" sortKey="unique_users" current={uagSort.sort} onToggle={uagSort.toggle} align="right" />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {pagedUag.map((e: any) => (
-                      <tr key={e.endpoint_name} className="border-b border-gray-100 dark:border-gray-700">
-                        <td className="py-2 font-medium truncate max-w-[260px]">{e.endpoint_name}</td>
-                        <td className="py-2 text-right">{Number(e.request_count).toLocaleString()}</td>
-                        <td className="py-2 text-right">{Number(e.cache_read_tokens + e.cache_creation_tokens).toLocaleString()}</td>
-                        <td className="py-2 text-right">{Number(e.p50_latency_ms).toLocaleString()}ms</td>
-                        <td className="py-2 text-right">{Number(e.p90_latency_ms).toLocaleString()}ms</td>
-                        <td className="py-2 text-right">{Number(e.p95_latency_ms).toLocaleString()}ms</td>
-                        <td className="py-2 text-right">{Number(e.p99_latency_ms).toLocaleString()}ms</td>
-                        <td className="py-2 text-right">{Number(e.p95_ttfb_ms).toLocaleString()}ms</td>
-                        <td className="py-2 text-right">{Number(e.unique_users).toLocaleString()}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <TablePagination page={uagSafePage} totalItems={sortedUag.length} pageSize={uagPageSize} onPageChange={setUagPage} onPageSizeChange={setUagPageSize} />
-            </>
-          )}
-        </CardContent>
-      </Card>
-
-      {hasData && uag?.breakdowns && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          <UagBreakdownCard
-            title="Agent vs. Human"
-            subtitle="Requests by requester type"
-            rows={uag.breakdowns.requester_type}
-            labelMap={{ AGENT: 'Agent', USER: 'Human', HUMAN: 'Human', unknown: 'Unknown' }}
-          />
-          <UagBreakdownCard
-            title="Top Models"
-            subtitle="Requests by destination model"
-            rows={uag.breakdowns.destination_model}
-            limit={8}
-          />
-          <UagBreakdownCard
-            title="Traffic Source"
-            subtitle="Where requests originate"
-            rows={uag.breakdowns.source}
-            labelMap={{
-              AI_QUERY: 'ai_query (SQL)',
-              EXTERNAL_CLIENT: 'External client',
-              GUARDRAIL: 'Guardrail check',
-              unknown: 'Unknown',
-            }}
-          />
-          <UagBreakdownCard
-            title="By API Type"
-            subtitle="Client API surface (ai_query carries none)"
-            rows={uag.breakdowns.api_type}
-          />
-          <UagBreakdownCard
-            title="Service Type"
-            subtitle="Model vs. MCP vs. provider (typed traffic)"
-            rows={uag.breakdowns.service_type}
-            labelMap={{
-              MODEL_SERVICE: 'Model',
-              MCP_SERVICE: 'MCP',
-              MODEL_PROVIDER_SERVICE: 'Provider',
-              unknown: 'Unknown',
-            }}
-          />
-          <UagBreakdownCard
-            title="Routing Outcomes"
-            subtitle="Attempts by outcome (initial vs. fallback)"
-            rows={uag.breakdowns.route_action}
-            labelMap={{ INITIAL_ATTEMPT: 'Initial', FALLBACK: 'Fallback', unknown: 'Unknown' }}
-          />
-          <UagBreakdownCard
-            title="By Status Code"
-            subtitle="Requests by HTTP status"
-            rows={uag.breakdowns.status_code}
-          />
-          <UagBreakdownCard
-            title="By Workspace"
-            subtitle="Requests by workspace ID"
-            rows={uag.breakdowns.workspace_id}
-            limit={8}
-          />
-          <UagBreakdownCard
-            title="Auth Method"
-            subtitle="PAT vs OAuth — PATs are long-lived credentials"
-            rows={uag.breakdowns.auth_mode}
-            labelMap={{ PAT: 'Personal access token', OAUTH: 'OAuth', unknown: 'Not reported' }}
-          />
-          <UagBreakdownCard
-            title="MCP Methods"
-            subtitle="tools/call vs tools/list vs initialize"
-            rows={uag.breakdowns.mcp_method}
-          />
-        </div>
-      )}
-
-      <UagMcpToolsCard />
-      <GuardrailCoverageCard />
-    </div>
-  )
-}
-
 /* Daily Unity Gateway usage trend (uag_usage_timeseries_daily) — requests + tokens over
  * time. Hidden when there's no v2 traffic. */
-function UnityTrendCard() {
-  const { data, isLoading } = useUnityTimeseries()
-  const series = data?.series || []
-  if (isLoading || series.length === 0) return null
-  // append a local-midnight time so the date-only string parses in local tz
-  // (not UTC midnight → prior-day label west of UTC)
-  const requestData = series.map((s) => ({ timestamp: `${s.usage_date}T00:00:00`, value: Number(s.request_count) }))
-  const tokenData = series.map((s) => ({ timestamp: `${s.usage_date}T00:00:00`, value: Number(s.input_tokens) + Number(s.output_tokens) }))
-  return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      <Card>
-        <CardHeader><CardTitle className="text-base">Requests / day</CardTitle></CardHeader>
-        <CardContent><LineChart data={requestData} name="Requests" color={DB_CHART.primary} /></CardContent>
-      </Card>
-      <Card>
-        <CardHeader><CardTitle className="text-base">Tokens / day</CardTitle></CardHeader>
-        <CardContent><LineChart data={tokenData} name="Total Tokens" color={DB_CHART.success} /></CardContent>
-      </Card>
-    </div>
-  )
-}
-
 /* Guardrail coverage/activity (uag_guardrail_daily). Which endpoints have Unity Gateway
  * guardrails running + by which judge model. Coverage only — NOT block/mask
  * outcomes (the verdict isn't in system.ai_gateway.usage; it needs the gated
  * feature-results surface). Hidden when no endpoint has guardrails active. */
-function GuardrailCoverageCard() {
-  const { data, isLoading } = useGuardrailCoverage()
-  const sort = useSort('checked_requests', 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const endpoints = data?.endpoints || []
-  const sorted = useMemo(() => sortRows(endpoints, sort.sort, (e: any, k) => {
-    if (k === 'endpoint_name') return (e.endpoint_name || '').toLowerCase()
-    if (k === 'judge_models') return (e.judge_models || '').toLowerCase()
-    if (k === 'checked_requests') return Number(e.checked_requests || 0)
-    if (k === 'unique_users') return Number(e.unique_users || 0)
-    return 0
-  }), [endpoints, sort.sort])
-  if (isLoading || endpoints.length === 0) return null
-  const guarded = data!.totals.guarded_endpoints ?? endpoints.length
-  const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize))
-  const safePage = Math.min(page, totalPages - 1)
-  const paged = sorted.slice(safePage * pageSize, (safePage + 1) * pageSize)
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="text-base flex items-center gap-2">
-          Guardrail Coverage
-          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-700 dark:bg-amber-900/40 dark:text-amber-300">
-            {guarded} endpoint{guarded === 1 ? '' : 's'} guarded
-          </span>
-        </CardTitle>
-        <p className="text-[11px] text-gray-400 dark:text-gray-500">
-          Endpoints with Unity Gateway guardrails running + the judge model evaluating them.
-          Coverage &amp; activity only — block/mask outcomes require UAG feature-results (enrollment-gated).
-          {data?.as_of && <> · as of {formatAsOf(data.as_of)}</>}
-        </p>
-      </CardHeader>
-      <CardContent>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-left text-gray-500 dark:text-gray-400 border-b border-gray-100 dark:border-gray-700">
-                <SortableHeader label="Guarded Endpoint" sortKey="endpoint_name" current={sort.sort} onToggle={sort.toggle} />
-                <SortableHeader label="Judge Model(s)" sortKey="judge_models" current={sort.sort} onToggle={sort.toggle} />
-                <SortableHeader label="Checked Requests" sortKey="checked_requests" current={sort.sort} onToggle={sort.toggle} align="right" />
-                <SortableHeader label="Users" sortKey="unique_users" current={sort.sort} onToggle={sort.toggle} align="right" />
-              </tr>
-            </thead>
-            <tbody>
-              {paged.map((e: any, i: number) => (
-                <tr key={`${e.endpoint_name}-${i}`} className="border-b border-gray-50 dark:border-gray-800 last:border-0">
-                  <td className="py-1.5 font-mono text-xs truncate max-w-[260px]" title={e.endpoint_name}>{e.endpoint_name}</td>
-                  <td className="py-1.5 text-gray-600 dark:text-gray-400">{e.judge_models || '—'}</td>
-                  <td className="py-1.5 text-right tabular-nums">{e.checked_requests.toLocaleString()}</td>
-                  <td className="py-1.5 text-right tabular-nums">{e.unique_users.toLocaleString()}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <TablePagination page={safePage} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-      </CardContent>
-    </Card>
-  )
-}
-
 /* Throttling / reliability — HTTP 429 + 5xx per endpoint from system.ai_gateway.usage. */
 function ThrottlingCard() {
   const { data, isLoading } = useThrottling()
@@ -2135,74 +1971,6 @@ function FallbackRoutingCard() {
     </Card>
   )
 }
-
-/* Top MCP tools — service_type=MCP_SERVICE rows from system.ai_gateway.usage. */
-function UagMcpToolsCard() {
-  const { data: mcp, isLoading } = useUagMcpTools()
-  const sort = useSort('request_count', 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const tools = mcp?.tools || []
-  const sorted = useMemo(() => sortRows(tools, sort.sort, (t: any, k) => {
-    if (k === 'service_name') return (t.service_name || '').toLowerCase()
-    if (k === 'tool_name') return (t.tool_name || '').toLowerCase()
-    if (k === 'server_type') return (t.server_type || '').toLowerCase()
-    if (k === 'request_count') return Number(t.request_count || 0)
-    if (k === 'error_count') return Number(t.error_count || 0)
-    if (k === 'unique_users') return Number(t.unique_users || 0)
-    return 0
-  }), [tools, sort.sort])
-  if (isLoading || tools.length === 0) return null
-  const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize))
-  const safePage = Math.min(page, totalPages - 1)
-  const paged = sorted.slice(safePage * pageSize, (safePage + 1) * pageSize)
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="text-base flex items-center gap-2">
-          Top MCP Tools
-          <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-purple-100 text-purple-700 dark:bg-purple-900/40 dark:text-purple-300">
-            {mcp!.totals.services ?? 0} services · {mcp!.totals.tools ?? 0} tools
-          </span>
-        </CardTitle>
-        <p className="text-[11px] text-gray-400 dark:text-gray-500">
-          MCP tool invocations governed through Unity Gateway
-          {mcp?.as_of && <> · as of {formatAsOf(mcp.as_of)}</>}
-        </p>
-      </CardHeader>
-      <CardContent>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-left text-gray-500 dark:text-gray-400 border-b border-gray-100 dark:border-gray-700">
-                <SortableHeader label="MCP Service" sortKey="service_name" current={sort.sort} onToggle={sort.toggle} />
-                <SortableHeader label="Tool" sortKey="tool_name" current={sort.sort} onToggle={sort.toggle} />
-                <SortableHeader label="Type" sortKey="server_type" current={sort.sort} onToggle={sort.toggle} />
-                <SortableHeader label="Requests" sortKey="request_count" current={sort.sort} onToggle={sort.toggle} align="right" />
-                <SortableHeader label="Errors" sortKey="error_count" current={sort.sort} onToggle={sort.toggle} align="right" />
-                <SortableHeader label="Users" sortKey="unique_users" current={sort.sort} onToggle={sort.toggle} align="right" />
-              </tr>
-            </thead>
-            <tbody>
-              {paged.map((t: any, i: number) => (
-                <tr key={`${t.service_name}-${t.tool_name}-${i}`} className="border-b border-gray-50 dark:border-gray-800 last:border-0">
-                  <td className="py-1.5 font-mono text-xs truncate max-w-[240px]" title={t.service_name}>{t.service_name}</td>
-                  <td className="py-1.5">{t.tool_name || <span className="text-gray-400">(server)</span>}</td>
-                  <td className="py-1.5 text-gray-500 dark:text-gray-400">{t.server_type || '—'}</td>
-                  <td className="py-1.5 text-right tabular-nums">{t.request_count.toLocaleString()}</td>
-                  <td className="py-1.5 text-right tabular-nums">{t.error_count.toLocaleString()}</td>
-                  <td className="py-1.5 text-right tabular-nums">{t.unique_users.toLocaleString()}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <TablePagination page={safePage} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-      </CardContent>
-    </Card>
-  )
-}
-
 /* Compact breakdown card — one ai_gateway.usage dimension, sorted by request volume. */
 function UagBreakdownCard({ title, subtitle, rows, limit, labelMap }: {
   title: string

@@ -22,6 +22,7 @@ import {
 } from '@/api/hooks'
 import { RefreshButton } from '@/components/RefreshButton'
 import { WorkspaceTrendChart } from '@/components/WorkspaceTrendChart'
+import { ProductTrendCard } from '@/components/ProductTrendCard'
 import { TimeRangePicker } from '@/components/TimeRangePicker'
 import { useTimeRange, type Grain } from '@/lib/timeRange'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -122,6 +123,7 @@ export default function WorkspacesPage() {
   const queryClient = useQueryClient()
   const { data: pageData, isLoading } = useWorkspacesPageData(range)
   const [trendWs, setTrendWs] = useState<string[]>([])
+  const [productWs, setProductWs] = useState<string[]>([])
   const { data: pickedTrend } = useWorkspaceCostTrend(range, trendWs)
   const { data: billingCacheStatus } = useBillingCacheStatus()
   const isFetchingWorkspaces = useIsFetching({ queryKey: ['workspaces'] }) > 0
@@ -296,6 +298,15 @@ export default function WorkspacesPage() {
             candidates={trendCandidates}
             selected={trendWs}
             onSelect={setTrendWs}
+            wsDir={wsDir}
+          />
+
+          {/* Cost by product over time: all workspaces by default, narrow with the picker */}
+          <ProductTrendCard
+            title={`${GRAIN_TITLE[range.grain]} Cost by Product`}
+            range={range} grain={range.grain}
+            selected={productWs} onSelect={setProductWs}
+            candidates={(pageData?.workspace_summaries ?? []).map((w) => ({ workspace_id: w.workspace_id, total: Number(w.total_all_product_cost || 0) }))}
             wsDir={wsDir}
           />
 

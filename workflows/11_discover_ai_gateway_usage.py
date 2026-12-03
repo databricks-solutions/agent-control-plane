@@ -1122,6 +1122,72 @@ n_tag_keys = _spark_snapshot(f"""
     "tag_key STRING, requests BIGINT, services BIGINT",
     "Request-tag keys")
 
+# 12b–12d. Daily, workspace- and service-keyed versions of what the old 7-day "Unity
+# Gateway Usage" section showed and the filterable Usage Explorer lacked: status codes,
+# MCP methods and routing outcomes; per-tool MCP activity; guardrail coverage. Same
+# DETAIL_DAYS window as the usage fact, so the Explorer's date / workspace / service-tag
+# filters apply to them too.
+n_dims = _spark_snapshot(f"""
+    WITH u AS (
+        SELECT CAST(CAST(event_time AS DATE) AS STRING)    AS usage_date,
+               COALESCE(CAST(workspace_id AS STRING), '') AS workspace_id,
+               COALESCE(service_name, '')                 AS service_name,
+               service_type, status_code, mcp_metadata.json_rpc_method AS mcp_method,
+               routing_information
+        FROM {_U}
+    )
+    SELECT usage_date, workspace_id, service_name, 'status_code' AS dimension,
+           COALESCE(CAST(status_code AS STRING), 'unknown') AS key, COUNT(*) AS request_count
+    FROM u GROUP BY 1, 2, 3, 5
+    UNION ALL
+    SELECT usage_date, workspace_id, service_name, 'mcp_method',
+           COALESCE(NULLIF(mcp_method, ''), 'unknown'), COUNT(*)
+    FROM u WHERE service_type = 'MCP_SERVICE' GROUP BY 1, 2, 3, 5
+    UNION ALL
+    -- per ATTEMPT (a fallback adds a second attempt), so it won't tie out to requests
+    SELECT usage_date, workspace_id, service_name, 'route_action',
+           COALESCE(a.action, 'unknown'), COUNT(*)
+    FROM u LATERAL VIEW explode(routing_information.attempts) t AS a
+    GROUP BY 1, 2, 3, 5
+""", T("uag_usage_dims_daily"),
+    "usage_date STRING, workspace_id STRING, service_name STRING, dimension STRING, key STRING, request_count BIGINT",
+    "Usage dims daily (status / MCP method / routing)")
+
+n_mcp_daily = _spark_snapshot(f"""
+    SELECT CAST(CAST(event_time AS DATE) AS STRING)              AS usage_date,
+           COALESCE(CAST(workspace_id AS STRING), '')           AS workspace_id,
+           service_name,
+           COALESCE(mcp_metadata.tool_name, '')                 AS tool_name,
+           COALESCE(MAX(mcp_metadata.server_type), '')          AS server_type,
+           COUNT(*)                                             AS request_count,
+           SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END)  AS error_count,
+           COUNT(DISTINCT requester)                            AS users,
+           COALESCE(SUM(latency_ms), 0)                         AS latency_ms_sum
+    FROM {_U} AND service_type = 'MCP_SERVICE' AND service_name IS NOT NULL
+    GROUP BY 1, 2, 3, 4
+""", T("uag_mcp_tool_usage_daily"),
+    "usage_date STRING, workspace_id STRING, service_name STRING, tool_name STRING, server_type STRING, "
+    "request_count BIGINT, error_count BIGINT, users BIGINT, latency_ms_sum BIGINT",
+    "MCP tool usage daily")
+
+n_guard_daily = _spark_snapshot(f"""
+    WITH g AS (
+        SELECT request_id, collect_set(destination_model) AS judges
+        FROM {_U} AND invocation_metadata.source = 'GUARDRAIL'
+        GROUP BY request_id
+    )
+    SELECT CAST(CAST(p.event_time AS DATE) AS STRING)              AS usage_date,
+           COALESCE(CAST(p.workspace_id AS STRING), '')           AS workspace_id,
+           COALESCE(p.service_name, p.endpoint_name, '')          AS service_name,
+           concat_ws(', ', array_sort(array_distinct(flatten(collect_list(g.judges))))) AS judge_models,
+           COUNT(DISTINCT p.request_id)                           AS checked_requests
+    FROM (SELECT * FROM {_U} AND invocation_metadata.source != 'GUARDRAIL') p
+    JOIN g ON p.request_id = g.request_id
+    GROUP BY 1, 2, 3
+""", T("uag_guardrail_usage_daily"),
+    "usage_date STRING, workspace_id STRING, service_name STRING, judge_models STRING, checked_requests BIGINT",
+    "Guardrail coverage daily")
+
 # 13–15. Smart routing (coding agents). The router is per request: a request is routed when
 # session_metadata.smart_router_name is set; a session / user counts as routed when any of
 # its requests were. Savings = what the routed requests' tokens would have cost on the
@@ -1339,7 +1405,9 @@ parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_acti
                  "token_efficiency": n_token_eff, "request_tag_coverage": n_tag_cov,
                  "request_tag_keys": n_tag_keys, "smart_routing_daily": n_sr_daily,
                  "smart_routing_activity": n_sr_activity, "smart_routing_totals": n_sr_totals,
-                 "user_spend": n_user_spend, "user_mix": n_user_mix}
+                 "user_spend": n_user_spend, "user_mix": n_user_mix,
+                 "usage_dims_daily": n_dims, "mcp_tool_usage_daily": n_mcp_daily,
+                 "guardrail_usage_daily": n_guard_daily}
 
 # COMMAND ----------
 

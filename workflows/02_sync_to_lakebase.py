@@ -2434,6 +2434,24 @@ _PARITY = [
         PRIMARY KEY (window_days, workspace_id, coding_agent))""",
      ["window_days", "workspace_id", "coding_agent", "sessions", "routed_sessions", "users", "routed_users",
       "discovered_at"]),
+    # Usage Explorer extras (30d, daily): status / MCP method / routing; MCP tools; guardrails.
+    ("uag_usage_dims_daily", f"""CREATE TABLE IF NOT EXISTS uag_usage_dims_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', service_name TEXT NOT NULL DEFAULT '',
+        dimension TEXT NOT NULL, key TEXT NOT NULL, request_count BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, service_name, dimension, key))""",
+     ["usage_date", "workspace_id", "service_name", "dimension", "key", "request_count", "discovered_at"]),
+    ("uag_mcp_tool_usage_daily", f"""CREATE TABLE IF NOT EXISTS uag_mcp_tool_usage_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', service_name TEXT NOT NULL,
+        tool_name TEXT NOT NULL DEFAULT '', server_type TEXT, request_count BIGINT DEFAULT 0,
+        error_count BIGINT DEFAULT 0, users BIGINT DEFAULT 0, latency_ms_sum BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, service_name, tool_name))""",
+     ["usage_date", "workspace_id", "service_name", "tool_name", "server_type", "request_count", "error_count",
+      "users", "latency_ms_sum", "discovered_at"]),
+    ("uag_guardrail_usage_daily", f"""CREATE TABLE IF NOT EXISTS uag_guardrail_usage_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', service_name TEXT NOT NULL DEFAULT '',
+        judge_models TEXT, checked_requests BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, service_name))""",
+     ["usage_date", "workspace_id", "service_name", "judge_models", "checked_requests", "discovered_at"]),
     # Spend per user, 30d (Governance › By Gateway Service).
     ("uag_user_spend", f"""CREATE TABLE IF NOT EXISTS uag_user_spend (
         requester TEXT NOT NULL, workspace_id TEXT NOT NULL, requests BIGINT DEFAULT 0, mcp_requests BIGINT DEFAULT 0,

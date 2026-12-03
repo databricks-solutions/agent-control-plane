@@ -423,3 +423,24 @@ class TestTagSpendLive:
              patch(f"{SVC}.execute_query", _Recorder()):
             assert app_client.get("/api/v1/gateway/tag-spend?tag_key=team&grain=month").json()["tag_key"] == "team"
             assert app_client.get("/api/v1/gateway/unit-economics?start_date=2026-11-01").status_code == 200
+
+
+def test_usage_explorer_extras_follow_filters():
+    from backend.services import gateway_insights_service as g
+    rec = _Recorder({
+        "COUNT(DISTINCT NULLIF(service_name": [{"requests": 10, "errors": 0, "throttled": 0, "input_tokens": 1,
+                                               "output_tokens": 1, "cached_tokens": 0, "services": 1}],
+        "f.dimension = 'status_code'": [{"k": "200", "requests": 9}, {"k": "429", "requests": 1}],
+        "GROUP BY f.service_name, f.tool_name": [{"service_name": "s", "tool_name": "search", "server_type": "MANAGED",
+                                                  "requests": 4, "errors": 1, "peak_users": 2, "lat": 400}],
+        "AS tools,": [{"tools": 1, "services": 1, "requests": 4, "errors": 1}],
+        "FROM uag_guardrail_usage_daily f": [{"service_name": "s", "judges": "llama-guard", "checked": 3}],
+    })
+    with patch(f"{SVC}.execute_query", rec):
+        out = g.get_usage_explorer(None, None, ["ws1"], "team", "search", allowed_workspace_ids=None)
+    assert out["extra_breakdowns"]["status_code"][1] == {"key": "429", "requests": 1}
+    t = out["mcp_tools"]["tools"][0]
+    assert (t["tool_name"], t["errors"], t["avg_latency_ms"]) == ("search", 1, 100)
+    assert out["guardrails"][0]["checked_requests"] == 3
+    extras = [c for c in rec.calls if any(x in c[0] for x in ("uag_usage_dims_daily", "uag_mcp_tool_usage_daily", "uag_guardrail_usage_daily"))]
+    assert extras and all("f.workspace_id = ANY(%(ws)s)" in c[0] and "uag_service_tags" in c[0] for c in extras)

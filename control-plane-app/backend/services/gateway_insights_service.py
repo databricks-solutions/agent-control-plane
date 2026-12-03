@@ -90,6 +90,7 @@ def get_usage_explorer(
     empty = {"filters": {"start_date": lo.isoformat(), "end_date": hi.isoformat(), "window_days": FACT_DAYS},
              "totals": {}, "trend": [], "breakdowns": {}, "top_services": [],
              "by_creator": {"totals": [], "trend": []},
+             "extra_breakdowns": {}, "mcp_tools": {"totals": {}, "tools": []}, "guardrails": [],
              "options": {"workspaces": [], "tag_keys": {}}, "scoped": allowed_workspace_ids is not None}
     if scope is not None and not scope:
         return empty
@@ -175,6 +176,45 @@ def get_usage_explorer(
                    "tokens": _int(r.get("tokens")), "est_spend_usd": round(_num(r.get("est_spend_usd")), 2)}
                   for r in creator_trend if r.get("creator") and r.get("usage_date")],
     }
+    # Status codes, MCP methods and routing outcomes (uag_usage_dims_daily); per-tool MCP
+    # activity; guardrail coverage — same filters as everything above. Each is its own
+    # query so a table that isn't synced yet only empties its own card.
+    for dim in ("status_code", "mcp_method", "route_action"):  # fixed allow-list
+        out["extra_breakdowns"][dim] = [
+            {"key": r.get("k") or "unknown", "requests": _int(r.get("requests"))}
+            for r in _q(f"""SELECT f.key AS k, SUM(f.request_count) AS requests
+                            FROM uag_usage_dims_daily f WHERE {w} AND f.dimension = '{dim}'
+                            GROUP BY f.key ORDER BY requests DESC LIMIT 15""", params, f"usage dims {dim}")
+        ]
+    mcp_tot = _q(f"""SELECT COUNT(DISTINCT f.service_name || '|' || f.tool_name) AS tools,
+                            COUNT(DISTINCT f.service_name) AS services, SUM(f.request_count) AS requests,
+                            SUM(f.error_count) AS errors
+                     FROM uag_mcp_tool_usage_daily f WHERE {w}""", params, "mcp tool totals")
+    mt = mcp_tot[0] if mcp_tot else {}
+    out["mcp_tools"] = {
+        "totals": {"tools": _int(mt.get("tools")), "services": _int(mt.get("services")),
+                   "requests": _int(mt.get("requests")), "errors": _int(mt.get("errors"))},
+        "tools": [
+            {"service_name": r.get("service_name"), "tool_name": r.get("tool_name") or None,
+             "server_type": r.get("server_type") or None, "requests": _int(r.get("requests")),
+             "errors": _int(r.get("errors")), "peak_daily_users": _int(r.get("peak_users")),
+             "avg_latency_ms": round(_num(r.get("lat")) / _int(r.get("requests")), 0) if _int(r.get("requests")) else None}
+            for r in _q(f"""SELECT f.service_name, f.tool_name, MAX(f.server_type) AS server_type,
+                                   SUM(f.request_count) AS requests, SUM(f.error_count) AS errors,
+                                   MAX(f.users) AS peak_users, SUM(f.latency_ms_sum) AS lat
+                            FROM uag_mcp_tool_usage_daily f WHERE {w}
+                            GROUP BY f.service_name, f.tool_name ORDER BY requests DESC LIMIT 200""",
+                        params, "mcp tools")
+        ],
+    }
+    out["guardrails"] = [
+        {"service_name": r.get("service_name"), "judge_models": r.get("judges"),
+         "checked_requests": _int(r.get("checked"))}
+        for r in _q(f"""SELECT f.service_name, MAX(f.judge_models) AS judges, SUM(f.checked_requests) AS checked
+                        FROM uag_guardrail_usage_daily f WHERE {w}
+                        GROUP BY f.service_name ORDER BY checked DESC LIMIT 100""", params, "guardrails")
+    ]
+
     # Filter options: workspaces within the caller's scope; tag keys/values.
     opt_params: Dict[str, Any] = {}
     opt_where = ""

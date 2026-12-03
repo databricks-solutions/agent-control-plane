@@ -893,6 +893,14 @@ export interface UsageExplorer {
     trend: Array<ModelCreatorRow & { usage_date: string }>
   }
   options: { workspaces: string[]; tag_keys: Record<string, string[]> }
+  /** status_code / mcp_method / route_action (attempt grain), same filters */
+  extra_breakdowns?: Record<string, Array<{ key: string; requests: number }>>
+  mcp_tools?: {
+    totals: { tools?: number; services?: number; requests?: number; errors?: number }
+    tools: Array<{ service_name: string; tool_name: string | null; server_type: string | null; requests: number
+                   errors: number; peak_daily_users: number; avg_latency_ms: number | null }>
+  }
+  guardrails?: Array<{ service_name: string; judge_models: string | null; checked_requests: number }>
 }
 
 export interface ModelCreatorRow { creator: string; requests: number; tokens: number; est_spend_usd: number }
@@ -2519,5 +2527,20 @@ export function useUserSpendDetail(requester: string | null, workspaceIds: strin
     queryFn: async () => (await apiClient.get('/gateway/user-spend/detail', { params })).data as UserSpendDetail,
     enabled: !!requester,
     staleTime: GW_STALE,
+  })
+}
+
+export interface ProductTrend {
+  window: WindowInfo; products: string[]; total_cost: number
+  rows: Array<{ day: string; product: string; cost: number }>
+}
+
+/** All-product cost per period stacked by product; [] workspaces = every workspace in scope. */
+export function useWorkspaceProductTrend(range: RangeParams, workspaceIds: string[]) {
+  const params = rangeParams(range, workspaceIds)
+  return useQuery({
+    queryKey: ['workspaces', 'product-trend', params],
+    placeholderData: (prev) => prev,
+    queryFn: async () => (await apiClient.get('/workspaces/product-trend', { params })).data as ProductTrend,
   })
 }
