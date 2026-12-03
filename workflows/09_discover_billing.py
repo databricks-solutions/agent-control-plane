@@ -66,6 +66,11 @@ CATALOG = dbutils.widgets.get("catalog")
 SCHEMA = dbutils.widgets.get("schema")
 WAREHOUSE_ID = dbutils.widgets.get("warehouse_id")
 RETENTION_DAYS = int(dbutils.widgets.get("billing_retention_days") or "365")
+# Overview's tables (all-product, gateway cost, AI spend per user, external spend) keep
+# the full window for the date picker. The per-endpoint / token / per-user / tag tables
+# only feed fixed short windows (Legacy, Admin), so they stay at 90 days: fewer rows
+# through the Statement API's result download.
+LEGACY_RETENTION_DAYS = min(RETENTION_DAYS, 90)
 
 if not CATALOG or not SCHEMA:
     raise ValueError(f"catalog and schema required (got {CATALOG!r}, {SCHEMA!r})")
@@ -427,7 +432,7 @@ now = datetime.now(timezone.utc)
 #    consumption disagreed. Dropping the fallback makes an unpriced SKU yield
 #    NULL, which SUM() excludes from total_cost_usd while total_dbus still counts
 #    the usage — one consistent, non-fabricated number across every view.
-print(f"▸ Querying system.billing.usage for model-serving costs ({RETENTION_DAYS} days) …")
+print(f"▸ Querying system.billing.usage for model-serving costs ({LEGACY_RETENTION_DAYS} days) …")
 serving_rows = _execute_sql(f"""
     SELECT
         CAST(u.usage_date AS STRING)                AS usage_date,
@@ -445,7 +450,7 @@ serving_rows = _execute_sql(f"""
         AND u.usage_unit = lp.usage_unit
         AND lp.price_end_time IS NULL
     WHERE u.billing_origin_product = 'MODEL_SERVING'
-      AND u.usage_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS
+      AND u.usage_date >= current_date() - INTERVAL {LEGACY_RETENTION_DAYS} DAYS
       AND u.usage_metadata.endpoint_name IS NOT NULL
       AND u.workspace_id IS NOT NULL
     GROUP BY u.usage_date, u.workspace_id, u.usage_metadata.endpoint_name, u.sku_name
@@ -459,8 +464,8 @@ print(f"  ✅ {len(serving_rows)} serving-cost rows")
 
 # COMMAND ----------
 
-print(f"▸ Querying system.ai_gateway.usage + endpoint_usage for token usage ({RETENTION_DAYS} days) …")
-token_rows = _execute_sql(_model_requests_cte(f"current_timestamp() - INTERVAL {RETENTION_DAYS} DAYS") + """
+print(f"▸ Querying system.ai_gateway.usage + endpoint_usage for token usage ({LEGACY_RETENTION_DAYS} days) …")
+token_rows = _execute_sql(_model_requests_cte(f"current_timestamp() - INTERVAL {LEGACY_RETENTION_DAYS} DAYS") + """
     SELECT
         CAST(DATE(eu.request_time) AS STRING)       AS usage_date,
         eu.workspace_id,
@@ -512,8 +517,8 @@ print(f"  ✅ {len(product_rows)} product-cost rows")
 
 # COMMAND ----------
 
-print(f"▸ Querying system.ai_gateway.usage + endpoint_usage for per-user usage ({RETENTION_DAYS} days) …")
-user_ep_rows = _execute_sql(_model_requests_cte(f"current_timestamp() - INTERVAL {RETENTION_DAYS} DAYS") + """
+print(f"▸ Querying system.ai_gateway.usage + endpoint_usage for per-user usage ({LEGACY_RETENTION_DAYS} days) …")
+user_ep_rows = _execute_sql(_model_requests_cte(f"current_timestamp() - INTERVAL {LEGACY_RETENTION_DAYS} DAYS") + """
     SELECT
         CAST(DATE(eu.request_time) AS STRING)        AS usage_date,
         eu.workspace_id,
@@ -545,7 +550,7 @@ print(f"  ✅ {len(user_ep_rows)} user-endpoint rows")
 
 # COMMAND ----------
 
-print(f"▸ Querying system.billing.usage for actual per-user cost ({RETENTION_DAYS} days) …")
+print(f"▸ Querying system.billing.usage for actual per-user cost ({LEGACY_RETENTION_DAYS} days) …")
 try:
     user_cost_rows = _execute_sql(f"""
         SELECT
@@ -571,7 +576,7 @@ try:
             AND u.usage_unit = lp.usage_unit
             AND lp.price_end_time IS NULL
         WHERE u.billing_origin_product = 'MODEL_SERVING'
-          AND u.usage_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS
+          AND u.usage_date >= current_date() - INTERVAL {LEGACY_RETENTION_DAYS} DAYS
           AND u.identity_metadata.run_by IS NOT NULL
           AND u.workspace_id IS NOT NULL
         GROUP BY u.usage_date, u.workspace_id,
@@ -805,7 +810,7 @@ else:
 
 # COMMAND ----------
 
-print(f"▸ Querying system.billing.usage for cost-by-tag ({RETENTION_DAYS} days) …")
+print(f"▸ Querying system.billing.usage for cost-by-tag ({LEGACY_RETENTION_DAYS} days) …")
 tag_cost_rows = _execute_sql(f"""
     WITH priced AS (
         SELECT u.custom_tags,
@@ -815,7 +820,7 @@ tag_cost_rows = _execute_sql(f"""
             ON u.sku_name = lp.sku_name AND u.cloud = lp.cloud
             AND u.usage_unit = lp.usage_unit AND lp.price_end_time IS NULL
         WHERE u.billing_origin_product = 'MODEL_SERVING'
-          AND u.usage_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS
+          AND u.usage_date >= current_date() - INTERVAL {LEGACY_RETENTION_DAYS} DAYS
           AND u.custom_tags IS NOT NULL
     )
     SELECT lower(k)              AS tag_key,
@@ -911,6 +916,7 @@ result = {
     "tag_cost_rows": len(tag_cost_rows),
     "ext_spend_rows": len(ext_spend_rows),
     "retention_days": RETENTION_DAYS,
+    "legacy_retention_days": LEGACY_RETENTION_DAYS,
     "discovered_at": now.isoformat(),
 }
 print(json.dumps(result, indent=2))

@@ -2158,6 +2158,59 @@ def _mirror(delta_table: str, pg_table: str, ddl: str, cols: list, page_size: in
         return 0
 
 
+def _mirror_swap(delta_table: str, pg_table: str, columns_ddl: str, cols: list,
+                 indexes: tuple = (), batch: int = 5000) -> int:
+    """Delta → Lakebase for a LARGE table (≈1M+ rows). Streams Delta rows in batches
+    (toLocalIterator, not collect) into `<pg_table>_staging`, then swaps it in with a
+    rename in one short transaction: readers keep the previous copy while it loads, a
+    failed load leaves the previous copy in place, and nothing sits truncated."""
+    staging, old = f"{pg_table}_staging", f"{pg_table}_old"
+    print(f"▸ Syncing {delta_table} → {pg_table} (staging swap) ...")
+    try:
+        with uag_conn.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS {staging}")
+            cur.execute(f"CREATE TABLE {staging} ({columns_ddl})")
+        uag_conn.commit()
+        n, buf = 0, []
+        insert = f"INSERT INTO {staging} ({', '.join(cols)}, last_synced) VALUES %s"
+        for r in spark.read.table(delta_table).toLocalIterator():
+            buf.append(tuple(getattr(r, c, None) for c in cols) + (now,))
+            if len(buf) >= batch:
+                with uag_conn.cursor() as cur:
+                    execute_values(cur, insert, buf, page_size=batch)
+                uag_conn.commit()
+                n += len(buf)
+                buf = []
+        if buf:
+            with uag_conn.cursor() as cur:
+                execute_values(cur, insert, buf, page_size=batch)
+            uag_conn.commit()
+            n += len(buf)
+        with uag_conn.cursor() as cur:
+            for name, expr in indexes:
+                cur.execute(f"CREATE INDEX IF NOT EXISTS {name}_staging ON {staging} {expr}")
+            cur.execute(f"DROP TABLE IF EXISTS {old}")
+            cur.execute(f"ALTER TABLE IF EXISTS {pg_table} RENAME TO {old}")
+            cur.execute(f"ALTER TABLE {staging} RENAME TO {pg_table}")
+            for name, _ in indexes:
+                cur.execute(f"DROP INDEX IF EXISTS {name}")
+                cur.execute(f"ALTER INDEX {name}_staging RENAME TO {name}")
+            cur.execute(f"DROP TABLE IF EXISTS {old}")
+        uag_conn.commit()
+        print(f"  ✅ {n} rows synced")
+        return n
+    except Exception as exc:
+        uag_conn.rollback()
+        print(f"  ⚠️  {pg_table} sync failed (previous copy kept): {exc}")
+        try:
+            with uag_conn.cursor() as cur:
+                cur.execute(f"DROP TABLE IF EXISTS {staging}")
+            uag_conn.commit()
+        except Exception:
+            uag_conn.rollback()
+        return 0
+
+
 # Unity Gateway services inventory (all service kinds + config) — workflow 15.
 gw_services_count = _mirror(
     f"{CATALOG}.{SCHEMA}.gateway_services_inventory", "gateway_services_inventory",
@@ -2383,26 +2436,27 @@ gw_cost_daily_count = _mirror(
 )
 
 # AI-product spend per user per day (Overview › Cost Overview, any date range) — workflow 09.
-# ~1.25M rows for 12 months on a large account: bigger insert pages, and an index on the
-# date so a range query reads only its days.
-ai_user_cost_count = _mirror(
+# ~1.25M rows for 12 months on a large account → staging swap, not _mirror.
+ai_user_cost_count = _mirror_swap(
     f"{CATALOG}.{SCHEMA}.billing_ai_user_daily", "billing_ai_user_daily",
-    """CREATE TABLE IF NOT EXISTS billing_ai_user_daily (
-        usage_date     DATE          NOT NULL,
-        workspace_id   TEXT          NOT NULL,
-        product        TEXT          NOT NULL,
-        principal      TEXT          NOT NULL DEFAULT '',
-        basis          TEXT          NOT NULL DEFAULT 'none',
-        total_dbus     NUMERIC(18,4) NOT NULL DEFAULT 0,
-        total_cost_usd NUMERIC(18,4) NOT NULL DEFAULT 0,
-        discovered_at  TIMESTAMP WITH TIME ZONE,
-        last_synced    TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-        PRIMARY KEY (usage_date, workspace_id, product, principal, basis));
-        CREATE INDEX IF NOT EXISTS billing_ai_user_daily_date_idx ON billing_ai_user_daily (usage_date);
-        DROP TABLE IF EXISTS billing_ai_user_cost""",
+    """usage_date     DATE          NOT NULL,
+       workspace_id   TEXT          NOT NULL,
+       product        TEXT          NOT NULL,
+       principal      TEXT          NOT NULL DEFAULT '',
+       basis          TEXT          NOT NULL DEFAULT 'none',
+       total_dbus     NUMERIC(18,4) NOT NULL DEFAULT 0,
+       total_cost_usd NUMERIC(18,4) NOT NULL DEFAULT 0,
+       discovered_at  TIMESTAMP WITH TIME ZONE,
+       last_synced    TIMESTAMP WITH TIME ZONE DEFAULT NOW()""",
     ["usage_date", "workspace_id", "product", "principal", "basis", "total_dbus", "total_cost_usd", "discovered_at"],
-    page_size=5000,
+    indexes=(("billing_ai_user_daily_date_idx", "(usage_date)"),),
 )
+try:
+    with uag_conn.cursor() as cur:
+        cur.execute("DROP TABLE IF EXISTS billing_ai_user_cost")  # replaced by billing_ai_user_daily
+    uag_conn.commit()
+except Exception:
+    uag_conn.rollback()
 
 # Legacy (v1) traffic the gateway did NOT log, last 30d — migration-readiness panel
 # on the Legacy AI Gateway tab. Written by 06_discover_gateway_usage.
