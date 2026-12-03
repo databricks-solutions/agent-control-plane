@@ -2440,3 +2440,41 @@ export function useSmartRouting(f: { days: number; workspace_ids?: string[]; cod
     placeholderData: (prev) => prev,
   })
 }
+
+/* ── Spend per user (Governance › By Gateway Service) ── */
+export interface UserSpendRow {
+  requester: string; est_spend_usd: number; billed_usd: number | null; share: number | null
+  active_days: number; avg_daily_usd: number | null; requests: number; mcp_requests: number; tokens: number
+  cache_hit_rate: number | null; long_ctx_requests: number; long_ctx_spend_usd: number; unpriced_tokens: number
+  top_model: string | null; top_service: string | null; last_seen: string | null
+}
+export interface UserSpend {
+  window_days: number; scoped: boolean; available: boolean; approx_active_days: boolean; truncated?: boolean
+  totals: { users?: number; est_spend_usd?: number; billed_usd?: number; long_ctx_spend_usd?: number
+            long_ctx_share?: number | null; cache_hit_rate?: number | null; top10_share?: number | null }
+  users: UserSpendRow[]
+}
+export interface UserSpendMixRow { name: string; requests: number; tokens: number; est_spend_usd: number; creator?: string; service_type?: string }
+export interface UserSpendDetail { requester: string; models: UserSpendMixRow[]; services: UserSpendMixRow[]; workspaces: UserSpendMixRow[] }
+
+export function useUserSpend(workspaceIds: string[]) {
+  const params: Record<string, string> = {}
+  if (workspaceIds.length) params.workspace_ids = workspaceIds.join(',')
+  return useQuery({
+    queryKey: ['gateway', 'user-spend', params],
+    queryFn: async () => (await apiClient.get('/gateway/user-spend', { params })).data as UserSpend,
+    staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
+  })
+}
+
+export function useUserSpendDetail(requester: string | null, workspaceIds: string[]) {
+  const params: Record<string, string> = { requester: requester || '' }
+  if (workspaceIds.length) params.workspace_ids = workspaceIds.join(',')
+  return useQuery({
+    queryKey: ['gateway', 'user-spend-detail', params],
+    queryFn: async () => (await apiClient.get('/gateway/user-spend/detail', { params })).data as UserSpendDetail,
+    enabled: !!requester,
+    staleTime: GW_STALE,
+  })
+}
