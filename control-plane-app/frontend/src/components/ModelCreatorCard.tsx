@@ -92,8 +92,8 @@ export function ModelCreatorCard({
             <thead className="border-b dark:border-gray-700 text-left text-xs text-gray-500 dark:text-gray-400">
               <tr>
                 <th className="py-2 pr-2">Creator</th>
-                <th className="py-2 px-2 text-right">Requests</th>
-                <th className="py-2 px-2 text-right">Tokens</th>
+                <th className="py-2 px-2 text-right">Request share</th>
+                <th className="py-2 px-2 text-right">Token share</th>
                 <th className="py-2 pl-2 text-right">Est. spend</th>
               </tr>
             </thead>
