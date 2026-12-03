@@ -52,10 +52,13 @@ def test_workspaces_cost_trend_scoped_and_route(app_client):
     from backend.services import workspace_service as w
     with patch("backend.database.execute_query", return_value=[{"day": "2026-12-01", "workspace_id": "a", "cost": 1}]) as q:
         assert w.get_workspace_cost_trend(30, ["a", "z"], allowed_workspace_ids=["a"])[0]["workspace_id"] == "a"
-    assert q.call_args.args[1] == (30, ["a"])
+    lo, hi, ids = q.call_args.args[1]
+    assert ids == ["a"] and (hi - lo).days == 29
     with patch("backend.database.execute_query") as q:
         assert w.get_workspace_cost_trend(30, ["z"], allowed_workspace_ids=["a"]) == []
     q.assert_not_called()
     with patch("backend.api.workspaces.get_workspace_cost_trend", return_value=[]) as fn:
-        assert app_client.get("/api/v1/workspaces/cost-trend", params={"workspace_ids": "a,b"}).status_code == 200
+        assert app_client.get("/api/v1/workspaces/cost-trend",
+                              params={"workspace_ids": "a,b", "grain": "week", "start_date": "2026-11-01"}).status_code == 200
     assert fn.call_args.args[1] == ["a", "b"]
+    assert fn.call_args.kwargs["grain"] == "week" and fn.call_args.kwargs["start_date"] == "2026-11-01"

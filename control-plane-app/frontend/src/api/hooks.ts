@@ -1691,6 +1691,8 @@ export interface WorkspaceSummary {
 }
 
 export interface WorkspacePageData {
+  cost_trend_totals?: Array<{ day: string; cost: number }>
+  window?: WindowInfo
   current_workspace_id: string | null
   kpis: WorkspaceKpis
   workspace_summaries: WorkspaceSummary[]
@@ -1718,11 +1720,13 @@ export interface WorkspacePageData {
   }>
 }
 
-export function useWorkspacesPageData(days = 30) {
+export function useWorkspacesPageData(range: RangeParams) {
+  const params = rangeParams(range)
   return useQuery({
-    queryKey: ['workspaces', 'page-data', days],
+    queryKey: ['workspaces', 'page-data', params],
+    placeholderData: (prev) => prev,
     queryFn: async () => {
-      const { data } = await apiClient.get('/workspaces/page-data', { params: { days } })
+      const { data } = await apiClient.get('/workspaces/page-data', { params })
       return data as WorkspacePageData
     },
   })
@@ -2429,12 +2433,14 @@ export function useRequestTagCoverage() {
 }
 
 /** Daily model spend via Unity Gateway for workspaces the user picked (Workspaces page). */
-export function useWorkspaceCostTrend(days = 30, workspaceIds: string[] = []) {
+export function useWorkspaceCostTrend(range: RangeParams, workspaceIds: string[] = []) {
+  const params = rangeParams(range, workspaceIds)
   return useQuery({
-    queryKey: ['workspaces', 'cost-trend', days, workspaceIds.join(',')],
+    queryKey: ['workspaces', 'cost-trend', params],
     enabled: workspaceIds.length > 0,
+    placeholderData: (prev) => prev,
     queryFn: async () => {
-      const { data } = await apiClient.get('/workspaces/cost-trend', { params: { days, workspace_ids: workspaceIds.join(',') } })
+      const { data } = await apiClient.get('/workspaces/cost-trend', { params })
       return (Array.isArray(data) ? data : []) as Array<{ day: string; workspace_id: string; cost: number }>
     },
   })

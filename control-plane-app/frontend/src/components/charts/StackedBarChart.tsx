@@ -6,6 +6,7 @@ import {
   CartesianGrid,
   Tooltip,
   Legend,
+  LabelList,
   ResponsiveContainer,
 } from 'recharts'
 import { LazyChart } from './LazyChart'
@@ -30,7 +31,11 @@ interface StackedBarChartProps {
   categoryWidth?: number
   /** Display label per series name (legend / tooltip). */
   seriesLabels?: Record<string, string>
+  /** Show each bar's total above it and as a Total row in the tooltip. */
+  showTotals?: boolean
 }
+
+const TOTAL_KEY = "__total"
 
 export function StackedBarChart({
   data,
@@ -43,13 +48,17 @@ export function StackedBarChart({
   horizontal = false,
   categoryWidth = 200,
   seriesLabels,
+  showTotals = false,
 }: StackedBarChartProps) {
   const ttFmt = tooltipFormatter ?? valueFormatter
   const cc = useChartColor()
+  const rows = showTotals
+    ? data.map((d) => ({ ...d, [TOTAL_KEY]: series.reduce((t, s) => t + (Number(d[s]) || 0), 0) }))
+    : data
   return (
     <LazyChart height={height}>
       <ResponsiveContainer width="100%" height={height}>
-        <RechartsBarChart data={data} layout={horizontal ? 'vertical' : 'horizontal'}>
+        <RechartsBarChart data={rows} layout={horizontal ? 'vertical' : 'horizontal'} margin={showTotals ? { top: 18 } : undefined}>
           <CartesianGrid strokeDasharray="3 3" stroke={DB_GRID} />
           {horizontal ? (
             <>
@@ -76,6 +85,13 @@ export function StackedBarChart({
           <Tooltip
             cursor={{ fill: '#000', fillOpacity: 0.04 }}
             formatter={ttFmt ? (v: any) => ttFmt(v) : undefined}
+            itemSorter={(item: any) => -(Number(item?.value) || 0)}
+            labelFormatter={showTotals
+              ? (label: any, payload: any) => {
+                  const t = payload?.[0]?.payload?.[TOTAL_KEY]
+                  return t === undefined ? label : `${label} · Total ${ttFmt ? ttFmt(t) : t}`
+                }
+              : undefined}
             contentStyle={{
               borderRadius: 8,
               border: `1px solid ${DB_GRID}`,
@@ -93,7 +109,13 @@ export function StackedBarChart({
               name={seriesLabels?.[s] ?? s}
               fill={cc(colors?.[s] ?? DB_COLORS[i % DB_COLORS.length])}
               radius={i === series.length - 1 ? (horizontal ? [0, 4, 4, 0] : [4, 4, 0, 0]) : 0}
-            />
+            >
+              {showTotals && i === series.length - 1 && (
+                <LabelList dataKey={TOTAL_KEY} position={horizontal ? 'right' : 'top'}
+                           formatter={(v: any) => (valueFormatter ? valueFormatter(v) : v)}
+                           style={{ fontSize: 10, fill: DB_AXIS_TEXT }} />
+              )}
+            </Bar>
           ))}
         </RechartsBarChart>
       </ResponsiveContainer>

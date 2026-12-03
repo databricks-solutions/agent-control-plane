@@ -59,6 +59,9 @@ def _f(v) -> float:
 def get_workspaces_page_data(
     days: int = 30,
     allowed_workspace_ids: Optional[List[str]] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    grain: str = "day",
 ) -> Dict[str, Any]:
     """Return all data the Workspaces page needs in a single DB round-trip.
 
@@ -83,11 +86,18 @@ def get_workspaces_page_data(
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
         return _empty_workspaces_page_data(current_ws)
 
+    from datetime import timedelta
+    from backend.utils.time_window import bucket_sql, resolve_window
+    win = resolve_window(start_date, end_date, days, grain)
+    lo, hi = win.start, win.end
+    prev_lo, prev_hi = lo - timedelta(days=win.days), lo - timedelta(days=1)
+    bucket = bucket_sql("usage_date", win.grain)
+
     restricted = allowed_workspace_ids is not None
     ws = "AND workspace_id = ANY(%s)" if restricted else ""
     ws_u = "AND u.workspace_id = ANY(%s)" if restricted else ""
     ws_only = "WHERE workspace_id = ANY(%s)" if restricted else ""
-    base: tuple = (days, allowed_workspace_ids) if restricted else (days,)
+    base: tuple = (lo, hi, allowed_workspace_ids) if restricted else (lo, hi)
     aid: tuple = (allowed_workspace_ids,) if restricted else ()
 
     with DatabasePool.get_connection() as conn:
@@ -100,17 +110,16 @@ def get_workspaces_page_data(
                    SUM(total_dbus)::NUMERIC(18,2)         AS gateway_dbus,
                    COUNT(DISTINCT endpoint_id)::INT       AS gateway_endpoint_count
             FROM billing_gateway_cost_daily
-            WHERE usage_date >= CURRENT_DATE - %s {ws}
+            WHERE usage_date BETWEEN %s AND %s {ws}
             GROUP BY workspace_id""", base, "workspace gateway cost")
 
         # 2. model spend via Unity Gateway per workspace (prior window, for the trend arrow)
-        prev_base: tuple = (days, days, allowed_workspace_ids) if restricted else (days, days)
+        prev_base: tuple = (prev_lo, prev_hi, allowed_workspace_ids) if restricted else (prev_lo, prev_hi)
         prev_rows = savepoint_query(cur, "sp_ws_prev", f"""
             SELECT workspace_id,
                    SUM(total_cost_usd)::NUMERIC(18,2)     AS prev_gateway_cost
             FROM billing_gateway_cost_daily
-            WHERE usage_date >= CURRENT_DATE - (%s * 2)
-              AND usage_date < CURRENT_DATE - %s {ws}
+            WHERE usage_date BETWEEN %s AND %s {ws}
             GROUP BY workspace_id""", prev_base, "workspace gateway cost (prior window)")
 
         # 3. Gateway requests + tokens per workspace (uag_usage_daily_fact)
@@ -120,7 +129,7 @@ def get_workspaces_page_data(
                    SUM(input_tokens)::BIGINT              AS total_input_tokens,
                    SUM(output_tokens)::BIGINT             AS total_output_tokens
             FROM uag_usage_daily_fact
-            WHERE usage_date >= CURRENT_DATE - %s {ws}
+            WHERE usage_date BETWEEN %s AND %s {ws}
             GROUP BY workspace_id""", base, "workspace gateway tokens")
 
         # 4. Agents per workspace (endpoint-backed agents — not a serving-endpoint count)
@@ -140,7 +149,7 @@ def get_workspaces_page_data(
             f"""SELECT workspace_id,
                        SUM(total_cost_usd)::NUMERIC(18,2)  AS total_all_product_cost
                 FROM billing_product_daily
-                WHERE usage_date >= CURRENT_DATE - %s {ws}
+                WHERE usage_date BETWEEN %s AND %s {ws}
                 GROUP BY workspace_id""",
             base,
         )
@@ -191,19 +200,26 @@ def get_workspaces_page_data(
             reverse=True,
         )
 
-        # 6. Daily model spend via Unity Gateway trend for the top 5 workspaces
+        # 6. Model spend via Unity Gateway per period (by grain) for the top 5 workspaces,
+        #    plus every workspace's total per period, so the chart can stack "all other
+        #    workspaces" and each bar adds up to the full spend.
         top_ws_ids = [s["workspace_id"] for s in summaries[:5] if s.get("workspace_id")]
         trend: List[Dict[str, Any]] = []
         if top_ws_ids:
-            trend = savepoint_query(cur, "sp_ws_trend", """
-                SELECT usage_date::TEXT                  AS day,
+            trend = savepoint_query(cur, "sp_ws_trend", f"""
+                SELECT ({bucket})::TEXT                  AS day,
                        workspace_id,
                        SUM(total_cost_usd)::NUMERIC(18,2) AS cost
                 FROM billing_gateway_cost_daily
-                WHERE usage_date >= CURRENT_DATE - %s
+                WHERE usage_date BETWEEN %s AND %s
                   AND workspace_id = ANY(%s)
-                GROUP BY usage_date, workspace_id
-                ORDER BY usage_date""", (days, top_ws_ids), "workspace cost trend")
+                GROUP BY 1, workspace_id
+                ORDER BY 1""", (lo, hi, top_ws_ids), "workspace cost trend")
+        trend_totals = savepoint_query(cur, "sp_ws_trend_tot", f"""
+            SELECT ({bucket})::TEXT AS day, SUM(total_cost_usd)::NUMERIC(18,2) AS cost
+            FROM billing_gateway_cost_daily
+            WHERE usage_date BETWEEN %s AND %s {ws}
+            GROUP BY 1 ORDER BY 1""", base, "workspace cost trend totals")
 
         # 7. Agent type breakdown per workspace
         cur.execute(
@@ -227,14 +243,14 @@ def get_workspaces_page_data(
                    SUM(u.total_dbus)::NUMERIC(18,2)       AS total_dbus
             FROM billing_gateway_cost_daily u
             JOIN uag_endpoint_service_map m ON m.endpoint_id = u.endpoint_id
-            WHERE u.usage_date >= CURRENT_DATE - %s {ws_u}
+            WHERE u.usage_date BETWEEN %s AND %s {ws_u}
             GROUP BY u.workspace_id, m.service_name
             ORDER BY total_cost DESC
             LIMIT 200""", base, "workspace services cost")
         svc_reqs = savepoint_query(cur, "sp_ws_svc_req", f"""
             SELECT workspace_id, service_name, SUM(request_count)::BIGINT AS requests
             FROM uag_usage_daily_fact
-            WHERE usage_date >= CURRENT_DATE - %s {ws} AND service_name <> ''
+            WHERE usage_date BETWEEN %s AND %s {ws} AND service_name <> ''
             GROUP BY workspace_id, service_name""", base, "workspace services requests")
 
         svc_map: Dict[tuple, Dict[str, Any]] = {}
@@ -262,7 +278,7 @@ def get_workspaces_page_data(
                       billing_origin_product,
                       SUM(total_cost_usd)::NUMERIC(18,2) AS total_cost
                FROM billing_product_daily
-               WHERE usage_date >= CURRENT_DATE - %s {ws}
+               WHERE usage_date BETWEEN %s AND %s {ws}
                GROUP BY workspace_id, billing_origin_product
                ORDER BY total_cost DESC""",
             base,
@@ -305,6 +321,8 @@ def get_workspaces_page_data(
         },
         "workspace_summaries": summaries,
         "cost_trend": trend,
+        "cost_trend_totals": trend_totals,
+        "window": win.as_dict(),
         "agent_type_breakdown": type_breakdown,
         "top_services": top_services,
         "products_by_workspace": products_by_ws,
@@ -318,6 +336,7 @@ _MAX_TREND_WORKSPACES = 20
 
 def get_workspace_cost_trend(
     days: int, workspace_ids: List[str], allowed_workspace_ids: Optional[List[str]] = None,
+    start_date: Optional[str] = None, end_date: Optional[str] = None, grain: str = "day",
 ) -> List[Dict[str, Any]]:
     """Daily model spend via Unity Gateway for the workspaces the user picked to plot,
     kept to their access scope. Same row shape as the page's ``cost_trend``."""
@@ -327,16 +346,18 @@ def get_workspace_cost_trend(
     if not chosen:
         return []
     try:
+        from backend.utils.time_window import bucket_sql, resolve_window
+        win = resolve_window(start_date, end_date, days, grain)
         return execute_query(
-            """SELECT usage_date::TEXT                  AS day,
+            f"""SELECT ({bucket_sql("usage_date", win.grain)})::TEXT AS day,
                       workspace_id,
                       SUM(total_cost_usd)::NUMERIC(18,2) AS cost
                FROM billing_gateway_cost_daily
-               WHERE usage_date >= CURRENT_DATE - %s
+               WHERE usage_date BETWEEN %s AND %s
                  AND workspace_id = ANY(%s)
-               GROUP BY usage_date, workspace_id
-               ORDER BY usage_date""",
-            (days, chosen),
+               GROUP BY 1, workspace_id
+               ORDER BY 1""",
+            (win.start, win.end, chosen),
         )
     except Exception as exc:
         logger.warning("workspace cost trend unavailable: %s", exc)

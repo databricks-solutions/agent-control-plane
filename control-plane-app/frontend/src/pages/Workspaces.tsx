@@ -22,6 +22,8 @@ import {
 } from '@/api/hooks'
 import { RefreshButton } from '@/components/RefreshButton'
 import { WorkspaceTrendChart } from '@/components/WorkspaceTrendChart'
+import { TimeRangePicker } from '@/components/TimeRangePicker'
+import { useTimeRange, type Grain } from '@/lib/timeRange'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { KpiCard } from '@/components/KpiCard'
@@ -89,13 +91,13 @@ function costDelta(current: number, prev: number): { pct: number; dir: 'up' | 'd
   return { pct: Math.round(pct * 10) / 10, dir: pct > 1 ? 'up' : pct < -1 ? 'down' : 'stable' }
 }
 
+const GRAIN_TITLE: Record<Grain, string> = { day: 'Daily', week: 'Weekly', month: 'Monthly' }
+
 /* ── tabs ─────────────────────────────────────────────────────── */
 
 const TABS = [
   { key: 'overview', label: 'Overview', icon: LayoutDashboard },
   { key: 'costs', label: 'Cost Breakdown', icon: DollarSign },
-  { key: 'agents', label: 'Agent Inventory', icon: Bot },
-  { key: 'services', label: 'Top Gateway Services', icon: Server },
   { key: 'shared', label: 'Shared workspace', icon: Share2 },
 ] as const
 
@@ -104,7 +106,8 @@ type TabKey = (typeof TABS)[number]['key']
 /* ── main page ───────────────────────────────────────────────── */
 
 export default function WorkspacesPage() {
-  const [days, setDays] = useState(30)
+  const time = useTimeRange('workspaces', { preset: 'last28', grain: 'day' })
+  const range = { start: time.range.start, end: time.range.end, grain: time.range.grain }
   const [tab, setTab] = useState<TabKey>('overview')
   const [selectedWs, setSelectedWs] = useState<string | null>(null)
   const { data: wsDir } = useWorkspaceDirectory()
@@ -117,9 +120,9 @@ export default function WorkspacesPage() {
   const { sort: wsSort, toggle: wsToggle } = useSort('gateway_cost', 'desc')
 
   const queryClient = useQueryClient()
-  const { data: pageData, isLoading } = useWorkspacesPageData(days)
+  const { data: pageData, isLoading } = useWorkspacesPageData(range)
   const [trendWs, setTrendWs] = useState<string[]>([])
-  const { data: pickedTrend } = useWorkspaceCostTrend(days, trendWs)
+  const { data: pickedTrend } = useWorkspaceCostTrend(range, trendWs)
   const { data: billingCacheStatus } = useBillingCacheStatus()
   const isFetchingWorkspaces = useIsFetching({ queryKey: ['workspaces'] }) > 0
 
@@ -234,17 +237,8 @@ export default function WorkspacesPage() {
             lastSynced={billingLastRefreshed}
             title="Reloads workspace data (the billing cache is refreshed by the discovery workflow)"
           />
-          <select
-            value={days}
-            onChange={(e) => setDays(Number(e.target.value))}
-            className="border rounded-lg px-3 py-2 text-sm dark:bg-gray-700 dark:border-gray-600 dark:text-gray-200"
-          >
-            {[7, 14, 30, 60, 90].map((d) => (
-              <option key={d} value={d}>
-                Last {d} days
-              </option>
-            ))}
-          </select>
+          <TimeRangePicker state={time.state} onChange={time.setState} range={time.range}
+            historyNote="Billing is kept for 12 months; requests and tokens cover the days the gateway usage tables hold." />
         </div>
       </div>
 
@@ -295,7 +289,9 @@ export default function WorkspacesPage() {
         <div className="space-y-6">
           {/* Cost trend per workspace — pick which workspaces to plot (default: top 5) */}
           <WorkspaceTrendChart
-            title="Daily Model Spend via Unity Gateway by Workspace"
+            title={`${GRAIN_TITLE[range.grain]} Model Spend via Unity Gateway by Workspace`}
+            totals={(pageData?.cost_trend_totals ?? []).map((t) => ({ date: String(t.day), cost: Number(t.cost || 0) }))}
+            grain={range.grain}
             points={trendPoints}
             candidates={trendCandidates}
             selected={trendWs}
@@ -402,8 +398,6 @@ export default function WorkspacesPage() {
       )}
 
       {tab === 'costs' && <CostBreakdownTab data={pageData} />}
-      {tab === 'agents' && <AgentInventoryTab data={pageData} />}
-      {tab === 'services' && <TopServicesTab data={pageData} />}
       {tab === 'shared' && (
         <SharedWorkspaceTab currentWsId={pageData?.current_workspace_id ?? null} />
       )}
@@ -920,260 +914,6 @@ function CostBreakdownTab({ data }: { data: WorkspacePageData | undefined }) {
           <TablePagination
             page={page}
             totalItems={sortedCosts.length}
-            pageSize={pageSize}
-            onPageChange={setPage}
-            onPageSizeChange={setPageSize}
-          />
-        </CardContent>
-      </Card>
-    </div>
-  )
-}
-
-/* ── Agent Inventory Tab ─────────────────────────────────────── */
-
-function AgentInventoryTab({ data }: { data: WorkspacePageData | undefined }) {
-  const { data: wsDir } = useWorkspaceDirectory()
-  const [agentSearch, setAgentSearch] = useState('')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const { sort: agentInvSort, toggle: agentInvToggle } = useSort('name', 'asc')
-
-  const agents = useMemo(() => {
-    if (!data?.all_agents) return []
-    let list = data.all_agents
-    if (agentSearch) {
-      const q = agentSearch.toLowerCase()
-      list = list.filter(
-        (a) =>
-          a.name.toLowerCase().includes(q) ||
-          a.type.toLowerCase().includes(q) ||
-          a.workspace_id.toLowerCase().includes(q),
-      )
-    }
-    return list
-  }, [data?.all_agents, agentSearch])
-
-  const agentInvAccessor = useCallback((row: { workspace_id?: string; name?: string; type?: string; endpoint_name?: string; model_name?: string; source?: string }, key: string) => {
-    switch (key) {
-      case 'workspace': return (row.workspace_id || '').toLowerCase()
-      case 'name': return (row.name || '').toLowerCase()
-      case 'type': return (row.type || '').toLowerCase()
-      case 'endpoint': return (row.endpoint_name || '').toLowerCase()
-      case 'model': return (row.model_name || '').toLowerCase()
-      case 'source': return (row.source || '').toLowerCase()
-      default: return null
-    }
-  }, [])
-  const sortedAgentsInv = useMemo(() => sortRows(agents, agentInvSort, agentInvAccessor), [agents, agentInvSort, agentInvAccessor])
-
-  const pagedAgents = sortedAgentsInv.slice(page * pageSize, (page + 1) * pageSize)
-
-  // Type summary
-  const typeSummary = useMemo(() => {
-    if (!data?.agent_type_breakdown) return []
-    const map: Record<string, number> = {}
-    for (const r of data.agent_type_breakdown) {
-      map[r.agent_type] = (map[r.agent_type] || 0) + r.count
-    }
-    return Object.entries(map)
-      .map(([type, count]) => ({ type, count }))
-      .sort((a, b) => b.count - a.count)
-  }, [data?.agent_type_breakdown])
-
-  if (!data) return null
-
-  return (
-    <div className="space-y-6">
-      {/* Summary bar */}
-      <div className="flex flex-wrap gap-2">
-        {typeSummary.map(({ type, count }) => (
-          <Badge key={type} variant="default" className="text-sm px-3 py-1">
-            {type.replace(/_/g, ' ')} · {count}
-          </Badge>
-        ))}
-      </div>
-
-      {/* Agent type chart */}
-      {typeSummary.length > 0 && (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-sm font-medium dark:text-gray-300">Agents by Type (All Workspaces)</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <BarChart
-              data={typeSummary.map((t) => ({ name: t.type.replace(/_/g, ' '), count: t.count }))}
-              dataKey="count"
-              nameKey="name"
-              multiColor
-              height={220}
-            />
-          </CardContent>
-        </Card>
-      )}
-
-      {/* Agent table */}
-      <Card>
-        <CardHeader className="flex flex-row items-center justify-between">
-          <CardTitle className="text-sm font-medium dark:text-gray-300">All Agents ({agents.length})</CardTitle>
-          <div className="relative w-64">
-            <Search className="absolute left-3 top-1/2 -translate-y-1/2 w-4 h-4 text-gray-400" />
-            <input
-              type="text"
-              value={agentSearch}
-              onChange={(e) => { setAgentSearch(e.target.value); setPage(0) }}
-              placeholder="Search agents…"
-              className="w-full pl-9 pr-3 py-1.5 text-sm border rounded-lg dark:bg-gray-700 dark:border-gray-600 dark:text-gray-200"
-            />
-          </div>
-        </CardHeader>
-        <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b dark:border-gray-700">
-                  <SortableHeader label="Workspace" sortKey="workspace" current={agentInvSort} onToggle={agentInvToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  <SortableHeader label="Name" sortKey="name" current={agentInvSort} onToggle={agentInvToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  <SortableHeader label="Type" sortKey="type" current={agentInvSort} onToggle={agentInvToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  <SortableHeader label="Endpoint" sortKey="endpoint" current={agentInvSort} onToggle={agentInvToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  <SortableHeader label="Model" sortKey="model" current={agentInvSort} onToggle={agentInvToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  <SortableHeader label="Source" sortKey="source" current={agentInvSort} onToggle={agentInvToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                </tr>
-              </thead>
-              <tbody>
-                {pagedAgents.map((a, i) => (
-                  <tr key={i} className="border-b dark:border-gray-700/50 hover:bg-gray-50 dark:hover:bg-gray-800/40">
-                    <td className="py-2 px-3 font-mono text-xs dark:text-gray-400">{shortWs(a.workspace_id, wsDir)}</td>
-                    <td className="py-2 px-3 font-medium dark:text-gray-200">{a.name}</td>
-                    <td className="py-2 px-3">
-                      <Badge variant="default" className="text-xs">{a.type?.replace(/_/g, ' ')}</Badge>
-                    </td>
-                    <td className="py-2 px-3 font-mono text-xs text-gray-500 dark:text-gray-400">{a.endpoint_name || '—'}</td>
-                    <td className="py-2 px-3 font-mono text-xs text-gray-500 dark:text-gray-400">{a.model_name || '—'}</td>
-                    <td className="py-2 px-3">
-                      <Badge variant={a.source === 'api' ? 'success' : 'default'} className="text-xs">{a.source}</Badge>
-                    </td>
-                  </tr>
-                ))}
-                {sortedAgentsInv.length === 0 && (
-                  <tr>
-                    <td colSpan={6} className="py-8 text-center text-gray-400">
-                      {agentSearch ? 'No agents match your search' : 'No agents found'}
-                    </td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-          <TablePagination
-            page={page}
-            totalItems={sortedAgentsInv.length}
-            pageSize={pageSize}
-            onPageChange={setPage}
-            onPageSizeChange={setPageSize}
-          />
-        </CardContent>
-      </Card>
-    </div>
-  )
-}
-
-/* ── Top Unity Gateway Services Tab ──────────────────────────── */
-
-function TopServicesTab({ data }: { data: WorkspacePageData | undefined }) {
-  const { data: wsDir } = useWorkspaceDirectory()
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const { sort: svcSort, toggle: svcToggle } = useSort('cost', 'desc')
-
-  const topServices = useMemo(() => data?.top_services ?? [], [data?.top_services])
-  const svcAccessor = useCallback((row: { workspace_id?: string; service_name?: string; total_cost?: number; total_dbus?: number; requests?: number }, key: string) => {
-    switch (key) {
-      case 'workspace': return (row.workspace_id || '').toLowerCase()
-      case 'service': return (row.service_name || '').toLowerCase()
-      case 'cost': return Number(row.total_cost || 0)
-      case 'dbus': return Number(row.total_dbus || 0)
-      case 'requests': return Number(row.requests || 0)
-      default: return null
-    }
-  }, [])
-  const sortedServices = useMemo(() => sortRows(topServices, svcSort, svcAccessor), [topServices, svcSort, svcAccessor])
-  const pagedServices = sortedServices.slice(page * pageSize, (page + 1) * pageSize)
-
-  // Chart: cost per service summed across workspaces (top 10)
-  const chartData = useMemo(() => {
-    const totals = new Map<string, number>()
-    for (const r of topServices) {
-      totals.set(r.service_name, (totals.get(r.service_name) || 0) + Number(r.total_cost || 0))
-    }
-    return Array.from(totals.entries())
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 10)
-      .map(([name, cost]) => ({
-        name: name.length > 30 ? name.slice(0, 27) + '…' : name,
-        cost: Math.round(cost * 100) / 100,
-      }))
-  }, [topServices])
-
-  if (!data) return null
-
-  return (
-    <div className="space-y-6">
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-sm font-medium dark:text-gray-300">
-            Top 10 Unity Gateway services by model spend (all workspaces)
-          </CardTitle>
-          <p className="text-[11px] text-gray-400 dark:text-gray-500">
-            Cost is list-price $ attributed to a service through its gateway endpoints. Requests come from the gateway usage fact (last 30 days).
-          </p>
-        </CardHeader>
-        <CardContent>
-          {chartData.length > 0 ? (
-            <BarChart data={chartData} dataKey="cost" nameKey="name" multiColor height={300} />
-          ) : (
-            <p className="text-gray-400 text-sm">No Unity Gateway service cost data</p>
-          )}
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-sm font-medium dark:text-gray-300">Service Details</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b dark:border-gray-700">
-                  <SortableHeader label="Workspace" sortKey="workspace" current={svcSort} onToggle={svcToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  <SortableHeader label="Service" sortKey="service" current={svcSort} onToggle={svcToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  <SortableHeader label="Requests" sortKey="requests" current={svcSort} onToggle={svcToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  <SortableHeader label="Cost" sortKey="cost" current={svcSort} onToggle={svcToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  <SortableHeader label="DBUs" sortKey="dbus" current={svcSort} onToggle={svcToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                </tr>
-              </thead>
-              <tbody>
-                {pagedServices.map((sv, i) => (
-                  <tr key={`${sv.workspace_id}-${sv.service_name}-${i}`} className="border-b dark:border-gray-700/50 hover:bg-gray-50 dark:hover:bg-gray-800/40">
-                    <td className="py-2 px-3 font-mono text-xs dark:text-gray-400">{shortWs(sv.workspace_id, wsDir)}</td>
-                    <td className="py-2 px-3 font-mono text-xs font-medium dark:text-gray-200">{sv.service_name}</td>
-                    <td className="py-2 px-3 text-right dark:text-gray-300">{fmtNumber(Number(sv.requests || 0))}</td>
-                    <td className="py-2 px-3 text-right dark:text-gray-300">{fmtCost(Number(sv.total_cost))}</td>
-                    <td className="py-2 px-3 text-right dark:text-gray-300">{fmtNumber(Number(sv.total_dbus))}</td>
-                  </tr>
-                ))}
-                {sortedServices.length === 0 && (
-                  <tr>
-                    <td colSpan={5} className="py-8 text-center text-gray-400">No Unity Gateway service data</td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-          <TablePagination
-            page={page}
-            totalItems={sortedServices.length}
             pageSize={pageSize}
             onPageChange={setPage}
             onPageSizeChange={setPageSize}
