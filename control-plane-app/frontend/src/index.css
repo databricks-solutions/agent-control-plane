@@ -79,3 +79,13 @@ body {
   --tooltip-bg: #1B3139;
   --tooltip-text: #EEEDE9;
 }
+
+/* Recharts draws axis and tick lines in #666 by default; keep them on the brand greys. */
+.recharts-cartesian-axis-line,
+.recharts-cartesian-axis-tick-line {
+  stroke: #DCE0E2;
+}
+.dark .recharts-cartesian-axis-line,
+.dark .recharts-cartesian-axis-tick-line {
+  stroke: #303F47;
+}
