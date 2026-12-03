@@ -795,8 +795,9 @@ _RATE_CTE = f"""
         FROM {_U} AND endpoint_id IS NOT NULL
         GROUP BY 1
     ),
+    -- DOUBLE: DECIMAL ÷ BIGINT keeps 6 decimal places, which rounds every $/token to 0 or 1e-6.
     rate AS (
-        SELECT b.endpoint_id, b.cost, b.cost / NULLIF(t.tokens, 0) AS usd_per_token
+        SELECT b.endpoint_id, b.cost, CAST(b.cost AS DOUBLE) / NULLIF(t.tokens, 0) AS usd_per_token
         FROM bill b JOIN toks t ON b.endpoint_id = t.endpoint_id
     )"""
 
@@ -1157,7 +1158,7 @@ _SR_RATE_CTE = f"""
         GROUP BY 1
     ),
     mrate AS (
-        SELECT b.model, b.cost / NULLIF(t.tokens, 0) AS usd_per_token
+        SELECT b.model, CAST(b.cost AS DOUBLE) / NULLIF(t.tokens, 0) AS usd_per_token
         FROM mbill b JOIN mtoks t ON b.model = t.model
     ),""" if BILLING_READABLE else """
     mrate AS (SELECT CAST(NULL AS STRING) AS model, CAST(NULL AS DOUBLE) AS usd_per_token WHERE 1 = 0),"""

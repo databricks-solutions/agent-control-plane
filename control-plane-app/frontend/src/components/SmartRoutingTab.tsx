@@ -52,7 +52,7 @@ export function SmartRoutingTab() {
   const k = data?.kpis ?? {}
 
   const weekly = useMemo(() => (data?.weekly ?? []).map((w) => ({
-    timestamp: w.week, value: w.baseline_spend_usd, routed: w.routed_spend_usd,
+    timestamp: w.week, value: w.routed_spend_usd, baseline: w.baseline_spend_usd,
   })), [data])
   const daily = useMemo(() => (data?.daily ?? []).map((d) => ({
     timestamp: d.usage_date, value: d.routed_sessions, routed_users: d.routed_users,
@@ -149,7 +149,7 @@ export function SmartRoutingTab() {
           </CardHeader>
           <CardContent>
             {weekly.length ? (
-              <LineChart data={weekly} name="Baseline" color={DB_CHART.secondary} series={{ routed: 'Actual (routed)' }}
+              <LineChart data={weekly} name="Actual (routed)" color={DB_CHART.primary} series={{ baseline: 'Baseline' }}
                 height={240} valueFormatter={(v) => fmtUsd(Number(v))} />
             ) : <div className="py-10 text-center text-xs text-gray-400">No priced routed traffic in this window.</div>}
           </CardContent>

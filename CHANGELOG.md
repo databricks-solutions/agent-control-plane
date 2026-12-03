@@ -94,6 +94,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   activity card on Tools (it lives on Unity Gateway › Usage).
 
 ### Fixed
+- **Estimated model spend was rounded to $0 or $1 per million tokens.** The per-endpoint
+  $/token behind Usage Explorer spend, the model-creator card and coding-session spend
+  was computed in DECIMAL with six decimal places, so e.g. Claude Opus 5.5 came out at
+  $1 / 1M tokens instead of ≈ $0.62, and cheap models at $0. Rates are now DOUBLE.
 - Picking a service principal in a principal search now fills in its application
   id, which grants and permission lists require, instead of its display name.
 - The Lakebase Instances table showed "—" for every name (it read `name`; the
