@@ -3,7 +3,8 @@ import { ChevronDown, ChevronRight, Search, UserRound } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { TablePagination } from '@/components/TablePagination'
 import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
-import { useUserSpend, useUserSpendDetail, type UserSpendMixRow, type UserSpendRow } from '@/api/hooks'
+import { useUserSpend, useUserSpendDetail, useWorkspaceDirectory, type UserSpendMixRow, type UserSpendRow } from '@/api/hooks'
+import { workspaceOption } from '@/components/WorkspaceSelect'
 import { MODEL_CREATOR_COLORS } from '@/lib/modelCreator'
 import { BRAND } from '@/lib/brand'
 import { useChartColor } from '@/lib/useChartColor'
@@ -22,7 +23,7 @@ const fmtPct = (v: number | null | undefined, d = 1) => (v === null || v === und
 /** A service principal shows up as its application id (a UUID). */
 const isSp = (r: string) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(r)
 
-function MixList({ title, rows, color }: { title: string; rows: UserSpendMixRow[]; color: (r: UserSpendMixRow) => string }) {
+function MixList({ title, rows, color, label, mono = true }: { title: string; rows: UserSpendMixRow[]; color: (r: UserSpendMixRow) => string; label?: (r: UserSpendMixRow) => string; mono?: boolean }) {
   const max = Math.max(1e-9, ...rows.map((r) => r.est_spend_usd))
   const total = rows.reduce((s, r) => s + r.est_spend_usd, 0)
   return (
@@ -33,7 +34,7 @@ function MixList({ title, rows, color }: { title: string; rows: UserSpendMixRow[
           {rows.slice(0, 8).map((r) => (
             <li key={r.name} className="grid grid-cols-[minmax(0,1fr)_5rem_4rem] items-center gap-2 text-xs">
               <div className="min-w-0">
-                <div className="truncate font-mono" title={r.name}>{r.name}</div>
+                <div className={`truncate ${mono ? 'font-mono' : ''}`} title={r.name}>{label ? label(r) : r.name}</div>
                 <div className="h-1.5 mt-0.5 rounded-sm bg-gray-100 dark:bg-gray-700/60 overflow-hidden">
                   <div className="h-full rounded-sm" style={{ width: `${(r.est_spend_usd / max) * 100}%`, backgroundColor: color(r) }} />
                 </div>
@@ -51,13 +52,15 @@ function MixList({ title, rows, color }: { title: string; rows: UserSpendMixRow[
 function UserDetail({ requester, workspaceIds }: { requester: string; workspaceIds: string[] }) {
   const { data, isLoading } = useUserSpendDetail(requester, workspaceIds)
   const cc = useChartColor()
+  const { data: wsDir } = useWorkspaceDirectory()
   if (isLoading) return <div className="py-4 text-xs text-gray-400">Loading…</div>
   if (!data) return null
   return (
     <div className="grid grid-cols-1 md:grid-cols-3 gap-6 py-3">
       <MixList title="Models" rows={data.models} color={(r) => cc(MODEL_CREATOR_COLORS[r.creator || ''] ?? BRAND.navy400)} />
       <MixList title="Services" rows={data.services} color={() => cc(BRAND.navy800)} />
-      <MixList title="Workspaces" rows={data.workspaces} color={() => BRAND.blue600} />
+      <MixList title="Workspaces" rows={data.workspaces} color={() => BRAND.blue600} mono={false}
+        label={(r) => workspaceOption(r.name, wsDir).label} />
     </div>
   )
 }
@@ -140,6 +143,7 @@ export function UserSpendCard({ workspaceIds }: { workspaceIds: string[] }) {
                 <SortableHeader label="Avg / day" sortKey="avg_daily_usd" current={sort} onToggle={toggle} align="right" />
                 <SortableHeader label="Cache hit" sortKey="cache_hit_rate" current={sort} onToggle={toggle} align="right" />
                 <SortableHeader label="Long-context $" sortKey="long_ctx_spend_usd" current={sort} onToggle={toggle} align="right" />
+                <th className="w-4" />
                 <SortableHeader label="Top model" sortKey="top_model" current={sort} onToggle={toggle} />
               </tr>
             </thead>
@@ -166,12 +170,13 @@ export function UserSpendCard({ workspaceIds }: { workspaceIds: string[] }) {
                       <td className="py-1.5 px-2 text-right tabular-nums">{fmtUsd(u.avg_daily_usd)}</td>
                       <td className="py-1.5 px-2 text-right tabular-nums">{fmtPct(u.cache_hit_rate)}</td>
                       <td className="py-1.5 px-2 text-right tabular-nums" title={u.long_ctx_requests ? `${u.long_ctx_requests.toLocaleString()} requests over 400k input tokens` : undefined}>{u.long_ctx_spend_usd ? fmtUsd(u.long_ctx_spend_usd) : '—'}</td>
+                      <td />
                       <td className="py-1.5 px-2 font-mono text-xs text-gray-500 dark:text-gray-400 truncate max-w-[200px]" title={u.top_service ? `top service: ${u.top_service}` : undefined}>{u.top_model || '—'}</td>
                     </tr>
                     {expanded && (
                       <tr className="border-b border-gray-100 dark:border-gray-700/50 bg-gray-50/60 dark:bg-gray-800/30">
                         <td />
-                        <td colSpan={9} className="px-2"><UserDetail requester={u.requester} workspaceIds={workspaceIds} /></td>
+                        <td colSpan={10} className="px-2"><UserDetail requester={u.requester} workspaceIds={workspaceIds} /></td>
                       </tr>
                     )}
                   </Fragment>
