@@ -6,6 +6,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { LazyChart } from '@/components/charts/LazyChart'
 import { WorkspaceSelect, workspaceOption, type WorkspaceDirMeta } from '@/components/WorkspaceSelect'
 import { DB_AXIS_TEXT, DB_COLORS, DB_GRID } from '@/lib/brand'
+import { useChartColor } from '@/lib/useChartColor'
 
 /** One point: a workspace's cost on a day. */
 export interface WorkspaceDailyPoint { date: string; workspace_id: string; cost: number }
@@ -34,6 +35,7 @@ export function WorkspaceTrendChart({
   height?: number
   emptyText?: string
 }) {
+  const cc = useChartColor()
   const { data, workspaces } = useMemo(() => {
     const byDate: Record<string, Record<string, number | string>> = {}
     const ids: string[] = []
@@ -90,7 +92,7 @@ export function WorkspaceTrendChart({
                 <Tooltip formatter={(v: number) => `$${Number(v).toFixed(2)}`} />
                 <Legend wrapperStyle={{ fontSize: 12 }} />
                 {workspaces.map((ws, i) => (
-                  <Line key={ws} type="monotone" dataKey={ws} stroke={DB_COLORS[i % DB_COLORS.length]}
+                  <Line key={ws} type="monotone" dataKey={ws} stroke={cc(DB_COLORS[i % DB_COLORS.length])}
                         strokeWidth={2} dot={false} name={workspaceOption(ws, wsDir).label} connectNulls />
                 ))}
               </LineChart>

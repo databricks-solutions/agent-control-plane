@@ -8,6 +8,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Governance › Cost Overview covers every AI product.** Daily AI spend stacked by
+  product (Model Serving, Vector Search, Lakebase, Genie, AI Functions, Agent Bricks,
+  Supervisor Agent, Agent Evaluation, AI Runtime, Unity Gateway inference tables) and
+  the top users by AI spend, stacked by product. Billing names a person per product
+  as the caller, the run-as identity or the resource owner; the table shows which
+  ("Mixed" when it varies by product), and spend with no person is shown as
+  unattributed. By Gateway Service now opens with model spend by creator and shows
+  top users × service as a stacked bar. The Token Usage and All Products tabs are gone.
+- **Databricks brand colours throughout.** Charts, badges and Tailwind utility
+  colours are mapped onto the brand palette (primary first, extended where a chart
+  needs more series). In dark mode, Navy series switch to a light Navy so they stay
+  visible.
+- **Model creator** — Unity Gateway usage is now grouped by who made the model
+  (Anthropic, OpenAI, Google, xAI, open source, other), classified from the destination
+  model's name since the usage table's `provider` is the host. Usage Explorer gets a
+  "Model Creator" breakdown and a daily requests / tokens / estimated-spend chart with
+  each creator's share; Governance › By Gateway Service shows model spend by creator
+  (estimated from tokens × each endpoint's $/token, as billing is per endpoint).
 - **Access panels — manage who can use an object, as yourself.** Unity Gateway
   services (model, MCP, model-provider), UC functions, Vector Search indexes and
   endpoints, Lakebase, Genie spaces and apps now show their grants, and you can

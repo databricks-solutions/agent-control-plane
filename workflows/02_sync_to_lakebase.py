@@ -2140,7 +2140,9 @@ def _mirror(delta_table: str, pg_table: str, ddl: str, cols: list) -> int:
             cur.execute(ddl)
         uag_conn.commit()
         src = spark.read.table(delta_table).collect()
-        values = [tuple(getattr(r, c) for c in cols) + (now,) for r in src]
+        # getattr default: a Delta table still on an older schema (a newly added column
+        # not written yet) syncs with NULLs instead of failing and freezing the copy.
+        values = [tuple(getattr(r, c, None) for c in cols) + (now,) for r in src]
         with uag_conn.cursor() as cur:
             cur.execute(f"TRUNCATE TABLE {pg_table}")
             if values:
@@ -2238,14 +2240,19 @@ uag_endpoint_map_count = _mirror(
 # ── Usage-dashboard parity tables (workflow 11) ──────────────────────────────
 _TS = "discovered_at TIMESTAMP WITH TIME ZONE, last_synced TIMESTAMP WITH TIME ZONE DEFAULT NOW()"
 _PARITY = [
+    # model_creator / est_spend_usd were added later: CREATE TABLE IF NOT EXISTS won't add
+    # columns to an existing table, so ALTER them in (idempotent) before the insert.
     ("uag_usage_daily_fact", f"""CREATE TABLE IF NOT EXISTS uag_usage_daily_fact (
         usage_date DATE NOT NULL, workspace_id TEXT, service_type TEXT, service_name TEXT,
         destination_model TEXT, requester_type TEXT, source TEXT, api_type TEXT, auth_mode TEXT,
-        request_count BIGINT DEFAULT 0, error_count BIGINT DEFAULT 0, throttled_count BIGINT DEFAULT 0,
-        input_tokens BIGINT DEFAULT 0, output_tokens BIGINT DEFAULT 0, cached_tokens BIGINT DEFAULT 0, {_TS})""",
+        model_creator TEXT, request_count BIGINT DEFAULT 0, error_count BIGINT DEFAULT 0, throttled_count BIGINT DEFAULT 0,
+        input_tokens BIGINT DEFAULT 0, output_tokens BIGINT DEFAULT 0, cached_tokens BIGINT DEFAULT 0,
+        est_spend_usd NUMERIC(18,4) DEFAULT 0, {_TS});
+        ALTER TABLE uag_usage_daily_fact ADD COLUMN IF NOT EXISTS model_creator TEXT;
+        ALTER TABLE uag_usage_daily_fact ADD COLUMN IF NOT EXISTS est_spend_usd NUMERIC(18,4) DEFAULT 0""",
      ["usage_date", "workspace_id", "service_type", "service_name", "destination_model", "requester_type", "source",
-      "api_type", "auth_mode", "request_count", "error_count", "throttled_count", "input_tokens", "output_tokens",
-      "cached_tokens", "discovered_at"]),
+      "api_type", "auth_mode", "model_creator", "request_count", "error_count", "throttled_count", "input_tokens",
+      "output_tokens", "cached_tokens", "est_spend_usd", "discovered_at"]),
     ("uag_service_tags", f"""CREATE TABLE IF NOT EXISTS uag_service_tags (
         service_name TEXT NOT NULL, tag_key TEXT NOT NULL, tag_value TEXT, {_TS})""",
      ["service_name", "tag_key", "tag_value", "discovered_at"]),
@@ -2331,6 +2338,23 @@ gw_cost_daily_count = _mirror(
         PRIMARY KEY (usage_date, workspace_id, endpoint_id, sku_name, run_by))""",
     ["usage_date", "workspace_id", "endpoint_id", "sku_name", "run_by", "total_dbus", "total_cost_usd",
      "discovered_at"],
+)
+
+# AI-product spend per user, 7 / 30 / 90-day windows (Governance › Cost Overview) — workflow 09.
+ai_user_cost_count = _mirror(
+    f"{CATALOG}.{SCHEMA}.billing_ai_user_cost", "billing_ai_user_cost",
+    """CREATE TABLE IF NOT EXISTS billing_ai_user_cost (
+        window_days    INT           NOT NULL,
+        workspace_id   TEXT          NOT NULL,
+        product        TEXT          NOT NULL,
+        principal      TEXT          NOT NULL DEFAULT '',
+        basis          TEXT          NOT NULL DEFAULT 'none',
+        total_dbus     NUMERIC(18,4) NOT NULL DEFAULT 0,
+        total_cost_usd NUMERIC(18,4) NOT NULL DEFAULT 0,
+        discovered_at  TIMESTAMP WITH TIME ZONE,
+        last_synced    TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        PRIMARY KEY (window_days, workspace_id, product, principal, basis))""",
+    ["window_days", "workspace_id", "product", "principal", "basis", "total_dbus", "total_cost_usd", "discovered_at"],
 )
 
 # Legacy (v1) traffic the gateway did NOT log, last 30d — migration-readiness panel

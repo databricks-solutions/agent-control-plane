@@ -6,6 +6,10 @@ import {
   type ExternalModelSpendRow,
   useUnitEconomics,
   useTagSpend,
+  useUsageExplorer,
+  type AiUserRow,
+  type AiUsersSummary,
+  type UserServiceCostRow,
   type UnitEconomicsRow,
   type TagSpendRow,
 } from '@/api/hooks'
@@ -16,11 +20,13 @@ import { Badge } from '@/components/ui/badge'
 import { KpiCard } from '@/components/KpiCard'
 import { TablePagination } from '@/components/TablePagination'
 import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
-import { LineChart } from '@/components/charts/LineChart'
 import { BarChart } from '@/components/charts/BarChart'
-import { PieChart } from '@/components/charts/PieChart'
 import { DB_CHART } from '@/lib/brand'
-import { LayoutDashboard, Zap, Layers, Users, Boxes, Tag } from 'lucide-react'
+import { ModelCreatorCard } from '@/components/ModelCreatorCard'
+import { StackedBarChart } from '@/components/charts/StackedBarChart'
+import { useChartColor } from '@/lib/useChartColor'
+import { AI_PRODUCT_COLOR, AI_PRODUCT_LABEL, ATTRIBUTION_LABEL, sortAiProducts } from '@/lib/aiProducts'
+import { LayoutDashboard, Layers, Users, Boxes, Tag } from 'lucide-react'
 
 /* ── helpers ──────────────────────────────────────────────────── */
 
@@ -39,6 +45,8 @@ function prettySku(sku: string): string {
 }
 
 function fmtCost(v: number): string {
+  if (!v) return '$0'
+  if (v >= 1_000_000) return `$${(v / 1_000_000).toFixed(2)}M`
   if (v >= 1000) return `$${(v / 1000).toFixed(1)}k`
   if (v >= 1) return `$${v.toFixed(2)}`
   return `$${v.toFixed(4)}`
@@ -56,8 +64,6 @@ function fmtNumber(v: number): string {
 const TABS = [
   { key: 'overview', label: 'Cost Overview', icon: LayoutDashboard },
   { key: 'services', label: 'By Gateway Service', icon: Boxes },
-  { key: 'tokens', label: 'Token Usage', icon: Zap },
-  { key: 'products', label: 'All Products', icon: Layers },
 ] as const
 
 type TabKey = (typeof TABS)[number]['key']
@@ -135,7 +141,7 @@ export default function GovernancePage() {
         <div>
           <h2 className="text-2xl font-bold text-gray-900 dark:text-gray-100">Governance</h2>
           <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-            Model spend and token usage for traffic routed through Unity Gateway. Unity Gateway itself only bills inference-table and trace ingestion; the spend here is the models it routes to.
+            Spend across every AI product, who drives it, and model spend through Unity Gateway by service and model creator. Unity Gateway itself only bills inference-table and trace ingestion; model spend is the cost of the models it routes to.
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -191,9 +197,7 @@ export default function GovernancePage() {
 
       {/* Tab content — all data from pageData, zero extra fetches */}
       {tab === 'overview' && <OverviewTab data={pageData} loading={isLoading} />}
-      {tab === 'services' && <ServiceCostTab data={pageData} />}
-      {tab === 'tokens' && <TokenUsageTab data={pageData} />}
-      {tab === 'products' && <AllProductsTab data={pageData} />}
+      {tab === 'services' && <ServiceCostTab data={pageData} workspaceIds={workspaceIds} />}
     </div>
   )
 }
@@ -201,307 +205,231 @@ export default function GovernancePage() {
 /* ── Overview Tab ─────────────────────────────────────────────── */
 
 function OverviewTab({ data, loading }: { data?: BillingPageData; loading: boolean }) {
-  const summary = data?.summary
-  const trend = data?.trend || []
-  const skus = data?.by_sku || []
+  const products = data?.ai_products || []
+  const users = data?.ai_users
+  const total = products.reduce((s, r) => s + Number(r.total_cost_usd || 0), 0)
+  const attributed = Number(users?.attributed_usd || 0)
+  const unattributed = Number(users?.unattributed_usd || 0)
+  const productKeys = useMemo(
+    () => sortAiProducts(products.filter((r) => Number(r.total_cost_usd || 0) > 0).map((r) => r.product)),
+    [products],
+  )
 
-  const costTrend = trend.map((r: any) => ({
-    timestamp: r.day,
-    value: Number(r.total_cost_usd || 0),
-  }))
-
-  const dbuTrend = trend.map((r: any) => ({
-    timestamp: r.day,
-    value: Number(r.total_dbus || 0),
-  }))
-
-  // Aggregate SKUs into provider-level groupings
-  const providerCosts: Record<string, number> = {}
-  for (const s of skus) {
-    const name = prettySku(s.sku_name)
-    providerCosts[name] = (providerCosts[name] || 0) + Number(s.total_cost_usd || 0)
-  }
-
-  const providerPieData = Object.entries(providerCosts)
-    .map(([name, value]) => ({ name, value: Math.round(value * 100) / 100 }))
-    .sort((a, b) => b.value - a.value)
-    .slice(0, 8)
-
-  const avgDailyCost =
-    costTrend.length > 0 ? costTrend.reduce((s: number, p: any) => s + p.value, 0) / costTrend.length : 0
+  // Daily spend, one stack per AI product.
+  const daily = useMemo(() => {
+    const byDay: Record<string, Record<string, number | string>> = {}
+    for (const r of data?.ai_daily || []) {
+      const d = byDay[r.day] || (byDay[r.day] = { day: r.day.slice(5) })
+      d[r.product] = Number(d[r.product] || 0) + Number(r.total_cost_usd || 0)
+    }
+    return Object.keys(byDay).sort().map((k) => byDay[k])
+  }, [data?.ai_daily])
 
   return (
     <div className="space-y-6">
-      {/* KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <KpiCard title="AI Spend" value={loading ? '…' : fmtCost(total)} />
+        <KpiCard title="Model Spend via Unity Gateway" value={loading ? '…' : fmtCost(data?.summary?.total_cost_usd || 0)} />
+        <KpiCard title="AI Products in Use" value={loading ? '…' : String(productKeys.length)} format="number" />
         <KpiCard
-          title="Model Spend via Unity Gateway"
-          value={loading ? '…' : fmtCost(summary?.total_cost_usd || 0)}
-        />
-        <KpiCard
-          title="Total DBUs"
-          value={loading ? '…' : fmtNumber(summary?.total_dbus || 0)}
-        />
-        <KpiCard
-          title="Gateway Endpoints"
-          value={loading ? '…' : String(summary?.endpoint_count || 0)}
-          format="number"
-        />
-        <KpiCard
-          title="Avg Daily Model Spend"
-          value={loading ? '…' : fmtCost(avgDailyCost)}
+          title="Spend Attributed to People"
+          value={loading ? '…' : attributed + unattributed > 0 ? `${Math.round((attributed / (attributed + unattributed)) * 100)}%` : '—'}
         />
       </div>
 
-      {/* Cost trend + DBU trend */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Daily Model Spend via Unity Gateway ($)</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {costTrend.length ? (
-              <LineChart data={costTrend} name="Cost ($)" color={DB_CHART.success} />
-            ) : (
-              <div className="text-gray-400 dark:text-gray-500 text-center py-12">No data</div>
-            )}
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Daily DBU Consumption (Unity Gateway)</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {dbuTrend.length ? (
-              <LineChart data={dbuTrend} name="DBUs" color={DB_CHART.primary} />
-            ) : (
-              <div className="text-gray-400 dark:text-gray-500 text-center py-12">No data</div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Cost by provider (SKU) */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Cost by SKU</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {providerPieData.length ? (
-              <PieChart data={providerPieData} />
-            ) : (
-              <div className="text-gray-400 dark:text-gray-500 text-center py-12">No data</div>
-            )}
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Top SKUs by Cost ($)</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {providerPieData.length ? (
-              <BarChart
-                data={providerPieData.slice(0, 6)}
-                dataKey="value"
-                nameKey="name"
-                multiColor
-              />
-            ) : (
-              <div className="text-gray-400 dark:text-gray-500 text-center py-12">No data</div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Cost by user */}
-      <CostByUserSection costByUser={data?.cost_by_user || []} />
-    </div>
-  )
-}
-
-/* ── Cost by User (used in Overview tab) ─────────────────────── */
-
-function CostByUserSection({ costByUser }: { costByUser: any[] }) {
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const { sort, toggle } = useSort<string>('total_cost_usd')
-
-  const sorted = useMemo(() => sortRows(costByUser, sort, (r: any, k) => {
-    if (k === 'user_identity') return (r.user_identity || 'unknown').toLowerCase()
-    return Number(r[k] || 0)
-  }), [costByUser, sort])
-
-  const barData = costByUser.slice(0, 10).map((u: any) => ({
-    name: (u.user_identity || 'unknown').length > 25 ? (u.user_identity || 'unknown').slice(0, 25) + '…' : (u.user_identity || 'unknown'),
-    value: Math.round(Number(u.total_cost_usd || 0) * 100) / 100,
-  }))
-
-  const pagedUsers = sorted.slice(page * pageSize, (page + 1) * pageSize)
-
-  return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
       <Card>
         <CardHeader>
-          <CardTitle className="text-base flex items-center gap-2">
-            <Users className="w-4 h-4 text-blue-600" /> Top Users by Model Spend
-          </CardTitle>
+          <CardTitle className="text-base flex items-center gap-2"><Layers className="w-4 h-4 text-db-red" /> Daily AI Spend by Product</CardTitle>
           <p className="text-[11px] text-gray-400 dark:text-gray-500">
-            Attributed to the identity that ran each gateway request (<code>identity_metadata.run_by</code>).
+            List-price $ from <code>system.billing.usage</code> for every AI product: models, retrieval and memory,
+            Genie, agents and evaluation. Apps and SQL are general-purpose and not included.
           </p>
         </CardHeader>
         <CardContent>
-          {barData.length ? (
-            <BarChart data={barData} dataKey="value" nameKey="name" multiColor height={300} />
+          {daily.length ? (
+            <StackedBarChart data={daily} nameKey="day" series={productKeys} colors={AI_PRODUCT_COLOR}
+                             seriesLabels={AI_PRODUCT_LABEL} height={300} valueFormatter={(v) => fmtCost(Number(v))} />
           ) : (
-            <div className="text-gray-400 dark:text-gray-500 text-center py-12">No user-level cost data</div>
+            <div className="text-gray-400 dark:text-gray-500 text-center py-12">No AI spend in this window</div>
           )}
         </CardContent>
       </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base flex items-center gap-2">
-            <Users className="w-4 h-4 text-blue-600" /> Cost by User Detail
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b text-gray-500 dark:text-gray-400 dark:border-gray-700">
-                  <SortableHeader label="User" sortKey="user_identity" current={sort} onToggle={toggle} />
-                  <SortableHeader label="DBUs" sortKey="total_dbus" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Cost ($)" sortKey="total_cost_usd" current={sort} onToggle={toggle} align="right" />
-                </tr>
-              </thead>
-              <tbody>
-                {pagedUsers.map((u: any) => (
-                  <tr key={u.user_identity} className="border-b border-gray-100 dark:border-gray-700/50">
-                    <td className="py-2 text-xs font-mono truncate max-w-[200px]">{u.user_identity || 'unknown'}</td>
-                    <td className="py-2 text-right">{fmtNumber(Number(u.total_dbus || 0))}</td>
-                    <td className="py-2 text-right font-medium">{fmtCost(Number(u.total_cost_usd || 0))}</td>
-                  </tr>
-                ))}
-                {costByUser.length === 0 && (
-                  <tr><td colSpan={3} className="py-8 text-center text-gray-400">No user cost data</td></tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-          <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-        </CardContent>
-      </Card>
+
+      <AiTopUsersCard users={users} />
+      <AiProductTable products={products} total={total} />
+      <ExternalModelSpendSection data={data} />
     </div>
   )
 }
 
-/* ── Token Usage by Requester type (used in Token Usage tab) ─── */
+/* ── Top users by AI product (Overview tab) ───────────────────── */
 
-function TokensByRequesterSection({ rows }: { rows: any[] }) {
+function AiTopUsersCard({ users }: { users?: AiUsersSummary }) {
+  const cc = useChartColor()
+  const rows = users?.users || []
+  const { sort, toggle } = useSort<string>('total', 'desc')
   const [page, setPage] = useState(0)
   const [pageSize, setPageSize] = useState(10)
-  const { sort, toggle } = useSort<string>('total_tokens')
-
-  const sorted = useMemo(() => sortRows(rows, sort, (r: any, k) => {
-    if (k === 'requester_type') return (r.requester_type || '').toLowerCase()
-    return Number(r[k] || 0)
+  const productKeys = useMemo(() => sortAiProducts([...new Set(rows.flatMap((u) => Object.keys(u.products)))]), [rows])
+  const chart = useMemo(
+    () => rows.slice(0, 15).map((u) => ({ user: u.principal, ...u.products })),
+    [rows],
+  )
+  const sorted = useMemo(() => sortRows(rows, sort, (u: AiUserRow, k) => {
+    if (k === 'principal') return u.principal.toLowerCase()
+    if (k === 'top') return AI_PRODUCT_LABEL[topProduct(u)] ?? topProduct(u)
+    if (k === 'products') return Object.keys(u.products).length
+    return u.total_cost_usd
   }), [rows, sort])
-
-  const barData = rows.slice(0, 10).map((u: any) => ({
-    name: u.requester_type || 'unknown',
-    value: Number(u.total_tokens || 0),
-  }))
-
-  const pagedRows = sorted.slice(page * pageSize, (page + 1) * pageSize)
-
+  if (!rows.length) return null
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base flex items-center gap-2">
-            <Users className="w-4 h-4 text-purple-600" /> Tokens by Requester Type
-          </CardTitle>
-          <p className="text-[11px] text-gray-400 dark:text-gray-500">
-            The gateway usage fact records the requester type, not the individual user. Per-user cost is on the Cost Overview.
-          </p>
-        </CardHeader>
-        <CardContent>
-          {barData.length ? (
-            <BarChart data={barData} dataKey="value" nameKey="name" multiColor height={300} />
-          ) : (
-            <div className="text-gray-400 dark:text-gray-500 text-center py-12">No requester token data</div>
-          )}
-        </CardContent>
-      </Card>
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base flex items-center gap-2">
-            <Users className="w-4 h-4 text-purple-600" /> Requester Type Detail
-          </CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b text-gray-500 dark:text-gray-400 dark:border-gray-700">
-                  <SortableHeader label="Requester" sortKey="requester_type" current={sort} onToggle={toggle} />
-                  <SortableHeader label="Requests" sortKey="request_count" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Input Tokens" sortKey="total_input_tokens" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Output Tokens" sortKey="total_output_tokens" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Total Tokens" sortKey="total_tokens" current={sort} onToggle={toggle} align="right" />
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base flex items-center gap-2"><Users className="w-4 h-4 text-blue-600" /> Top Users by AI Spend</CardTitle>
+        <p className="text-[11px] text-gray-400 dark:text-gray-500">
+          Last {users?.window_days} days, stacked by product. Billing names a person per product as whoever called it,
+          ran it, or owns the resource (e.g. a Vector Search endpoint's owner).
+          {users && users.unattributed_usd > 0 && <> {fmtCost(users.unattributed_usd)} has no person attached (mostly Lakebase).</>}
+        </p>
+      </CardHeader>
+      <CardContent className="space-y-4">
+        <StackedBarChart data={chart} nameKey="user" series={productKeys} colors={AI_PRODUCT_COLOR} seriesLabels={AI_PRODUCT_LABEL}
+                         horizontal height={Math.max(260, chart.length * 28 + 60)} valueFormatter={(v) => fmtCost(Number(v))} />
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="border-b dark:border-gray-700">
+              <tr>
+                <SortableHeader label="User" sortKey="principal" current={sort} onToggle={toggle} />
+                <SortableHeader label="AI Spend" sortKey="total" current={sort} onToggle={toggle} align="right" />
+                <SortableHeader label="Top Product" sortKey="top" current={sort} onToggle={toggle} />
+                <SortableHeader label="Products" sortKey="products" current={sort} onToggle={toggle} align="right" />
+                <th className="py-2 px-2 text-left text-xs text-gray-500 dark:text-gray-400">Attributed as</th>
+              </tr>
+            </thead>
+            <tbody>
+              {sorted.slice(page * pageSize, (page + 1) * pageSize).map((u) => (
+                <tr key={u.principal} className="border-b border-gray-100 dark:border-gray-700/50">
+                  <td className="py-2 px-2 truncate max-w-[280px]" title={u.principal}>{u.principal}</td>
+                  <td className="py-2 px-2 text-right tabular-nums">{fmtCost(u.total_cost_usd)}</td>
+                  <td className="py-2 px-2">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: cc(AI_PRODUCT_COLOR[topProduct(u)] ?? '#C4CCD6') }} />
+                      {AI_PRODUCT_LABEL[topProduct(u)] ?? topProduct(u)}
+                    </span>
+                  </td>
+                  <td className="py-2 px-2 text-right tabular-nums">{Object.keys(u.products).length}</td>
+                  <td className="py-2 px-2 text-xs text-gray-500 dark:text-gray-400">{ATTRIBUTION_LABEL[u.basis || 'none'] ?? u.basis}</td>
                 </tr>
-              </thead>
-              <tbody>
-                {pagedRows.map((u: any, i: number) => (
-                  <tr key={`${u.requester_type}-${i}`} className="border-b border-gray-100 dark:border-gray-700/50">
-                    <td className="py-2 text-xs font-mono truncate max-w-[200px]">{u.requester_type || 'unknown'}</td>
-                    <td className="py-2 text-right">{fmtNumber(Number(u.request_count || 0))}</td>
-                    <td className="py-2 text-right">{fmtNumber(Number(u.total_input_tokens || 0))}</td>
-                    <td className="py-2 text-right">{fmtNumber(Number(u.total_output_tokens || 0))}</td>
-                    <td className="py-2 text-right font-medium">{fmtNumber(Number(u.total_tokens || 0))}</td>
-                  </tr>
-                ))}
-                {rows.length === 0 && (
-                  <tr><td colSpan={5} className="py-8 text-center text-gray-400">No requester token data</td></tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-          <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-        </CardContent>
-      </Card>
-    </div>
+              ))}
+            </tbody>
+          </table>
+        </div>
+        <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+      </CardContent>
+    </Card>
   )
 }
 
-/* ── By Gateway Service (Unity Gateway-attributed serving cost) ──── */
+const topProduct = (u: AiUserRow) =>
+  Object.entries(u.products).sort((a, b) => b[1] - a[1])[0]?.[0] ?? ''
+
+/* ── AI product breakdown (Overview tab) ──────────────────────── */
+
+function AiProductTable({ products, total }: { products: BillingPageData['ai_products']; total: number }) {
+  const cc = useChartColor()
+  const { sort, toggle } = useSort<string>('cost', 'desc')
+  const sorted = useMemo(() => sortRows(products, sort, (r: any, k) => {
+    if (k === 'product') return (AI_PRODUCT_LABEL[r.product] ?? r.product).toLowerCase()
+    if (k === 'dbus') return Number(r.total_dbus || 0)
+    if (k === 'workspaces') return Number(r.workspaces || 0)
+    return Number(r.total_cost_usd || 0)
+  }), [products, sort])
+  if (!products.length) return null
+  return (
+    <Card>
+      <CardHeader><CardTitle className="text-base">AI Spend by Product</CardTitle></CardHeader>
+      <CardContent>
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead className="border-b dark:border-gray-700">
+              <tr>
+                <SortableHeader label="Product" sortKey="product" current={sort} onToggle={toggle} />
+                <SortableHeader label="Spend" sortKey="cost" current={sort} onToggle={toggle} align="right" />
+                <th className="py-2 px-2 text-right text-xs text-gray-500 dark:text-gray-400">Share</th>
+                <SortableHeader label="DBUs" sortKey="dbus" current={sort} onToggle={toggle} align="right" />
+                <SortableHeader label="Workspaces" sortKey="workspaces" current={sort} onToggle={toggle} align="right" />
+              </tr>
+            </thead>
+            <tbody>
+              {sorted.map((r) => {
+                const pct = total ? (Number(r.total_cost_usd || 0) / total) * 100 : 0
+                return (
+                  <tr key={r.product} className="border-b border-gray-100 dark:border-gray-700/50">
+                    <td className="py-2 px-2">
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: cc(AI_PRODUCT_COLOR[r.product] ?? '#C4CCD6') }} />
+                        {AI_PRODUCT_LABEL[r.product] ?? r.product}
+                      </span>
+                    </td>
+                    <td className="py-2 px-2 text-right tabular-nums">{fmtCost(Number(r.total_cost_usd || 0))}</td>
+                    <td className="py-2 px-2 text-right">
+                      <div className="flex items-center justify-end gap-2">
+                        <div className="w-20 h-2 bg-gray-100 dark:bg-gray-700 rounded-full overflow-hidden">
+                          <div className="h-full rounded-full" style={{ width: `${Math.min(pct, 100)}%`, backgroundColor: cc(AI_PRODUCT_COLOR[r.product] ?? DB_CHART.primary) }} />
+                        </div>
+                        <span className="text-gray-500 dark:text-gray-400 w-12 text-right text-xs tabular-nums">{pct.toFixed(1)}%</span>
+                      </div>
+                    </td>
+                    <td className="py-2 px-2 text-right tabular-nums">{fmtNumber(Number(r.total_dbus || 0))}</td>
+                    <td className="py-2 px-2 text-right tabular-nums">{r.workspaces}</td>
+                  </tr>
+                )
+              })}
+            </tbody>
+          </table>
+        </div>
+      </CardContent>
+    </Card>
+  )
+}
 
 const SVC_TYPE_LABEL: Record<string, string> = {
   MODEL_SERVICE: 'Model', MCP_SERVICE: 'MCP', MODEL_PROVIDER_SERVICE: 'Provider', AGENT_SERVICE: 'Agent',
 }
 
-function ServiceCostTab({ data }: { data?: BillingPageData }) {
+/** Model spend share by model creator (30 days). Estimated: billing is attributed per
+ *  gateway endpoint, not per model, so spend is tokens × the endpoint's $/token. */
+function CreatorSpendCard({ workspaceIds }: { workspaceIds: string[] }) {
+  const start = useMemo(() => new Date(Date.now() - 29 * 86400000).toISOString().slice(0, 10), [])
+  const { data } = useUsageExplorer({ start_date: start, workspace_ids: workspaceIds })
+  if (!data?.by_creator?.totals?.length) return null
+  return (
+    <ModelCreatorCard
+      title="Model Spend by Model Creator (30 days)"
+      subtitle="Estimated from tokens × each gateway endpoint’s $/token, since billing is attributed per endpoint rather than per model."
+      totals={data.by_creator.totals}
+      trend={data.by_creator.trend}
+      defaultMetric="est_spend_usd"
+    />
+  )
+}
+
+function ServiceCostTab({ data, workspaceIds }: { data?: BillingPageData; workspaceIds: string[] }) {
   const rows = useMemo(() => (data?.cost_by_service || []).map((r) => ({
     ...r, cost: Number(r.total_cost_usd || 0), dbus: Number(r.total_dbus || 0), users: Number(r.users || 0),
   })), [data])
-  const userRows = useMemo(() => (data?.cost_by_user_service || []).map((r) => ({ ...r, cost: Number(r.total_cost_usd || 0) })), [data])
   const total = rows.reduce((s, r) => s + r.cost, 0)
   const { sort, toggle } = useSort<string>('cost', 'desc')
   const sorted = useMemo(() => sortRows(rows, sort, (r: any, k) => (k === 'service_name' ? String(r.service_name).toLowerCase() : Number(r[k] ?? 0))), [rows, sort])
   const [page, setPage] = useState(0)
   const [pageSize, setPageSize] = useState(10)
-  const [uPage, setUPage] = useState(0)
-  const [uPageSize, setUPageSize] = useState(10)
-  const barData = sorted.slice(0, 10).map((r) => ({
-    name: r.service_name.length > 30 ? r.service_name.slice(0, 30) + '…' : r.service_name,
-    value: Math.round(r.cost * 100) / 100,
-  }))
 
   if (rows.length === 0) {
     return (
       <div className="space-y-6">
+      <CreatorSpendCard workspaceIds={workspaceIds} />
       <Card><CardContent className="py-12 text-center text-gray-400 dark:text-gray-500">
-        No Unity Gateway-attributed serving cost in this window. Cost is attributed to a service only for
+        No model spend via Unity Gateway in this window. Spend is attributed to a service only for
         traffic routed through Unity Gateway. Serving endpoints that are not on the gateway are under
         <strong> Unity Gateway › Legacy AI Gateway</strong>.
       </CardContent></Card>
@@ -512,46 +440,13 @@ function ServiceCostTab({ data }: { data?: BillingPageData }) {
   }
   return (
     <div className="space-y-6">
+      <CreatorSpendCard workspaceIds={workspaceIds} />
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <KpiCard title="Model Spend via Unity Gateway" value={fmtCost(total)} />
         <KpiCard title="Services Billed" value={rows.length} format="number" />
         <KpiCard title="Top Service Share" value={total ? `${Math.round((sorted[0]?.cost || 0) / total * 100)}%` : '—'} />
       </div>
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base flex items-center gap-2">
-              <Boxes className="w-4 h-4 text-db-red" /> Top Services by Cost
-            </CardTitle>
-            <p className="text-[11px] text-gray-400 dark:text-gray-500">
-              List-price $ from <code>system.billing.usage</code>, attributed to a UC service via the Unity Gateway endpoint id.
-            </p>
-          </CardHeader>
-          <CardContent><BarChart data={barData} dataKey="value" nameKey="name" multiColor height={300} /></CardContent>
-        </Card>
-        <Card>
-          <CardHeader><CardTitle className="text-base flex items-center gap-2"><Users className="w-4 h-4 text-blue-600" /> Top Users × Service</CardTitle></CardHeader>
-          <CardContent>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead className="border-b dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                  <tr><th className="py-2 px-2 font-medium">User</th><th className="py-2 px-2 font-medium">Service</th><th className="py-2 px-2 font-medium text-right">Cost</th></tr>
-                </thead>
-                <tbody>
-                  {userRows.slice(uPage * uPageSize, (uPage + 1) * uPageSize).map((r, i) => (
-                    <tr key={`${r.user_identity}-${r.service_name}-${i}`} className="border-b border-gray-100 dark:border-gray-700/50">
-                      <td className="py-2 px-2 truncate max-w-[200px]" title={r.user_identity}>{r.user_identity}</td>
-                      <td className="py-2 px-2 font-mono text-xs truncate max-w-[220px]" title={r.service_name}>{r.service_name}</td>
-                      <td className="py-2 px-2 text-right tabular-nums">{fmtCost(r.cost)}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <TablePagination page={uPage} totalItems={userRows.length} pageSize={uPageSize} onPageChange={setUPage} onPageSizeChange={setUPageSize} />
-          </CardContent>
-        </Card>
-      </div>
+      <UserServiceStackCard rows={data?.cost_by_user_service || []} />
       <Card>
         <CardHeader><CardTitle className="text-base">Cost by Service</CardTitle></CardHeader>
         <CardContent>
@@ -584,9 +479,80 @@ function ServiceCostTab({ data }: { data?: BillingPageData }) {
           <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
         </CardContent>
       </Card>
+      <SkuCostCard skus={data?.by_sku || []} />
       <UnitEconomicsCard />
       <TagSpendCard />
     </div>
+  )
+}
+
+/* ── Top users × gateway service, stacked (By Gateway Service tab) ── */
+
+const MAX_STACKED_SERVICES = 8
+
+function UserServiceStackCard({ rows }: { rows: UserServiceCostRow[] }) {
+  const { chart, series } = useMemo(() => {
+    const byUser: Record<string, Record<string, number>> = {}
+    const bySvc: Record<string, number> = {}
+    for (const r of rows) {
+      const u = r.user_identity || 'unknown'
+      const cost = Number(r.total_cost_usd || 0)
+      ;(byUser[u] = byUser[u] || {})[r.service_name] = (byUser[u]?.[r.service_name] || 0) + cost
+      bySvc[r.service_name] = (bySvc[r.service_name] || 0) + cost
+    }
+    // The biggest services get their own colour; the rest fold into "Other services".
+    const top = Object.entries(bySvc).sort((a, b) => b[1] - a[1]).slice(0, MAX_STACKED_SERVICES).map(([s]) => s)
+    const users = Object.entries(byUser)
+      .map(([u, svc]) => ({ u, svc, total: Object.values(svc).reduce((a, b) => a + b, 0) }))
+      .sort((a, b) => b.total - a.total).slice(0, 15)
+    const chart = users.map(({ u, svc }) => {
+      const row: Record<string, number | string> = { user: u }
+      for (const [s, c] of Object.entries(svc)) {
+        const k = top.includes(s) ? s : 'Other services'
+        row[k] = Number(row[k] || 0) + c
+      }
+      return row
+    })
+    const hasOther = chart.some((r) => r['Other services'])
+    return { chart, series: hasOther ? [...top, 'Other services'] : top }
+  }, [rows])
+  if (!chart.length) return null
+  const short = (s: string) => (s.includes('.') ? s.split('.').pop()! : s)
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base flex items-center gap-2"><Users className="w-4 h-4 text-blue-600" /> Top Users by Service</CardTitle>
+        <p className="text-[11px] text-gray-400 dark:text-gray-500">
+          Model spend via Unity Gateway per user, stacked by the gateway services they use (top {MAX_STACKED_SERVICES} services; the rest are grouped).
+        </p>
+      </CardHeader>
+      <CardContent>
+        <StackedBarChart data={chart} nameKey="user" series={series}
+                         seriesLabels={Object.fromEntries(series.map((s) => [s, short(s)]))}
+                         horizontal height={Math.max(260, chart.length * 28 + 60)} valueFormatter={(v) => fmtCost(Number(v))} />
+      </CardContent>
+    </Card>
+  )
+}
+
+/* ── Model spend via Unity Gateway by SKU (moved from the Overview tab) ── */
+
+function SkuCostCard({ skus }: { skus: any[] }) {
+  const data = useMemo(() => {
+    const by: Record<string, number> = {}
+    for (const s of skus) {
+      const name = prettySku(s.sku_name)
+      by[name] = (by[name] || 0) + Number(s.total_cost_usd || 0)
+    }
+    return Object.entries(by).map(([name, value]) => ({ name, value: Math.round(value * 100) / 100 }))
+      .sort((a, b) => b.value - a.value).slice(0, 8)
+  }, [skus])
+  if (!data.length) return null
+  return (
+    <Card>
+      <CardHeader><CardTitle className="text-base">Model Spend by SKU</CardTitle></CardHeader>
+      <CardContent><BarChart data={data} dataKey="value" nameKey="name" multiColor height={260} /></CardContent>
+    </Card>
   )
 }
 
@@ -689,301 +655,7 @@ function TagSpendCard() {
 
 /* ── Token Usage Tab ──────────────────────────────────────────── */
 
-function TokenUsageTab({ data }: { data?: BillingPageData }) {
-  const tokens = data?.tokens || []
-  const dailyTokens = data?.daily_tokens || []
-  const requesters = data?.tokens_by_requester || []
-
-  const totalInputTokens = tokens.reduce((s: number, r: any) => s + Number(r.total_input_tokens || 0), 0)
-  const totalOutputTokens = tokens.reduce((s: number, r: any) => s + Number(r.total_output_tokens || 0), 0)
-  const totalRequests = tokens.reduce((s: number, r: any) => s + Number(r.request_count || 0), 0)
-
-  const inputTrend = dailyTokens.map((r: any) => ({
-    timestamp: r.day,
-    value: Number(r.total_input_tokens || 0),
-    output: Number(r.total_output_tokens || 0),
-  }))
-
-  const requestTrend = dailyTokens.map((r: any) => ({
-    timestamp: r.day,
-    value: Number(r.request_count || 0),
-  }))
-
-  // Top Unity Gateway services by total tokens
-  const topServices = tokens
-    .slice(0, 10)
-    .map((r: any) => ({
-      name: (r.service_name || 'unknown').length > 35 ? (r.service_name || 'unknown').slice(0, 35) + '…' : (r.service_name || 'unknown'),
-      value: Number(r.total_tokens || 0),
-    }))
-
-  return (
-    <div className="space-y-6">
-      <p className="text-xs text-gray-400 dark:text-gray-500">
-        Unity Gateway requests and tokens. These figures cover at most the last 30 days, whatever range is selected.
-      </p>
-
-      {/* KPIs */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <KpiCard title="Total Input Tokens" value={fmtNumber(totalInputTokens)} />
-        <KpiCard title="Total Output Tokens" value={fmtNumber(totalOutputTokens)} />
-        <KpiCard title="Total Requests" value={fmtNumber(totalRequests)} />
-        <KpiCard
-          title="Avg Tokens / Request"
-          value={totalRequests > 0 ? fmtNumber((totalInputTokens + totalOutputTokens) / totalRequests) : '—'}
-        />
-      </div>
-
-      {/* Daily trends */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Daily Token Volume</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {inputTrend.length ? (
-              <LineChart
-                data={inputTrend}
-                name="Input Tokens"
-                color={DB_CHART.info}
-                series={{ output: 'Output Tokens' }}
-              />
-            ) : (
-              <div className="text-gray-400 dark:text-gray-500 text-center py-12">No data</div>
-            )}
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Daily Request Count</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {requestTrend.length ? (
-              <LineChart data={requestTrend} name="Requests" color={DB_CHART.primary} />
-            ) : (
-              <div className="text-gray-400 dark:text-gray-500 text-center py-12">No data</div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Top services by token usage bar */}
-      {topServices.length > 0 && (
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Top Services by Total Tokens</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <BarChart data={topServices} dataKey="value" nameKey="name" multiColor height={350} />
-          </CardContent>
-        </Card>
-      )}
-
-      {/* Detailed table */}
-      <TokenBreakdownTable tokens={tokens} />
-
-      {/* Token usage by requester type */}
-      <TokensByRequesterSection rows={requesters} />
-    </div>
-  )
-}
-
-/* ── Token Breakdown Table (paginated, per Unity Gateway service) ─ */
-
-function TokenBreakdownTable({ tokens }: { tokens: any[] }) {
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const { sort, toggle } = useSort<string>('total_tokens')
-
-  const sorted = useMemo(() => sortRows(tokens, sort, (r: any, k) => {
-    if (k === 'service_name') return (r.service_name || '').toLowerCase()
-    return Number(r[k] || 0)
-  }), [tokens, sort])
-
-  const pagedTokens = sorted.slice(page * pageSize, (page + 1) * pageSize)
-
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="text-base flex items-center gap-2">
-          <Zap className="w-4 h-4" />
-          Per-Service Token Breakdown
-        </CardTitle>
-      </CardHeader>
-      <CardContent>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="border-b text-gray-500 dark:text-gray-400 dark:border-gray-700">
-                <SortableHeader label="Service" sortKey="service_name" current={sort} onToggle={toggle} />
-                <SortableHeader label="Requests" sortKey="request_count" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="Input Tokens" sortKey="total_input_tokens" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="Output Tokens" sortKey="total_output_tokens" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="Total Tokens" sortKey="total_tokens" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="Avg In / req" sortKey="avg_input_tokens" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="Avg Out / req" sortKey="avg_output_tokens" current={sort} onToggle={toggle} align="right" />
-              </tr>
-            </thead>
-            <tbody>
-              {pagedTokens.map((r: any, i: number) => (
-                <tr key={`${r.service_name}-${i}`} className="border-b border-gray-100 dark:border-gray-700/50">
-                  <td className="py-2 font-mono text-xs">
-                    {r.service_name || 'unknown'}
-                    {r.service_type && (
-                      <Badge variant="default" className="ml-2 text-[10px]">{SVC_TYPE_LABEL[r.service_type] || r.service_type}</Badge>
-                    )}
-                  </td>
-                  <td className="py-2 text-right">{fmtNumber(Number(r.request_count || 0))}</td>
-                  <td className="py-2 text-right">{fmtNumber(Number(r.total_input_tokens || 0))}</td>
-                  <td className="py-2 text-right">{fmtNumber(Number(r.total_output_tokens || 0))}</td>
-                  <td className="py-2 text-right font-medium">{fmtNumber(Number(r.total_tokens || 0))}</td>
-                  <td className="py-2 text-right text-gray-500">{fmtNumber(Number(r.avg_input_tokens || 0))}</td>
-                  <td className="py-2 text-right text-gray-500">{fmtNumber(Number(r.avg_output_tokens || 0))}</td>
-                </tr>
-              ))}
-              {tokens.length === 0 && (
-                <tr>
-                  <td colSpan={7} className="py-8 text-center text-gray-400">
-                    No Unity Gateway token usage
-                  </td>
-                </tr>
-              )}
-            </tbody>
-          </table>
-        </div>
-        <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-      </CardContent>
-    </Card>
-  )
-}
-
-/* ── All Products Tab ─────────────────────────────────────────── */
-
-function AllProductsTab({ data }: { data?: BillingPageData }) {
-  const products = data?.products || []
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const { sort, toggle } = useSort<string>('total_cost_usd')
-
-  const total = products.reduce((s: number, r: any) => s + Number(r.total_cost_usd || 0), 0)
-
-  const sorted = useMemo(() => {
-    const enriched = products.map((r: any) => ({
-      ...r,
-      _cost: Number(r.total_cost_usd || 0),
-      _dbus: Number(r.total_dbus || 0),
-      _pct: total > 0 ? (Number(r.total_cost_usd || 0) / total) * 100 : 0,
-    }))
-    return sortRows(enriched, sort, (r: any, k) => {
-      if (k === 'billing_origin_product') return (r.billing_origin_product || '').toLowerCase()
-      if (k === 'total_cost_usd') return r._cost
-      if (k === 'total_dbus') return r._dbus
-      if (k === 'pct') return r._pct
-      return Number(r[k] || 0)
-    })
-  }, [products, sort, total])
-
-  const pieData = products
-    .filter((r: any) => Number(r.total_cost_usd || 0) > 0)
-    .map((r: any) => ({
-      name: r.billing_origin_product,
-      value: Math.round(Number(r.total_cost_usd) * 100) / 100,
-    }))
-    .slice(0, 10)
-
-  return (
-    <div className="space-y-6">
-      {/* KPI */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-        <KpiCard title="Total Platform Cost" value={fmtCost(total)} />
-        <KpiCard title="Products Billed" value={String(products.length)} format="number" />
-        <KpiCard
-          title="Serving % of Total"
-          value={
-            total > 0
-              ? `${((Number(products.find((p: any) => p.billing_origin_product === 'MODEL_SERVING')?.total_cost_usd || 0) / total) * 100).toFixed(1)}%`
-              : '—'
-          }
-        />
-      </div>
-
-      {/* Pie + Table */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Cost by Product</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {pieData.length ? (
-              <PieChart data={pieData} />
-            ) : (
-              <div className="text-gray-400 dark:text-gray-500 text-center py-12">No data</div>
-            )}
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Product Cost Breakdown</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b text-gray-500 dark:text-gray-400 dark:border-gray-700">
-                    <SortableHeader label="Product" sortKey="billing_origin_product" current={sort} onToggle={toggle} />
-                    <SortableHeader label="DBUs" sortKey="total_dbus" current={sort} onToggle={toggle} align="right" />
-                    <SortableHeader label="Cost ($)" sortKey="total_cost_usd" current={sort} onToggle={toggle} align="right" />
-                    <SortableHeader label="% of Total" sortKey="pct" current={sort} onToggle={toggle} align="right" />
-                  </tr>
-                </thead>
-                <tbody>
-                  {sorted.slice(page * pageSize, (page + 1) * pageSize).map((r: any) => (
-                    <tr key={r.billing_origin_product} className="border-b border-gray-100 dark:border-gray-700/50">
-                      <td className="py-2 font-medium text-xs">
-                        <Badge variant="default" className="text-xs font-mono">
-                          {r.billing_origin_product}
-                        </Badge>
-                      </td>
-                      <td className="py-2 text-right">{fmtNumber(r._dbus)}</td>
-                      <td className="py-2 text-right">{fmtCost(r._cost)}</td>
-                      <td className="py-2 text-right">
-                        <div className="flex items-center justify-end gap-2">
-                          <div className="w-20 h-2 bg-gray-100 dark:bg-gray-700 rounded-full overflow-hidden">
-                            <div
-                              className="h-full rounded-full"
-                              style={{
-                                width: `${Math.min(r._pct, 100)}%`,
-                                backgroundColor: DB_CHART.primary,
-                              }}
-                            />
-                          </div>
-                          <span className="text-gray-500 dark:text-gray-400 w-12 text-right text-xs">{r._pct.toFixed(1)}%</span>
-                        </div>
-                      </td>
-                    </tr>
-                  ))}
-                  {products.length === 0 && (
-                    <tr>
-                      <td colSpan={4} className="py-8 text-center text-gray-400">
-                        No billing data
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-            <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* External-model spend (actual $ for external LLMs via the Unity Gateway) */}
-      <ExternalModelSpendSection data={data} />
-    </div>
-  )
-}
-
-/* ── External-model spend (section of the All Products tab) ───── */
+/* ── External-model spend (section of the Cost Overview tab) ───── */
 
 function ExternalModelSpendSection({ data }: { data?: BillingPageData }) {
   const rows = useMemo<ExternalModelSpendRow[]>(() => data?.external_model_spend || [], [data])

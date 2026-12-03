@@ -7,6 +7,7 @@ import {
   ResponsiveContainer,
 } from 'recharts'
 import { LazyChart } from './LazyChart'
+import { useChartColor } from '@/lib/useChartColor'
 import { DB_COLORS, DB_GRID } from '@/lib/brand'
 
 interface PieChartProps {
@@ -19,6 +20,7 @@ interface PieChartProps {
 }
 
 export function PieChart({ data, height = 300, donut = false, valueFormatter }: PieChartProps) {
+  const cc = useChartColor()
   return (
     <LazyChart height={height}>
       <ResponsiveContainer width="100%" height={height}>
@@ -31,11 +33,11 @@ export function PieChart({ data, height = 300, donut = false, valueFormatter }: 
           label={({ name, percent }) => `${name} ${(percent * 100).toFixed(0)}%`}
           innerRadius={donut ? 50 : 0}
           outerRadius={80}
-          fill={DB_COLORS[0]}
+          fill={cc(DB_COLORS[0])}
           dataKey="value"
         >
           {data.map((_, index) => (
-            <Cell key={`cell-${index}`} fill={DB_COLORS[index % DB_COLORS.length]} />
+            <Cell key={`cell-${index}`} fill={cc(DB_COLORS[index % DB_COLORS.length])} />
           ))}
         </Pie>
         <Tooltip
@@ -45,7 +47,7 @@ export function PieChart({ data, height = 300, donut = false, valueFormatter }: 
             border: `1px solid ${DB_GRID}`,
             fontSize: 13,
             backgroundColor: 'var(--tooltip-bg, #fff)',
-            color: 'var(--tooltip-text, #1f2937)',
+            color: 'var(--tooltip-text, #1B3139)',
           }}
         />
         <Legend wrapperStyle={{ fontSize: 13 }} />

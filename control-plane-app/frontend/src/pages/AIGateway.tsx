@@ -54,6 +54,7 @@ import { OperationsTab } from './Agents'
 import OperationsRTPage from './OperationsRT'
 import { useSearchParams } from 'react-router-dom'
 import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
+import { ModelCreatorCard } from '@/components/ModelCreatorCard'
 import { RefreshButton } from '@/components/RefreshButton'
 import { formatAsOf } from '@/lib/formatters'
 import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
@@ -1116,6 +1117,7 @@ const fmtUsd = (v: number | null | undefined) =>
 const EXPLORER_DIM_LABELS: Record<string, { title: string; labels?: Record<string, string> }> = {
   service_type: { title: 'Service Type', labels: { MODEL_SERVICE: 'Model', MCP_SERVICE: 'MCP', MODEL_PROVIDER_SERVICE: 'Provider', '': 'Untyped' } },
   destination_model: { title: 'Model' },
+  model_creator: { title: 'Model Creator', labels: { unknown: 'No model (MCP)' } },
   source: { title: 'Traffic Source', labels: { AI_QUERY: 'ai_query (SQL)', EXTERNAL_CLIENT: 'External client', DATABRICKS_APPS: 'Databricks Apps', GENIE_CODE: 'Genie Code', GENIE_ONE: 'Genie One', GUARDRAIL: 'Guardrail check', MANAGED_AGENT: 'Managed agent', AI_PLAYGROUND: 'Playground' } },
   requester_type: { title: 'Requester Type' },
   auth_mode: { title: 'Auth Method', labels: { PAT: 'Personal access token', OAUTH: 'OAuth', '': 'Not reported' } },
@@ -1232,6 +1234,9 @@ function UsageExplorerSection() {
               <ExplorerBreakdown key={dim} dim={dim} rows={data?.breakdowns[dim] ?? []} />
             ))}
           </div>
+          {data?.by_creator && (
+            <ModelCreatorCard totals={data.by_creator.totals} trend={data.by_creator.trend} />
+          )}
           <Card>
             <CardHeader><CardTitle className="text-sm">Top Services</CardTitle></CardHeader>
             <CardContent>

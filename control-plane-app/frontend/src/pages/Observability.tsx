@@ -1163,14 +1163,14 @@ function spanKind(s: Span): string {
 }
 
 const KIND_COLORS: Record<string, string> = {
-  LLM: '#7c3aed',       // violet
-  TOOL: '#0ea5e9',      // sky
-  AGENT: '#dc2626',     // db-red
-  CHAIN: '#16a34a',     // green
-  RETRIEVER: '#f59e0b', // amber
-  PARSER: '#0891b2',    // cyan
-  EMBEDDING: '#db2777', // pink
-  SPAN: '#6b7280',      // slate
+  LLM: '#AB4057',       // violet
+  TOOL: '#4299E0',      // sky
+  AGENT: '#BD2B26',     // db-red
+  CHAIN: '#00A972',     // green
+  RETRIEVER: '#FFAB00', // amber
+  PARSER: '#0E538B',    // cyan
+  EMBEDDING: '#BF7080', // pink
+  SPAN: '#5A6F77',      // slate
 }
 
 function spanStatusOk(s: Span): 'OK' | 'ERROR' | 'UNKNOWN' {
@@ -2650,7 +2650,7 @@ function ModelVersionCard({
 
 /* ── Run-metric trends ────────────────────────────────────────── */
 
-const TREND_COLORS = ['#dc2626', '#7c3aed', '#0ea5e9', '#16a34a', '#f59e0b', '#0891b2', '#db2777', '#6b7280']
+const TREND_COLORS = ['#BD2B26', '#AB4057', '#4299E0', '#00A972', '#FFAB00', '#0E538B', '#BF7080', '#5A6F77']
 
 /** Normalize metric items across the two shapes we see in the cache:
  *    - {key, value}                                     (older / REST direct)
@@ -2756,7 +2756,7 @@ function MiniLineChart({
                tickFormatter={(v: any) => valueFormatter ? valueFormatter(v) : String(v)} />
         <Tooltip
           contentStyle={{ borderRadius: 6, fontSize: 11, padding: '4px 8px',
-                          backgroundColor: 'var(--tooltip-bg, #fff)', color: 'var(--tooltip-text, #1f2937)' }}
+                          backgroundColor: 'var(--tooltip-bg, #fff)', color: 'var(--tooltip-text, #1B3139)' }}
           formatter={(v: any) => valueFormatter ? valueFormatter(v) : String(v)}
         />
         <Line type="monotone" dataKey={dataKey} stroke={color} strokeWidth={2}

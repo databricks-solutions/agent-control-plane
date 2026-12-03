@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 FACT_DAYS = 30  # window workflow 11 keeps in uag_usage_daily_fact
 
-_BREAKDOWN_DIMS = ("service_type", "destination_model", "source", "api_type",
+_BREAKDOWN_DIMS = ("service_type", "destination_model", "model_creator", "source", "api_type",
                    "requester_type", "auth_mode", "workspace_id")
 
 
@@ -89,6 +89,7 @@ def get_usage_explorer(
 
     empty = {"filters": {"start_date": lo.isoformat(), "end_date": hi.isoformat(), "window_days": FACT_DAYS},
              "totals": {}, "trend": [], "breakdowns": {}, "top_services": [],
+             "by_creator": {"totals": [], "trend": []},
              "options": {"workspaces": [], "tag_keys": {}}, "scoped": allowed_workspace_ids is not None}
     if scope is not None and not scope:
         return empty
@@ -155,6 +156,25 @@ def get_usage_explorer(
                         FROM uag_usage_daily_fact f WHERE {w} AND service_name <> ''
                         GROUP BY service_name ORDER BY requests DESC LIMIT 20""", params, "top services")
     ]
+    # Model creator (Anthropic / OpenAI / Google / xAI / Open source / Other; derived from
+    # the model name by workflow 11) with estimated spend. Separate queries: the columns
+    # arrive with a later sync, and their absence must not blank the rest of the view.
+    creator_totals = _q(f"""SELECT model_creator AS creator, SUM(request_count) AS requests,
+                                   SUM(input_tokens + output_tokens) AS tokens, SUM(est_spend_usd) AS est_spend_usd
+                            FROM uag_usage_daily_fact f WHERE {w} AND COALESCE(model_creator, '') <> ''
+                            GROUP BY model_creator ORDER BY requests DESC""", params, "creator totals")
+    creator_trend = _q(f"""SELECT usage_date, model_creator AS creator, SUM(request_count) AS requests,
+                                  SUM(input_tokens + output_tokens) AS tokens, SUM(est_spend_usd) AS est_spend_usd
+                           FROM uag_usage_daily_fact f WHERE {w} AND COALESCE(model_creator, '') <> ''
+                           GROUP BY usage_date, model_creator ORDER BY usage_date""", params, "creator trend")
+    out["by_creator"] = {
+        "totals": [{"creator": r["creator"], "requests": _int(r.get("requests")), "tokens": _int(r.get("tokens")),
+                    "est_spend_usd": round(_num(r.get("est_spend_usd")), 2)}
+                   for r in creator_totals if r.get("creator")],
+        "trend": [{"usage_date": str(r["usage_date"]), "creator": r["creator"], "requests": _int(r.get("requests")),
+                   "tokens": _int(r.get("tokens")), "est_spend_usd": round(_num(r.get("est_spend_usd")), 2)}
+                  for r in creator_trend if r.get("creator") and r.get("usage_date")],
+    }
     # Filter options: workspaces within the caller's scope; tag keys/values.
     opt_params: Dict[str, Any] = {}
     opt_where = ""

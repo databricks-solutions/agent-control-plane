@@ -41,10 +41,10 @@ body {
 /* ── Theme toggle switch ──────────────────────────── */
 .theme-toggle {
   @apply relative inline-flex items-center h-6 w-11 rounded-full cursor-pointer transition-colors duration-200;
-  background-color: #d1d5db;
+  background-color: #C4CCD6;
 }
 .dark .theme-toggle {
-  background-color: #4b5563;
+  background-color: #5A6F77;
 }
 .theme-toggle .toggle-dot {
   @apply inline-block h-4 w-4 rounded-full bg-white transition-transform duration-200 shadow-sm;
@@ -56,26 +56,36 @@ body {
 
 /* ── Recharts dark overrides (labels, grid, tooltip) ── */
 .dark .recharts-cartesian-grid line {
-  stroke: #374151;
+  stroke: #303F47;
 }
 .dark .recharts-text {
-  fill: #9ca3af;
+  fill: #90A5B1;
 }
 .dark .recharts-default-tooltip {
-  background-color: #1f2937 !important;
-  border-color: #374151 !important;
-  color: #f3f4f6 !important;
+  background-color: #1B3139 !important;
+  border-color: #303F47 !important;
+  color: #EEEDE9 !important;
 }
 .dark .recharts-tooltip-label {
-  color: #d1d5db !important;
+  color: #C4CCD6 !important;
 }
 
 /* Chart tooltip CSS variables */
 :root {
   --tooltip-bg: #fff;
-  --tooltip-text: #1f2937;
+  --tooltip-text: #1B3139;
 }
 .dark {
-  --tooltip-bg: #1f2937;
-  --tooltip-text: #f3f4f6;
+  --tooltip-bg: #1B3139;
+  --tooltip-text: #EEEDE9;
+}
+
+/* Recharts draws axis and tick lines in #666 by default; keep them on the brand greys. */
+.recharts-cartesian-axis-line,
+.recharts-cartesian-axis-tick-line {
+  stroke: #DCE0E2;
+}
+.dark .recharts-cartesian-axis-line,
+.dark .recharts-cartesian-axis-tick-line {
+  stroke: #303F47;
 }

@@ -79,6 +79,7 @@ USER_COST_TABLE = f"{CATALOG}.{SCHEMA}.billing_user_cost_daily"
 TAG_COST_TABLE  = f"{CATALOG}.{SCHEMA}.billing_cost_by_tag"
 EXT_SPEND_TABLE = f"{CATALOG}.{SCHEMA}.billing_external_model_spend"
 GATEWAY_COST_TABLE = f"{CATALOG}.{SCHEMA}.billing_gateway_cost_daily"
+AI_USER_COST_TABLE = f"{CATALOG}.{SCHEMA}.billing_ai_user_cost"
 
 print(f"Target tables:")
 print(f"  {SERVING_TABLE}")
@@ -588,6 +589,30 @@ except Exception as exc:
     user_cost_rows = []
     print(f"  ⚠️  per-user cost query unavailable (v2 attribution not present?): {exc}")
 
+# AI-product spend per user (Governance › Cost Overview "top users by AI service").
+# Billing names a person differently per product, so `principal` is the first of:
+# run_by (who invoked it: Model Serving, AI Functions), run_as (who ran it: Genie,
+# AI Functions, Agent Evaluation), created_by (who owns the resource: Vector Search,
+# Agent Bricks, AI Gateway, AI Runtime, Model Serving endpoints). `basis` records which.
+# Lakebase carries almost none, so most of it is unattributed (principal = '').
+# Rolled up per window (7 / 30 / 90 days) rather than daily: the view only needs window
+# totals, and per-day × principal rows run ~10x larger. Rows under 1 cent are dropped.
+AI_PRODUCTS = ("MODEL_SERVING", "AI_FUNCTIONS", "VECTOR_SEARCH", "LAKEBASE", "DATABASE", "GENIE",
+               "AGENT_BRICKS", "SUPERVISOR_AGENT", "AGENT_EVALUATION", "AI_GATEWAY", "AI_RUNTIME")
+AI_USER_COST_WINDOWS = (7, 30, 90)
+AI_USER_COST_SCHEMA = StructType([
+    StructField("window_days", IntegerType(), False),
+    StructField("workspace_id", StringType(), False),
+    StructField("product", StringType(), False),
+    StructField("principal", StringType(), False),
+    StructField("basis", StringType(), False),
+    StructField("total_dbus", DecimalType(18, 4), True),
+    StructField("total_cost_usd", DecimalType(18, 4), True),
+    StructField("discovered_at", TimestampType(), False),
+])
+
+# COMMAND ----------
+
 # COMMAND ----------
 
 # MAGIC %md
@@ -635,6 +660,47 @@ except Exception as exc:
     # Governance / Workspaces cost view (first run with no table → empty table).
     gw_cost_rows = None
     print(f"  ⚠️  gateway cost query failed — keeping previous snapshot if any: {exc}")
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Query 5c: billing_ai_user_cost (AI-product spend per user, 7 / 30 / 90-day windows)
+
+# COMMAND ----------
+
+_ai_in = ", ".join(f"'{p}'" for p in AI_PRODUCTS)
+print(f"▸ Querying system.billing.usage for AI-product spend per user ({RETENTION_DAYS} days) …")
+try:
+    _ai_window = lambda d: f"""
+        SELECT {d} AS window_days, u.workspace_id, u.billing_origin_product AS product,
+            COALESCE(u.identity_metadata.run_by, u.identity_metadata.run_as,
+                     u.identity_metadata.created_by, '')       AS principal,
+            CASE WHEN u.identity_metadata.run_by IS NOT NULL THEN 'invoked'
+                 WHEN u.identity_metadata.run_as IS NOT NULL THEN 'run_as'
+                 WHEN u.identity_metadata.created_by IS NOT NULL THEN 'owner'
+                 ELSE 'none' END                               AS basis,
+            ROUND(SUM(u.usage_quantity), 4)                    AS total_dbus,
+            ROUND(SUM(u.usage_quantity *
+                COALESCE(lp.pricing.effective_list.default, lp.pricing.default)
+            ), 4)                                              AS total_cost_usd
+        FROM system.billing.usage u
+        LEFT JOIN system.billing.list_prices lp
+            ON u.sku_name = lp.sku_name
+            AND u.cloud   = lp.cloud
+            AND u.usage_unit = lp.usage_unit
+            AND lp.price_end_time IS NULL
+        WHERE u.billing_origin_product IN ({_ai_in})
+          AND u.usage_date >= current_date() - INTERVAL {d} DAYS
+          AND u.workspace_id IS NOT NULL
+        GROUP BY 2, 3, 4, 5
+        HAVING SUM(u.usage_quantity * COALESCE(lp.pricing.effective_list.default, lp.pricing.default)) >= 0.01"""
+    ai_user_rows = _execute_sql(" UNION ALL ".join(_ai_window(d) for d in AI_USER_COST_WINDOWS))
+    print(f"  ✅ {len(ai_user_rows)} AI-product user cost rows")
+except IncompleteBillingDownload:
+    raise
+except Exception as exc:
+    ai_user_rows = None
+    print(f"  ⚠️  AI-product user cost query failed — keeping previous snapshot if any: {exc}")
 
 # COMMAND ----------
 
@@ -720,6 +786,20 @@ elif gw_cost_rows is None and spark.catalog.tableExists(GATEWAY_COST_TABLE):
 else:
     spark.createDataFrame([], GATEWAY_COST_SCHEMA).write.mode("overwrite").saveAsTable(GATEWAY_COST_TABLE)
     print(f"ℹ️  0 rows — empty {GATEWAY_COST_TABLE} written")
+
+# AI-product spend per user
+if ai_user_rows:
+    rows = [(int(r.get("window_days") or 0), r.get("workspace_id",""), r.get("product","") or "",
+             r.get("principal","") or "", r.get("basis","none") or "none",
+             _dec(r.get("total_dbus"), 4), _dec(r.get("total_cost_usd"), 4), now)
+            for r in ai_user_rows]
+    spark.createDataFrame(rows, AI_USER_COST_SCHEMA).write.mode("overwrite").saveAsTable(AI_USER_COST_TABLE)
+    print(f"✅ Wrote {len(ai_user_rows)} rows to {AI_USER_COST_TABLE}")
+elif ai_user_rows is None and spark.catalog.tableExists(AI_USER_COST_TABLE):
+    print(f"  ↺ keeping previous snapshot of {AI_USER_COST_TABLE}")
+else:
+    spark.createDataFrame([], AI_USER_COST_SCHEMA).write.mode("overwrite").saveAsTable(AI_USER_COST_TABLE)
+    print(f"ℹ️  0 rows — empty {AI_USER_COST_TABLE} written")
 
 # COMMAND ----------
 
@@ -833,6 +913,7 @@ result = {
     "user_endpoint_rows": len(user_ep_rows),
     "user_cost_rows": len(user_cost_rows),
     "gateway_cost_rows": len(gw_cost_rows) if gw_cost_rows is not None else "kept_previous",
+    "ai_user_cost_rows": len(ai_user_rows) if ai_user_rows is not None else "kept_previous",
     "tag_cost_rows": len(tag_cost_rows),
     "ext_spend_rows": len(ext_spend_rows),
     "retention_days": RETENTION_DAYS,
