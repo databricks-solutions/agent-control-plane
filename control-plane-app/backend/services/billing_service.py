@@ -895,6 +895,8 @@ def get_all_page_data(
     for r in ai_user_split:
         u = users.setdefault(r["principal"], {"principal": r["principal"], "total_cost_usd": 0.0,
                                               "basis": r.get("basis"), "products": {}})
+        if r.get("basis") != u["basis"]:
+            u["basis"] = "mixed"  # e.g. called a model AND owns a Vector Search endpoint
         cost = float(r.get("total_cost_usd") or 0)
         u["products"][r["product"]] = round(cost, 2)
         u["total_cost_usd"] = round(u["total_cost_usd"] + cost, 2)

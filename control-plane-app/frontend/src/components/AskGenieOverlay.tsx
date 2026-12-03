@@ -84,9 +84,9 @@ const ROUTE_SUGGESTIONS: Array<{ match: (p: string) => boolean; questions: strin
   {
     match: p => p.startsWith('/ai-gateway'),
     questions: [
-      'Which endpoints had the most requests today?',
-      'Top 5 endpoints by token consumption this week',
-      'Daily endpoint usage over the past 14 days',
+      'Which Unity Gateway services had the most requests in the last 7 days?',
+      'Top 5 services by tokens this week',
+      'What share of requests goes to each model creator?',
     ],
   },
   {
@@ -132,16 +132,16 @@ const ROUTE_SUGGESTIONS: Array<{ match: (p: string) => boolean; questions: strin
   {
     match: p => p === '/' || p.startsWith('/governance'),
     questions: [
-      'Top 5 most expensive users this month',
-      'Daily token consumption over the past 14 days',
-      'Cost by endpoint over the past 30 days',
+      'Which users had the highest model spend via Unity Gateway this month?',
+      'Daily model spend trend by SKU over the past 30 days',
+      'Total model spend last month by service tag',
     ],
   },
 ]
 
 const DEFAULT_SUGGESTIONS = [
-  'Daily token consumption over the past 14 days',
-  'Top 5 endpoints by spend this month',
+  'Daily active users over the past 30 days',
+  'Top 5 Unity Gateway services by model spend this month',
   'Which agents had failures today?',
 ]
 

@@ -9,6 +9,7 @@ import {
   ResponsiveContainer,
 } from 'recharts'
 import { LazyChart } from './LazyChart'
+import { useChartColor } from '@/lib/useChartColor'
 import { DB_GRID, DB_AXIS_TEXT, DB_COLORS } from '@/lib/brand'
 
 interface StackedBarChartProps {
@@ -44,6 +45,7 @@ export function StackedBarChart({
   seriesLabels,
 }: StackedBarChartProps) {
   const ttFmt = tooltipFormatter ?? valueFormatter
+  const cc = useChartColor()
   return (
     <LazyChart height={height}>
       <ResponsiveContainer width="100%" height={height}>
@@ -79,7 +81,7 @@ export function StackedBarChart({
               border: `1px solid ${DB_GRID}`,
               fontSize: 13,
               backgroundColor: 'var(--tooltip-bg, #fff)',
-              color: 'var(--tooltip-text, #1f2937)',
+              color: 'var(--tooltip-text, #1B3139)',
             }}
           />
           <Legend wrapperStyle={{ fontSize: 13 }} />
@@ -89,7 +91,7 @@ export function StackedBarChart({
               dataKey={s}
               stackId="x"
               name={seriesLabels?.[s] ?? s}
-              fill={colors?.[s] ?? DB_COLORS[i % DB_COLORS.length]}
+              fill={cc(colors?.[s] ?? DB_COLORS[i % DB_COLORS.length])}
               radius={i === series.length - 1 ? (horizontal ? [0, 4, 4, 0] : [4, 4, 0, 0]) : 0}
             />
           ))}

@@ -3,6 +3,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { StackedBarChart } from '@/components/charts/StackedBarChart'
 import { MODEL_CREATOR_COLORS, sortCreators } from '@/lib/modelCreator'
 import type { ModelCreatorRow } from '@/api/hooks'
+import { useChartColor } from '@/lib/useChartColor'
 
 type Metric = 'requests' | 'tokens' | 'est_spend_usd'
 
@@ -35,6 +36,7 @@ export function ModelCreatorCard({
   defaultMetric?: Metric
 }) {
   const [metric, setMetric] = useState<Metric>(defaultMetric)
+  const cc = useChartColor()
   const creators = useMemo(() => sortCreators(totals.map((t) => t.creator)), [totals])
 
   const series = useMemo(() => {
@@ -104,7 +106,7 @@ export function ModelCreatorCard({
                   <tr key={c} className="border-b border-gray-100 dark:border-gray-700/50">
                     <td className="py-1.5 pr-2">
                       <span className="inline-flex items-center gap-1.5">
-                        <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: MODEL_CREATOR_COLORS[c] ?? '#CBD5E1' }} />
+                        <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: cc(MODEL_CREATOR_COLORS[c] ?? '#C4CCD6') }} />
                         {c}
                       </span>
                     </td>

@@ -10,6 +10,7 @@ import {
   Cell,
 } from 'recharts'
 import { LazyChart } from './LazyChart'
+import { useChartColor } from '@/lib/useChartColor'
 import { DB_RED, DB_GRID, DB_AXIS_TEXT, DB_COLORS } from '@/lib/brand'
 
 interface BarChartProps {
@@ -36,6 +37,7 @@ export function BarChart({
   valueFormatter,
   tooltipFormatter,
 }: BarChartProps) {
+  const cc = useChartColor()
   const mainColor = color ?? DB_RED
   const ttFmt = tooltipFormatter ?? valueFormatter
 
@@ -54,14 +56,14 @@ export function BarChart({
               border: `1px solid ${DB_GRID}`,
               fontSize: 13,
               backgroundColor: 'var(--tooltip-bg, #fff)',
-              color: 'var(--tooltip-text, #1f2937)',
+              color: 'var(--tooltip-text, #1B3139)',
             }}
           />
           <Legend wrapperStyle={{ fontSize: 13 }} />
-          <Bar dataKey={dataKey} fill={mainColor} radius={[4, 4, 0, 0]}>
+          <Bar dataKey={dataKey} fill={cc(mainColor)} radius={[4, 4, 0, 0]}>
             {multiColor &&
               data.map((_, index) => (
-                <Cell key={`cell-${index}`} fill={DB_COLORS[index % DB_COLORS.length]} />
+                <Cell key={`cell-${index}`} fill={cc(DB_COLORS[index % DB_COLORS.length])} />
               ))}
           </Bar>
         </RechartsBarChart>

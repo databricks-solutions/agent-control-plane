@@ -73,8 +73,8 @@ function heatColor(value: number, max: number): string {
 }
 
 function textColor(value: number, max: number): string {
-  if (max === 0 || value === 0) return '#9CA3AF'
-  return (value / max) > 0.5 ? '#FFFFFF' : '#1F2937'
+  if (max === 0 || value === 0) return '#90A5B1'
+  return (value / max) > 0.5 ? '#FFFFFF' : '#1B3139'
 }
 
 export default function AdminPage() {

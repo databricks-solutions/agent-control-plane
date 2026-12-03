@@ -200,6 +200,7 @@ class TestGetAllPageDataShape:
         assert u["window_days"] == 30 and u["attributed_usd"] == 14.0 and u["unattributed_usd"] == 6.0
         assert [x["principal"] for x in u["users"]] == ["alice@x", "bob@x"]
         assert u["users"][0]["products"] == {"MODEL_SERVING": 9.0, "GENIE": 1.0} and u["users"][0]["total_cost_usd"] == 10.0
+        assert u["users"][0]["basis"] == "mixed" and u["users"][1]["basis"] == "owner"
 
     def test_ai_user_window_snaps_up(self):
         cur = _FakeCursor(_happy_routes())

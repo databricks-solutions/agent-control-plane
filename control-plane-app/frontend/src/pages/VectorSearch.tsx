@@ -67,7 +67,7 @@ import {
 } from 'lucide-react'
 import { DB_GRID, DB_AXIS_TEXT } from '@/lib/brand'
 
-const WS_COLORS = ['#E53935', '#3B82F6', '#10B981', '#F59E0B', '#8B5CF6']
+const WS_COLORS = ['#FF3621', '#2272B4', '#00A972', '#FFAB00', '#AB4057']
 
 /* ── helpers ─────────────────────────────────────────────────── */
 
@@ -184,7 +184,7 @@ const TOOLTIP_STYLE = {
   border: `1px solid ${DB_GRID}`,
   fontSize: 13,
   backgroundColor: 'var(--tooltip-bg, #fff)',
-  color: 'var(--tooltip-text, #1f2937)',
+  color: 'var(--tooltip-text, #1B3139)',
 }
 
 /* ── Sort helpers ────────────────────────────────────────────── */
@@ -348,13 +348,13 @@ function OverviewTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
                   />
                   <Legend wrapperStyle={{ fontSize: 13 }} />
                   {productKeys.has('VECTOR_SEARCH') && (
-                    <Line type="monotone" dataKey="VECTOR_SEARCH" stroke="#E53935" strokeWidth={2} dot={false} name="Vector Search" />
+                    <Line type="monotone" dataKey="VECTOR_SEARCH" stroke="#FF3621" strokeWidth={2} dot={false} name="Vector Search" />
                   )}
                   {productKeys.has('LAKEBASE') && (
-                    <Line type="monotone" dataKey="LAKEBASE" stroke="#3B82F6" strokeWidth={2} dot={false} name="Lakebase" />
+                    <Line type="monotone" dataKey="LAKEBASE" stroke="#2272B4" strokeWidth={2} dot={false} name="Lakebase" />
                   )}
                   {productKeys.has('DATABASE') && (
-                    <Line type="monotone" dataKey="DATABASE" stroke="#8B5CF6" strokeWidth={2} dot={false} name="Database" />
+                    <Line type="monotone" dataKey="DATABASE" stroke="#AB4057" strokeWidth={2} dot={false} name="Database" />
                   )}
                 </LineChart>
               </ResponsiveContainer>
@@ -605,8 +605,8 @@ function VectorSearchUsageSection({ days, wsIds }: { days: number; wsIds: string
                   <YAxis tick={{ fontSize: 12, fill: DB_AXIS_TEXT }} tickFormatter={(v: number) => fmtNumber(v)} />
                   <Tooltip formatter={(v: number, name: string) => [fmtNumber(v), name]} contentStyle={TOOLTIP_STYLE} />
                   <Legend wrapperStyle={{ fontSize: 13 }} />
-                  <Line type="monotone" dataKey="queries" stroke="#E53935" strokeWidth={2} dot={false} name="Queries" />
-                  <Line type="monotone" dataKey="errors" stroke="#F59E0B" strokeWidth={2} dot={false} name="Errors" />
+                  <Line type="monotone" dataKey="queries" stroke="#FF3621" strokeWidth={2} dot={false} name="Queries" />
+                  <Line type="monotone" dataKey="errors" stroke="#FFAB00" strokeWidth={2} dot={false} name="Errors" />
                 </LineChart>
               </ResponsiveContainer>
             </LazyChart>
@@ -1101,9 +1101,9 @@ function VectorSearchTab({ days, setDays, selectedWsIds }: { days: number; setDa
                     contentStyle={TOOLTIP_STYLE}
                   />
                   <Legend wrapperStyle={{ fontSize: 13 }} />
-                  <Line type="monotone" dataKey="ingest" stroke="#3B82F6" strokeWidth={2} dot={false} name="Ingest" />
-                  <Line type="monotone" dataKey="serving" stroke="#10B981" strokeWidth={2} dot={false} name="Serving" />
-                  <Line type="monotone" dataKey="storage" stroke="#F59E0B" strokeWidth={2} dot={false} name="Storage" />
+                  <Line type="monotone" dataKey="ingest" stroke="#2272B4" strokeWidth={2} dot={false} name="Ingest" />
+                  <Line type="monotone" dataKey="serving" stroke="#00A972" strokeWidth={2} dot={false} name="Serving" />
+                  <Line type="monotone" dataKey="storage" stroke="#FFAB00" strokeWidth={2} dot={false} name="Storage" />
                 </LineChart>
               </ResponsiveContainer>
             </LazyChart>
@@ -1506,7 +1506,7 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
                     formatter={(v: number) => [`$${v.toFixed(2)}`, 'Cost']}
                     contentStyle={TOOLTIP_STYLE}
                   />
-                  <Line type="monotone" dataKey="cost" stroke="#3B82F6" strokeWidth={2} dot={false} name="Lakebase Cost" />
+                  <Line type="monotone" dataKey="cost" stroke="#2272B4" strokeWidth={2} dot={false} name="Lakebase Cost" />
                 </LineChart>
               </ResponsiveContainer>
             </LazyChart>

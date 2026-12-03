@@ -24,6 +24,7 @@ import { BarChart } from '@/components/charts/BarChart'
 import { DB_CHART } from '@/lib/brand'
 import { ModelCreatorCard } from '@/components/ModelCreatorCard'
 import { StackedBarChart } from '@/components/charts/StackedBarChart'
+import { useChartColor } from '@/lib/useChartColor'
 import { AI_PRODUCT_COLOR, AI_PRODUCT_LABEL, ATTRIBUTION_LABEL, sortAiProducts } from '@/lib/aiProducts'
 import { LayoutDashboard, Layers, Users, Boxes, Tag } from 'lucide-react'
 
@@ -44,6 +45,8 @@ function prettySku(sku: string): string {
 }
 
 function fmtCost(v: number): string {
+  if (!v) return '$0'
+  if (v >= 1_000_000) return `$${(v / 1_000_000).toFixed(2)}M`
   if (v >= 1000) return `$${(v / 1000).toFixed(1)}k`
   if (v >= 1) return `$${v.toFixed(2)}`
   return `$${v.toFixed(4)}`
@@ -262,6 +265,7 @@ function OverviewTab({ data, loading }: { data?: BillingPageData; loading: boole
 /* ── Top users by AI product (Overview tab) ───────────────────── */
 
 function AiTopUsersCard({ users }: { users?: AiUsersSummary }) {
+  const cc = useChartColor()
   const rows = users?.users || []
   const { sort, toggle } = useSort<string>('total', 'desc')
   const [page, setPage] = useState(0)
@@ -309,7 +313,7 @@ function AiTopUsersCard({ users }: { users?: AiUsersSummary }) {
                   <td className="py-2 px-2 text-right tabular-nums">{fmtCost(u.total_cost_usd)}</td>
                   <td className="py-2 px-2">
                     <span className="inline-flex items-center gap-1.5">
-                      <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: AI_PRODUCT_COLOR[topProduct(u)] ?? '#CBD5E1' }} />
+                      <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: cc(AI_PRODUCT_COLOR[topProduct(u)] ?? '#C4CCD6') }} />
                       {AI_PRODUCT_LABEL[topProduct(u)] ?? topProduct(u)}
                     </span>
                   </td>
@@ -332,6 +336,7 @@ const topProduct = (u: AiUserRow) =>
 /* ── AI product breakdown (Overview tab) ──────────────────────── */
 
 function AiProductTable({ products, total }: { products: BillingPageData['ai_products']; total: number }) {
+  const cc = useChartColor()
   const { sort, toggle } = useSort<string>('cost', 'desc')
   const sorted = useMemo(() => sortRows(products, sort, (r: any, k) => {
     if (k === 'product') return (AI_PRODUCT_LABEL[r.product] ?? r.product).toLowerCase()
@@ -362,7 +367,7 @@ function AiProductTable({ products, total }: { products: BillingPageData['ai_pro
                   <tr key={r.product} className="border-b border-gray-100 dark:border-gray-700/50">
                     <td className="py-2 px-2">
                       <span className="inline-flex items-center gap-1.5">
-                        <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: AI_PRODUCT_COLOR[r.product] ?? '#CBD5E1' }} />
+                        <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: cc(AI_PRODUCT_COLOR[r.product] ?? '#C4CCD6') }} />
                         {AI_PRODUCT_LABEL[r.product] ?? r.product}
                       </span>
                     </td>
@@ -370,7 +375,7 @@ function AiProductTable({ products, total }: { products: BillingPageData['ai_pro
                     <td className="py-2 px-2 text-right">
                       <div className="flex items-center justify-end gap-2">
                         <div className="w-20 h-2 bg-gray-100 dark:bg-gray-700 rounded-full overflow-hidden">
-                          <div className="h-full rounded-full" style={{ width: `${Math.min(pct, 100)}%`, backgroundColor: AI_PRODUCT_COLOR[r.product] ?? DB_CHART.primary }} />
+                          <div className="h-full rounded-full" style={{ width: `${Math.min(pct, 100)}%`, backgroundColor: cc(AI_PRODUCT_COLOR[r.product] ?? DB_CHART.primary) }} />
                         </div>
                         <span className="text-gray-500 dark:text-gray-400 w-12 text-right text-xs tabular-nums">{pct.toFixed(1)}%</span>
                       </div>
