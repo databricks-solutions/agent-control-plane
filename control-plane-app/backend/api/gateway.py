@@ -443,6 +443,19 @@ def usage_explorer(
         allowed_workspace_ids=get_allowed_workspace_ids(user))
 
 
+@router.get("/smart-routing")
+def smart_routing(
+    days: int = Query(30, ge=1, le=90, description="snapped up to 7 / 30 / 90"),
+    workspace_ids: Optional[str] = Query(None, description="comma-separated; intersected with the caller's scope"),
+    coding_agent: Optional[str] = Query(None),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Smart routing for coding agents: savings vs baseline, routed share, model mix."""
+    selected = [w.strip() for w in (workspace_ids or "").split(",") if w.strip()]
+    return gateway_insights_service.get_smart_routing(
+        days, selected, coding_agent or None, allowed_workspace_ids=get_allowed_workspace_ids(user))
+
+
 @router.get("/daily-activity")
 def daily_activity(user: UserInfo = Depends(get_current_user)):
     """Daily active / MCP / coding-agent users (account-wide)."""

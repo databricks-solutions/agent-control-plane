@@ -2402,3 +2402,41 @@ export function useWorkspaceCostTrend(days = 30, workspaceIds: string[] = []) {
     },
   })
 }
+
+/* ── Smart routing (coding agents) ── */
+export interface SmartRoutingAgent {
+  coding_agent: string; baseline_model: string | null; requests: number; routed_requests: number
+  routed_share: number | null; routed_spend_usd: number; baseline_spend_usd: number
+  est_savings_usd: number | null; pct_saved: number | null; unpriced_routed_tokens: number
+}
+export interface SmartRoutingKpis {
+  est_savings_usd: number | null; pct_saved: number | null; routed_spend_usd: number; baseline_spend_usd: number
+  requests: number; routed_requests: number; routed_request_share: number | null
+  sessions: number; routed_sessions: number; routed_session_share: number | null
+  users: number; routed_users: number; routed_user_share: number | null
+  unpriced_routed_tokens: number; approx_distinct: boolean
+}
+export interface SmartRouting {
+  window_days: number; coding_agent: string | null; scoped: boolean; available: boolean
+  kpis: Partial<SmartRoutingKpis>
+  agents: SmartRoutingAgent[]
+  weekly: Array<{ week: string; routed_spend_usd: number; baseline_spend_usd: number; est_savings_usd: number }>
+  daily: Array<{ usage_date: string; sessions: number; routed_sessions: number; users: number; routed_users: number }>
+  model_mix: { routed: Array<{ creator: string; requests: number; tokens: number }>; not_routed: Array<{ creator: string; requests: number; tokens: number }> }
+  top_routed_models: Array<{ destination_model: string; creator: string; requests: number; tokens: number; est_spend_usd: number }>
+  routers: Array<{ router_name: string; requests: number; tokens: number; est_savings_usd: number; first_seen: string | null; last_seen: string | null }>
+  options: { workspaces: string[]; agents: string[] }
+  opt_out_reported: boolean
+}
+
+export function useSmartRouting(f: { days: number; workspace_ids?: string[]; coding_agent?: string }) {
+  const params: Record<string, string> = { days: String(f.days) }
+  if (f.workspace_ids?.length) params.workspace_ids = f.workspace_ids.join(',')
+  if (f.coding_agent) params.coding_agent = f.coding_agent
+  return useQuery({
+    queryKey: ['gateway', 'smart-routing', params],
+    queryFn: async () => (await apiClient.get('/gateway/smart-routing', { params })).data as SmartRouting,
+    staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
+  })
+}

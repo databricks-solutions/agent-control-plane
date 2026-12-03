@@ -55,6 +55,7 @@ import OperationsRTPage from './OperationsRT'
 import { useSearchParams } from 'react-router-dom'
 import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
 import { ModelCreatorCard } from '@/components/ModelCreatorCard'
+import { SmartRoutingTab } from '@/components/SmartRoutingTab'
 import { RefreshButton } from '@/components/RefreshButton'
 import { formatAsOf } from '@/lib/formatters'
 import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
@@ -99,6 +100,7 @@ import {
   Terminal,
   Gauge,
   Tag,
+  Shuffle,
 } from 'lucide-react'
 
 /* ── tab definitions ─────────────────────────────────────────── */
@@ -106,6 +108,7 @@ const baseTabs = [
   { id: 'services', label: 'Services', icon: Layers },
   { id: 'unity', label: 'Usage', icon: Activity },
   { id: 'coding', label: 'Coding Agents', icon: Terminal },
+  { id: 'routing', label: 'Smart Routing', icon: Shuffle },
   { id: 'performance', label: 'Performance', icon: Gauge },
   { id: 'budgets', label: 'Budgets', icon: Wallet },
   { id: 'legacy', label: 'Legacy AI Gateway', icon: Archive },
@@ -142,7 +145,7 @@ const legacyTabs = [
   { id: 'rate-limits', label: 'Rate Limits & Guardrails', icon: ShieldAlert },
 ] as const
 
-type TabId = 'services' | 'unity' | 'coding' | 'performance' | 'budgets' | 'legacy'
+type TabId = 'services' | 'unity' | 'coding' | 'routing' | 'performance' | 'budgets' | 'legacy'
 type LegacyTabId = 'overview' | 'usage' | 'operations' | 'inventory' | 'metrics' | 'permissions' | 'rate-limits'
 
 export default function AIGatewayPage() {
@@ -267,6 +270,9 @@ export default function AIGatewayPage() {
 
       {/* Coding agents — session_metadata */}
       {activeTab === 'coding' && <CodingAgentsTab />}
+
+      {/* Smart routing — savings vs baseline, routed share, model mix */}
+      {activeTab === 'routing' && <SmartRoutingTab />}
 
       {/* Performance — per-model latency / TTFB / throughput, token mix, throttling, fallbacks */}
       {activeTab === 'performance' && (

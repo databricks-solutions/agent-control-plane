@@ -189,3 +189,93 @@ class TestModelCreator:
         out, _ = self._run({"SUM(throttled_count) AS throttled": [{"requests": 5}]}, fail=True)
         assert out["by_creator"] == {"totals": [], "trend": []}
         assert out["totals"]["requests"] == 5
+
+
+class TestSmartRouting:
+    AGENTS = [
+        {"coding_agent": "codex", "baseline_model": "gpt-6-1-sol", "requests": 1000, "routed_requests": 100,
+         "routed_spend": 30.0, "baseline_spend": 20.0, "unpriced_tokens": 0},
+        {"coding_agent": "claude-code", "baseline_model": "claude-opus-5-5", "requests": 9000, "routed_requests": 300,
+         "routed_spend": 50.0, "baseline_spend": 80.0, "unpriced_tokens": 500},
+        {"coding_agent": "ucode", "baseline_model": "", "requests": 10, "routed_requests": 5,
+         "routed_spend": 0.0, "baseline_spend": 0.0, "unpriced_tokens": 900},
+        {"coding_agent": "Genie", "baseline_model": "", "requests": 50000, "routed_requests": 0,
+         "routed_spend": 0.0, "baseline_spend": 0.0, "unpriced_tokens": 0},
+    ]
+
+    def _run(self, answers=None, **kw):
+        from backend.services import gateway_insights_service as g
+        base = {"GROUP BY coding_agent": self.AGENTS,
+                "FROM uag_smart_routing_totals": [{"sessions": 1000, "routed_sessions": 20, "users": 100, "routed_users": 9}]}
+        rec = _Recorder({**base, **(answers or {})})
+        with patch(f"{SVC}.execute_query", rec):
+            return g.get_smart_routing(**kw), rec
+
+    def test_savings_net_of_costlier_routing_and_agents_without_baseline(self):
+        out, _ = self._run(allowed_workspace_ids=None)
+        k = out["kpis"]
+        # claude-code saves 30, codex costs 10 more → net 20 of 100 baseline; ucode / Genie have no baseline
+        assert k["est_savings_usd"] == 20.0 and k["pct_saved"] == 20.0
+        assert k["routed_requests"] == 405 and k["unpriced_routed_tokens"] == 1400
+        assert (k["routed_session_share"], k["routed_user_share"]) == (2.0, 9.0)
+        by = {a["coding_agent"]: a for a in out["agents"]}
+        assert by["codex"]["est_savings_usd"] == -10.0 and by["ucode"]["est_savings_usd"] is None
+        assert out["agents"][-1]["coding_agent"] == "Genie"          # never-routed agents sort last
+        assert out["options"]["agents"] == ["codex", "claude-code", "ucode"]
+        assert out["opt_out_reported"] is False
+
+    def test_agent_filter_narrows_kpis_and_totals(self):
+        out, rec = self._run(coding_agent="codex", allowed_workspace_ids=None)
+        assert out["kpis"]["est_savings_usd"] == -10.0 and out["kpis"]["requests"] == 1000
+        tot = [c for c in rec.calls if "uag_smart_routing_totals" in c[0]][0]
+        assert tot[1]["agent"] == "codex" and "workspace_id = '*'" in tot[0]
+        assert out["kpis"]["approx_distinct"] is False
+
+    def test_window_snaps_up(self):
+        out, rec = self._run(days=14, allowed_workspace_ids=None)
+        assert out["window_days"] == 30
+        assert [c for c in rec.calls if "uag_smart_routing_totals" in c[0]][0][1]["d"] == 30
+
+    def test_scoped_caller_sums_own_workspaces(self):
+        out, rec = self._run(workspace_ids=["ws1", "ws9"], allowed_workspace_ids=["ws1", "ws2"])
+        assert all(c[1].get("ws") in (["ws1"], ["ws1", "ws2"]) for c in rec.calls if "ws" in c[1])
+        tot = [c for c in rec.calls if "uag_smart_routing_totals" in c[0]][0]
+        assert tot[1]["ws"] == ["ws1"] and out["kpis"]["approx_distinct"] is False
+        out2, _ = self._run(allowed_workspace_ids=["ws1", "ws2"])
+        assert out2["kpis"]["approx_distinct"] is True
+
+    def test_scoped_caller_cannot_widen(self):
+        out, rec = self._run(workspace_ids=["ws9"], allowed_workspace_ids=["ws1"])
+        assert rec.calls == [] and out["available"] is False
+
+    def test_weekly_mix_and_routers(self):
+        out, _ = self._run({
+            "GROUP BY usage_date ORDER BY usage_date": [
+                {"usage_date": date(2026, 12, 1), "routed_spend": 5.0, "baseline_spend": 8.0},   # Tue
+                {"usage_date": date(2026, 12, 3), "routed_spend": 1.0, "baseline_spend": 2.0},   # Thu, same week
+                {"usage_date": date(2026, 11, 29), "routed_spend": 1.0, "baseline_spend": 1.5}],  # Sun, prior week
+            "GROUP BY routed, model_creator": [
+                {"routed": True, "model_creator": "Open source", "destination_model": "glm-5-3", "requests": 7, "tokens": 70, "est_spend_usd": 0.1},
+                {"routed": False, "model_creator": "Anthropic", "destination_model": "claude-opus-5-5", "requests": 90, "tokens": 900, "est_spend_usd": 9.0},
+                {"routed": False, "model_creator": "Anthropic", "destination_model": "claude-sonnet-5", "requests": 10, "tokens": 50, "est_spend_usd": 1.0}],
+            "GROUP BY router_name": [{"router_name": "task_v3", "requests": 4, "tokens": 40, "routed_spend": 1.0,
+                                      "baseline_spend": 3.0, "first_seen": date(2026, 10, 1), "last_seen": date(2026, 12, 2)}],
+        }, allowed_workspace_ids=None)
+        assert out["weekly"] == [
+            {"week": "2026-11-23", "routed_spend_usd": 1.0, "baseline_spend_usd": 1.5, "est_savings_usd": 0.5},
+            {"week": "2026-11-30", "routed_spend_usd": 6.0, "baseline_spend_usd": 10.0, "est_savings_usd": 4.0}]
+        assert out["model_mix"]["not_routed"] == [{"creator": "Anthropic", "requests": 100, "tokens": 950}]
+        assert out["top_routed_models"][0]["destination_model"] == "glm-5-3"
+        assert out["routers"][0]["est_savings_usd"] == 2.0 and out["routers"][0]["last_seen"] == "2026-12-02"
+
+    def test_missing_tables_return_empty_shape(self):
+        from backend.services import gateway_insights_service as g
+        with patch(f"{SVC}.execute_query", _Recorder(fail=True)):
+            out = g.get_smart_routing(allowed_workspace_ids=None)
+        assert out["available"] is False and out["kpis"] == {} and out["weekly"] == []
+
+    def test_route(self, app_client):
+        with patch("backend.api.gateway.get_allowed_workspace_ids", return_value=None), \
+             patch(f"{SVC}.execute_query", _Recorder()):
+            r = app_client.get("/api/v1/gateway/smart-routing?days=7&coding_agent=codex")
+        assert r.status_code == 200 and r.json()["window_days"] == 7 and r.json()["coding_agent"] == "codex"

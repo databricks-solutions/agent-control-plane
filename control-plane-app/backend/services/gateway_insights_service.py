@@ -560,3 +560,202 @@ def get_request_tag_coverage(allowed_workspace_ids: Optional[List[str]] = None) 
         "tag_keys": [{"tag_key": r.get("tag_key"), "requests": _int(r.get("requests")),
                       "services": _int(r.get("services"))} for r in keys if r.get("tag_key")],
     }
+
+
+# ── Smart routing (coding agents) ────────────────────────────────────────────
+
+SR_WINDOWS = (7, 30, 90)  # windows workflow 11 keeps exact distinct totals for
+
+
+def _scope(selected: List[str], allowed: Optional[List[str]]) -> Optional[List[str]]:
+    """Page selection ∩ caller scope (narrows, never widens). None = unrestricted."""
+    selected = [w for w in selected if w]
+    if allowed is None:
+        return selected or None
+    allowed_set = set(allowed)
+    return [w for w in selected if w in allowed_set] if selected else list(allowed)
+
+
+def _pct(part: float, whole: float, digits: int = 1) -> Optional[float]:
+    return round(part * 100.0 / whole, digits) if whole else None
+
+
+def get_smart_routing(
+    days: int = 30,
+    workspace_ids: Optional[List[str]] = None,
+    coding_agent: Optional[str] = None,
+    allowed_workspace_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Smart routing for coding agents: estimated savings against each agent's baseline
+    model, routed share of requests / sessions / users, weekly savings, daily sessions
+    and users, and the model mix routed vs not.
+
+    A request is routed when the gateway logged a smart-router name; sessions and users
+    count as routed when any of their requests were. Savings use per-model blended
+    $/token from billing; routed tokens on a model without a rate are reported as
+    unpriced instead of counting as savings. Opt-out isn't logged by the platform.
+    """
+    window = next((w for w in SR_WINDOWS if w >= int(days or 30)), SR_WINDOWS[-1])
+    scope = _scope(workspace_ids or [], allowed_workspace_ids)
+    agent = (coding_agent or "").strip() or None
+    empty: Dict[str, Any] = {
+        "window_days": window, "coding_agent": agent, "scoped": allowed_workspace_ids is not None,
+        "available": False, "kpis": {}, "agents": [], "weekly": [], "daily": [],
+        "model_mix": {"routed": [], "not_routed": []}, "top_routed_models": [], "routers": [],
+        "options": {"workspaces": [], "agents": []}, "opt_out_reported": False,
+    }
+    if scope is not None and not scope:
+        return empty
+
+    lo = date.today() - timedelta(days=window)
+    base_where = ["usage_date >= %(lo)s"]
+    params: Dict[str, Any] = {"lo": lo}
+    if scope is not None:
+        base_where.append("workspace_id = ANY(%(ws)s)")
+        params["ws"] = scope
+    w_all = " AND ".join(base_where)              # every agent (agent table + options)
+    w = w_all + (" AND coding_agent = %(agent)s" if agent else "")
+    if agent:
+        params["agent"] = agent
+
+    # Savings only where both rates are known (baseline_spend_usd is NULL otherwise).
+    priced = "routed AND baseline_spend_usd IS NOT NULL"
+    by_agent = _q(f"""SELECT coding_agent, MAX(baseline_model) AS baseline_model, SUM(requests) AS requests,
+                             SUM(CASE WHEN routed THEN requests ELSE 0 END) AS routed_requests,
+                             SUM(CASE WHEN {priced} THEN est_spend_usd ELSE 0 END) AS routed_spend,
+                             SUM(CASE WHEN {priced} THEN baseline_spend_usd ELSE 0 END) AS baseline_spend,
+                             SUM(CASE WHEN routed AND baseline_spend_usd IS NULL THEN tokens ELSE 0 END) AS unpriced_tokens
+                      FROM uag_smart_routing_daily WHERE {w_all}
+                      GROUP BY coding_agent ORDER BY requests DESC""", params, "smart routing by agent")
+    if not by_agent:
+        return empty
+
+    agents = []
+    for r in by_agent:
+        routed_spend, baseline = _num(r.get("routed_spend")), _num(r.get("baseline_spend"))
+        req, routed_req = _int(r.get("requests")), _int(r.get("routed_requests"))
+        agents.append({
+            "coding_agent": r.get("coding_agent") or "unknown",
+            "baseline_model": r.get("baseline_model") or None,
+            "requests": req, "routed_requests": routed_req, "routed_share": _pct(routed_req, req, 2),
+            "routed_spend_usd": round(routed_spend, 2), "baseline_spend_usd": round(baseline, 2),
+            "est_savings_usd": round(baseline - routed_spend, 2) if r.get("baseline_model") else None,
+            "pct_saved": _pct(baseline - routed_spend, baseline) if r.get("baseline_model") else None,
+            "unpriced_routed_tokens": _int(r.get("unpriced_tokens")),
+        })
+    picked = [a for a in agents if not agent or a["coding_agent"] == agent]
+
+    # Exact distinct sessions / users: '*' rolls up across workspaces and / or agents.
+    # With several scoped workspaces we sum per-workspace rows (a user active in two
+    # workspaces counts twice) and say so.
+    t_params: Dict[str, Any] = {"d": window, "agent": agent or "*"}
+    if scope is None:
+        t_where = "workspace_id = '*'"
+    else:
+        t_where = "workspace_id = ANY(%(ws)s)"
+        t_params["ws"] = scope
+    tot = _q(f"""SELECT SUM(sessions) AS sessions, SUM(routed_sessions) AS routed_sessions,
+                        SUM(users) AS users, SUM(routed_users) AS routed_users
+                 FROM uag_smart_routing_totals
+                 WHERE window_days = %(d)s AND coding_agent = %(agent)s AND {t_where}""",
+             t_params, "smart routing totals")
+    t = tot[0] if tot else {}
+
+    req = sum(a["requests"] for a in picked)
+    routed_req = sum(a["routed_requests"] for a in picked)
+    with_baseline = [a for a in picked if a["baseline_model"]]
+    routed_spend = sum(a["routed_spend_usd"] for a in with_baseline)
+    baseline = sum(a["baseline_spend_usd"] for a in with_baseline)
+    sessions, routed_sessions = _int(t.get("sessions")), _int(t.get("routed_sessions"))
+    users, routed_users = _int(t.get("users")), _int(t.get("routed_users"))
+    kpis = {
+        "est_savings_usd": round(baseline - routed_spend, 2) if with_baseline else None,
+        "pct_saved": _pct(baseline - routed_spend, baseline) if with_baseline else None,
+        "routed_spend_usd": round(routed_spend, 2), "baseline_spend_usd": round(baseline, 2),
+        "requests": req, "routed_requests": routed_req, "routed_request_share": _pct(routed_req, req, 2),
+        "sessions": sessions, "routed_sessions": routed_sessions,
+        "routed_session_share": _pct(routed_sessions, sessions, 2),
+        "users": users, "routed_users": routed_users, "routed_user_share": _pct(routed_users, users),
+        "unpriced_routed_tokens": sum(a["unpriced_routed_tokens"] for a in picked),
+        "approx_distinct": scope is not None and len(scope) > 1,
+    }
+
+    # Weekly savings (Monday weeks), agents with a baseline only.
+    weekly: Dict[str, Dict[str, float]] = {}
+    for r in _q(f"""SELECT usage_date, SUM(est_spend_usd) AS routed_spend, SUM(baseline_spend_usd) AS baseline_spend
+                    FROM uag_smart_routing_daily
+                    WHERE {w} AND {priced} AND COALESCE(baseline_model, '') <> ''
+                    GROUP BY usage_date ORDER BY usage_date""", params, "smart routing weekly"):
+        d = _parse_date(r.get("usage_date"))
+        if not d:
+            continue
+        wk = (d - timedelta(days=d.weekday())).isoformat()
+        b = weekly.setdefault(wk, {"week": wk, "routed_spend_usd": 0.0, "baseline_spend_usd": 0.0})
+        b["routed_spend_usd"] += _num(r.get("routed_spend"))
+        b["baseline_spend_usd"] += _num(r.get("baseline_spend"))
+    weekly_rows = []
+    for wk in sorted(weekly):
+        b = weekly[wk]
+        weekly_rows.append({"week": wk, "routed_spend_usd": round(b["routed_spend_usd"], 2),
+                            "baseline_spend_usd": round(b["baseline_spend_usd"], 2),
+                            "est_savings_usd": round(b["baseline_spend_usd"] - b["routed_spend_usd"], 2)})
+
+    daily = [{"usage_date": str(r["usage_date"]), "sessions": _int(r.get("sessions")),
+              "routed_sessions": _int(r.get("routed_sessions")), "users": _int(r.get("users")),
+              "routed_users": _int(r.get("routed_users"))}
+             for r in _q(f"""SELECT usage_date, SUM(sessions) AS sessions, SUM(routed_sessions) AS routed_sessions,
+                                    SUM(users) AS users, SUM(routed_users) AS routed_users
+                             FROM uag_smart_routing_activity WHERE {w}
+                             GROUP BY usage_date ORDER BY usage_date""", params, "smart routing activity")
+             if r.get("usage_date")]
+
+    mix: Dict[str, Dict[str, Dict[str, Any]]] = {"routed": {}, "not_routed": {}}
+    models: List[Dict[str, Any]] = []
+    for r in _q(f"""SELECT routed, model_creator, destination_model, SUM(requests) AS requests,
+                           SUM(tokens) AS tokens, SUM(est_spend_usd) AS est_spend_usd
+                    FROM uag_smart_routing_daily WHERE {w} AND destination_model <> ''
+                    GROUP BY routed, model_creator, destination_model""", params, "smart routing model mix"):
+        side = "routed" if r.get("routed") else "not_routed"
+        creator = r.get("model_creator") or "Other"
+        c = mix[side].setdefault(creator, {"creator": creator, "requests": 0, "tokens": 0})
+        c["requests"] += _int(r.get("requests"))
+        c["tokens"] += _int(r.get("tokens"))
+        if side == "routed":
+            models.append({"destination_model": r.get("destination_model"), "creator": creator,
+                           "requests": _int(r.get("requests")), "tokens": _int(r.get("tokens")),
+                           "est_spend_usd": round(_num(r.get("est_spend_usd")), 2)})
+
+    routers = []
+    for r in _q(f"""SELECT router_name, SUM(requests) AS requests, SUM(tokens) AS tokens,
+                           SUM(CASE WHEN baseline_spend_usd IS NOT NULL THEN est_spend_usd ELSE 0 END) AS routed_spend,
+                           SUM(COALESCE(baseline_spend_usd, 0)) AS baseline_spend,
+                           MIN(usage_date) AS first_seen, MAX(usage_date) AS last_seen
+                    FROM uag_smart_routing_daily WHERE {w} AND routed
+                    GROUP BY router_name ORDER BY requests DESC""", params, "smart routing routers"):
+        routers.append({"router_name": r.get("router_name"), "requests": _int(r.get("requests")),
+                        "tokens": _int(r.get("tokens")),
+                        "est_savings_usd": round(_num(r.get("baseline_spend")) - _num(r.get("routed_spend")), 2),
+                        "first_seen": str(r["first_seen"]) if r.get("first_seen") else None,
+                        "last_seen": str(r["last_seen"]) if r.get("last_seen") else None})
+
+    opt_where, opt_params = "", {}
+    if allowed_workspace_ids is not None:
+        opt_where, opt_params = "WHERE workspace_id = ANY(%(ws)s)", {"ws": list(allowed_workspace_ids)}
+    workspaces = [r["workspace_id"] for r in _q(
+        f"SELECT DISTINCT workspace_id FROM uag_smart_routing_activity {opt_where} ORDER BY workspace_id LIMIT 1000",
+        opt_params, "smart routing workspace options") if r.get("workspace_id")]
+
+    return {
+        **empty,
+        "available": True,
+        "kpis": kpis,
+        # agents that were ever routed first, then by traffic
+        "agents": sorted(agents, key=lambda a: (a["routed_requests"] == 0, -a["requests"])),
+        "weekly": weekly_rows,
+        "daily": daily,
+        "model_mix": {k: sorted(v.values(), key=lambda c: -c["requests"]) for k, v in mix.items()},
+        "top_routed_models": sorted(models, key=lambda m: -m["requests"])[:15],
+        "routers": routers,
+        "options": {"workspaces": workspaces,
+                    "agents": [a["coding_agent"] for a in agents if a["routed_requests"] > 0]},
+    }

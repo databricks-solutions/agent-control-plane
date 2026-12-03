@@ -2316,6 +2316,30 @@ _PARITY = [
         tag_key TEXT NOT NULL, requests BIGINT DEFAULT 0, services BIGINT DEFAULT 0, {_TS},
         PRIMARY KEY (tag_key))""",
      ["tag_key", "requests", "services", "discovered_at"]),
+    # Smart routing (coding agents) — Unity Gateway › Smart Routing.
+    ("uag_smart_routing_daily", f"""CREATE TABLE IF NOT EXISTS uag_smart_routing_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', coding_agent TEXT NOT NULL,
+        routed BOOLEAN NOT NULL DEFAULT FALSE, router_name TEXT NOT NULL DEFAULT '',
+        destination_model TEXT NOT NULL DEFAULT '', model_creator TEXT, baseline_model TEXT,
+        requests BIGINT DEFAULT 0, tokens BIGINT DEFAULT 0, est_spend_usd DOUBLE PRECISION DEFAULT 0,
+        baseline_spend_usd DOUBLE PRECISION, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, coding_agent, router_name, destination_model))""",
+     ["usage_date", "workspace_id", "coding_agent", "routed", "router_name", "destination_model", "model_creator",
+      "baseline_model", "requests", "tokens", "est_spend_usd", "baseline_spend_usd", "discovered_at"]),
+    ("uag_smart_routing_activity", f"""CREATE TABLE IF NOT EXISTS uag_smart_routing_activity (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', coding_agent TEXT NOT NULL,
+        sessions BIGINT DEFAULT 0, routed_sessions BIGINT DEFAULT 0, users BIGINT DEFAULT 0,
+        routed_users BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, coding_agent))""",
+     ["usage_date", "workspace_id", "coding_agent", "sessions", "routed_sessions", "users", "routed_users",
+      "discovered_at"]),
+    ("uag_smart_routing_totals", f"""CREATE TABLE IF NOT EXISTS uag_smart_routing_totals (
+        window_days INT NOT NULL, workspace_id TEXT NOT NULL, coding_agent TEXT NOT NULL,
+        sessions BIGINT DEFAULT 0, routed_sessions BIGINT DEFAULT 0, users BIGINT DEFAULT 0,
+        routed_users BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (window_days, workspace_id, coding_agent))""",
+     ["window_days", "workspace_id", "coding_agent", "sessions", "routed_sessions", "users", "routed_users",
+      "discovered_at"]),
 ]
 parity_sync_counts = {}
 for _tbl, _ddl, _cols in _PARITY:
