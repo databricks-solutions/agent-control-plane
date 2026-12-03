@@ -42,12 +42,18 @@ function TagPicker({ options, selected, onSelect }: {
     const keys = Array.from(byKey.values()).sort((a, b) => b.cost - a.cost)
     return [...keys, ...pairs.sort((a, b) => b.cost - a.cost)]
   }, [options])
+  // Without a search: the 15 biggest keys, then the biggest key = value pairs.
+  const initial = useMemo(() => {
+    const keys = choices.filter((c) => c.value === null).slice(0, 15)
+    const pairs = choices.filter((c) => c.value !== null).slice(0, 60)
+    return [...keys, ...pairs]
+  }, [choices])
 
   const filtered = useMemo(() => {
     const n = q.trim().toLowerCase()
-    const list = n ? choices.filter((c) => `${c.key} ${c.value ?? ''}`.toLowerCase().includes(n)) : choices
-    return list.slice(0, 60)
-  }, [choices, q])
+    if (!n) return initial
+    return choices.filter((c) => `${c.key} ${c.value ?? ''}`.toLowerCase().includes(n)).slice(0, 200)
+  }, [choices, initial, q])
 
   useEffect(() => { setHi(0) }, [q, open])
   useEffect(() => {
@@ -197,7 +203,7 @@ export function TagSpendCard({ range, workspaceIds }: { range: RangeParams & { g
         {sel && sel.value !== null && d && (
           <div className="space-y-5">
             <dl className="grid grid-cols-3 gap-3 text-xs">
-              {[['Spend', fmtCost(d.total_cost_usd)], ['Services', String(d.services)], ['Users', String(d.users)]].map(([k, v]) => (
+              {[['Spend', fmtCost(d.total_cost_usd)], ['Services', d.services.toLocaleString()], ['Users', d.users.toLocaleString()]].map(([k, v]) => (
                 <div key={k} className="rounded-md bg-gray-50 dark:bg-gray-800/60 px-3 py-2">
                   <dt className="text-gray-500 dark:text-gray-400">{k}</dt>
                   <dd className="text-sm font-semibold tabular-nums mt-0.5">{v}</dd>
@@ -208,7 +214,7 @@ export function TagSpendCard({ range, workspaceIds }: { range: RangeParams & { g
               <div>
                 <div className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Spend per {range.grain}</div>
                 <BarChart data={trend} dataKey="value" nameKey="name" color={DB_CHART.primary} height={200}
-                          valueFormatter={(v) => fmtCost(Number(v))} />
+                          seriesName="Spend" legend={false} valueFormatter={(v) => fmtCost(Number(v))} />
               </div>
             )}
             <div className="grid grid-cols-1 md:grid-cols-3 gap-6">

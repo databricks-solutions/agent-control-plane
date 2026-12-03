@@ -25,6 +25,10 @@ interface BarChartProps {
   valueFormatter?: (v: any) => string
   /** Formatter for tooltip values (full precision, defaults to valueFormatter). */
   tooltipFormatter?: (v: any) => string
+  /** Series name shown in the tooltip (defaults to dataKey). */
+  seriesName?: string
+  /** Show the legend (a single-series chart usually doesn't need one). */
+  legend?: boolean
 }
 
 export function BarChart({
@@ -36,6 +40,8 @@ export function BarChart({
   height = 300,
   valueFormatter,
   tooltipFormatter,
+  seriesName,
+  legend = true,
 }: BarChartProps) {
   const cc = useChartColor()
   const mainColor = color ?? DB_RED
@@ -59,8 +65,8 @@ export function BarChart({
               color: 'var(--tooltip-text, #1B3139)',
             }}
           />
-          <Legend wrapperStyle={{ fontSize: 13 }} />
-          <Bar dataKey={dataKey} fill={cc(mainColor)} radius={[4, 4, 0, 0]}>
+          {legend && <Legend wrapperStyle={{ fontSize: 13 }} />}
+          <Bar dataKey={dataKey} name={seriesName ?? dataKey} fill={cc(mainColor)} radius={[4, 4, 0, 0]}>
             {multiColor &&
               data.map((_, index) => (
                 <Cell key={`cell-${index}`} fill={cc(DB_COLORS[index % DB_COLORS.length])} />
