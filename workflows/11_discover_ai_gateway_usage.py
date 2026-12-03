@@ -795,8 +795,9 @@ _RATE_CTE = f"""
         FROM {_U} AND endpoint_id IS NOT NULL
         GROUP BY 1
     ),
+    -- DOUBLE: DECIMAL ÷ BIGINT keeps 6 decimal places, which rounds every $/token to 0 or 1e-6.
     rate AS (
-        SELECT b.endpoint_id, b.cost, b.cost / NULLIF(t.tokens, 0) AS usd_per_token
+        SELECT b.endpoint_id, b.cost, CAST(b.cost AS DOUBLE) / NULLIF(t.tokens, 0) AS usd_per_token
         FROM bill b JOIN toks t ON b.endpoint_id = t.endpoint_id
     )"""
 
@@ -1121,12 +1122,143 @@ n_tag_keys = _spark_snapshot(f"""
     "tag_key STRING, requests BIGINT, services BIGINT",
     "Request-tag keys")
 
+# 13–15. Smart routing (coding agents). The router is per request: a request is routed when
+# session_metadata.smart_router_name is set; a session / user counts as routed when any of
+# its requests were. Savings = what the routed requests' tokens would have cost on the
+# agent's baseline model minus what they cost on the model the router picked, both at a
+# blended per-model $/token from billing (usage_metadata.ai_gateway.destination_model —
+# per model, not per endpoint: one endpoint can serve many models). Baselines follow the
+# built-in dashboard; agents without one get no savings figure. No opt-out field exists.
+SR_DAYS = 90
+SR_WINDOWS = (7, 30, 90)
+SMART_ROUTING_BASELINES = {
+    "claude-code": "claude-opus-5-5", "claude-desktop": "claude-opus-5-5",
+    "codex": "gpt-6-1-sol", "codex-desktop": "gpt-6-1-sol",
+}
+_SR_U = (f"system.ai_gateway.usage WHERE event_time >= current_timestamp() - INTERVAL {SR_DAYS} DAYS "
+         "AND session_metadata.coding_agent IS NOT NULL AND session_metadata.coding_agent != ''")
+_sr_baselines = ", ".join(f"('{a}', '{m}')" for a, m in SMART_ROUTING_BASELINES.items())
+_SR_RATE_CTE = f"""
+    mbill AS (
+        SELECT u.usage_metadata.ai_gateway.destination_model AS model,
+               SUM(u.usage_quantity * COALESCE(lp.pricing.effective_list.default, lp.pricing.default)) AS cost
+        FROM system.billing.usage u
+        LEFT JOIN system.billing.list_prices lp
+            ON u.sku_name = lp.sku_name AND u.cloud = lp.cloud
+            AND u.usage_unit = lp.usage_unit AND lp.price_end_time IS NULL
+        WHERE u.billing_origin_product = 'MODEL_SERVING'
+          AND u.usage_date >= current_date() - INTERVAL {SR_DAYS} DAYS
+          AND u.usage_metadata.ai_gateway.destination_model IS NOT NULL
+        GROUP BY 1
+    ),
+    mtoks AS (
+        SELECT destination_model AS model, SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens
+        FROM system.ai_gateway.usage
+        WHERE event_time >= current_timestamp() - INTERVAL {SR_DAYS} DAYS AND destination_model IS NOT NULL
+        GROUP BY 1
+    ),
+    mrate AS (
+        SELECT b.model, CAST(b.cost AS DOUBLE) / NULLIF(t.tokens, 0) AS usd_per_token
+        FROM mbill b JOIN mtoks t ON b.model = t.model
+    ),""" if BILLING_READABLE else """
+    mrate AS (SELECT CAST(NULL AS STRING) AS model, CAST(NULL AS DOUBLE) AS usd_per_token WHERE 1 = 0),"""
+
+# 13. Daily × workspace × agent × routed × router × model: requests, tokens, est. spend and
+#     the baseline spend (routed rows only; equals est. spend on unrouted rows; NULL when
+#     either rate is unknown, so unpriced tokens never count as savings).
+n_sr_daily = _spark_snapshot(f"""
+    WITH {_SR_RATE_CTE}
+    bl AS (SELECT * FROM VALUES {_sr_baselines} AS bl(coding_agent, baseline_model)),
+    base AS (
+        SELECT CAST(CAST(event_time AS DATE) AS STRING)                     AS usage_date,
+               COALESCE(CAST(workspace_id AS STRING), '')                  AS workspace_id,
+               session_metadata.coding_agent                               AS coding_agent,
+               COALESCE(session_metadata.smart_router_name, '')            AS router_name,
+               COALESCE(destination_model, '')                             AS destination_model,
+               COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)      AS tokens
+        FROM {_SR_U}
+    )
+    SELECT b.usage_date, b.workspace_id, b.coding_agent,
+           b.router_name != ''                                             AS routed,
+           b.router_name, b.destination_model,
+           {_creator_case("b.destination_model")}                          AS model_creator,
+           COALESCE(MAX(bl.baseline_model), '')                            AS baseline_model,
+           COUNT(*)                                                        AS requests,
+           SUM(b.tokens)                                                   AS tokens,
+           ROUND(COALESCE(SUM(b.tokens) * MAX(r.usd_per_token), 0), 4)     AS est_spend_usd,
+           CASE WHEN b.router_name = '' THEN ROUND(COALESCE(SUM(b.tokens) * MAX(r.usd_per_token), 0), 4)
+                WHEN MAX(r.usd_per_token) IS NULL OR MAX(br.usd_per_token) IS NULL THEN NULL
+                ELSE ROUND(SUM(b.tokens) * MAX(br.usd_per_token), 4) END   AS baseline_spend_usd
+    FROM base b
+    LEFT JOIN mrate r  ON r.model = b.destination_model
+    LEFT JOIN bl       ON bl.coding_agent = b.coding_agent
+    LEFT JOIN mrate br ON br.model = bl.baseline_model
+    GROUP BY b.usage_date, b.workspace_id, b.coding_agent, b.router_name, b.destination_model
+""", T("uag_smart_routing_daily"),
+    "usage_date STRING, workspace_id STRING, coding_agent STRING, routed BOOLEAN, router_name STRING, "
+    "destination_model STRING, model_creator STRING, baseline_model STRING, requests BIGINT, tokens BIGINT, "
+    "est_spend_usd DOUBLE, baseline_spend_usd DOUBLE",
+    "Smart routing daily")
+
+# 14. Daily sessions / users, all vs routed (exact distinct counts). '*' rows roll up
+#     across workspaces and / or agents, so the unfiltered chart doesn't count a person
+#     once per workspace or agent.
+n_sr_activity = _spark_snapshot(f"""
+    SELECT usage_date,
+           CASE WHEN GROUPING(workspace_id) = 1 THEN '*' ELSE workspace_id END AS workspace_id,
+           CASE WHEN GROUPING(coding_agent) = 1 THEN '*' ELSE coding_agent END AS coding_agent,
+           COUNT(DISTINCT sid)                                    AS sessions,
+           COUNT(DISTINCT CASE WHEN routed THEN sid END)          AS routed_sessions,
+           COUNT(DISTINCT requester)                              AS users,
+           COUNT(DISTINCT CASE WHEN routed THEN requester END)    AS routed_users
+    FROM (
+        SELECT CAST(CAST(event_time AS DATE) AS STRING) AS usage_date, requester,
+               session_metadata.client_session_id AS sid,
+               COALESCE(CAST(workspace_id AS STRING), '') AS workspace_id,
+               session_metadata.coding_agent AS coding_agent,
+               COALESCE(session_metadata.smart_router_name, '') != '' AS routed
+        FROM {_SR_U}
+    ) a
+    GROUP BY GROUPING SETS ((usage_date, workspace_id, coding_agent), (usage_date, workspace_id),
+                            (usage_date, coding_agent), (usage_date))
+""", T("uag_smart_routing_activity"),
+    "usage_date STRING, workspace_id STRING, coding_agent STRING, sessions BIGINT, routed_sessions BIGINT, "
+    "users BIGINT, routed_users BIGINT",
+    "Smart routing activity")
+
+# 15. Window totals (7 / 30 / 90 days) so % sessions / users routed are exact distinct
+#     counts. '*' rows roll up across workspaces and / or agents.
+_sr_tot = " UNION ALL ".join(f"""
+    SELECT {d} AS window_days,
+           CASE WHEN GROUPING(workspace_id) = 1 THEN '*' ELSE workspace_id END AS workspace_id,
+           CASE WHEN GROUPING(coding_agent) = 1 THEN '*' ELSE coding_agent END AS coding_agent,
+           COUNT(DISTINCT sid)                                    AS sessions,
+           COUNT(DISTINCT CASE WHEN routed THEN sid END)          AS routed_sessions,
+           COUNT(DISTINCT requester)                              AS users,
+           COUNT(DISTINCT CASE WHEN routed THEN requester END)    AS routed_users
+    FROM sr WHERE event_time >= current_timestamp() - INTERVAL {d} DAYS
+    GROUP BY GROUPING SETS ((workspace_id, coding_agent), (workspace_id), (coding_agent), ())""" for d in SR_WINDOWS)
+n_sr_totals = _spark_snapshot(f"""
+    WITH sr AS (
+        SELECT event_time, requester, session_metadata.client_session_id AS sid,
+               COALESCE(CAST(workspace_id AS STRING), '') AS workspace_id,
+               session_metadata.coding_agent AS coding_agent,
+               COALESCE(session_metadata.smart_router_name, '') != '' AS routed
+        FROM {_SR_U}
+    )
+    {_sr_tot}
+""", T("uag_smart_routing_totals"),
+    "window_days INT, workspace_id STRING, coding_agent STRING, sessions BIGINT, routed_sessions BIGINT, "
+    "users BIGINT, routed_users BIGINT",
+    "Smart routing totals")
+
 parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_activity": n_activity,
                  "coding_sessions_daily": n_coding_daily, "coding_sessions_top": n_coding_top,
                  "service_unit_cost": n_unit, "cost_by_service_tag": n_tag_cost,
                  "model_performance": n_perf, "skill_usage": n_skills, "skill_users": n_skill_users,
                  "token_efficiency": n_token_eff, "request_tag_coverage": n_tag_cov,
-                 "request_tag_keys": n_tag_keys}
+                 "request_tag_keys": n_tag_keys, "smart_routing_daily": n_sr_daily,
+                 "smart_routing_activity": n_sr_activity, "smart_routing_totals": n_sr_totals}
 
 # COMMAND ----------
 

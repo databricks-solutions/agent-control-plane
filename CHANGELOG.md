@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Unity Gateway › Smart Routing.** For coding agents that run through the gateway:
+  estimated savings against each agent's baseline model (Claude Opus 5.5 for Claude
+  Code, GPT 6.1 Sol for Codex), the share of requests, sessions and users routed, weekly
+  routed vs baseline cost, routed sessions and users per day, the model mix routed vs
+  not, the models the router picked, and router versions. 7 / 30 / 90-day windows with
+  workspace and agent filters. Savings price the same tokens at each model's blended
+  $/token from billing; negative savings (routing to a pricier model) are shown as such.
+  Opt-out rate isn't logged by the platform, so it isn't shown.
 - **Governance › Cost Overview covers every AI product.** Daily AI spend stacked by
   product (Model Serving, Vector Search, Lakebase, Genie, AI Functions, Agent Bricks,
   Supervisor Agent, Agent Evaluation, AI Runtime, Unity Gateway inference tables) and
@@ -86,6 +94,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   activity card on Tools (it lives on Unity Gateway › Usage).
 
 ### Fixed
+- **Estimated model spend was rounded to $0 or $1 per million tokens.** The per-endpoint
+  $/token behind Usage Explorer spend, the model-creator card and coding-session spend
+  was computed in DECIMAL with six decimal places, so e.g. Claude Opus 5.5 came out at
+  $1 / 1M tokens instead of ≈ $0.62, and cheap models at $0. Rates are now DOUBLE.
 - Picking a service principal in a principal search now fills in its application
   id, which grants and permission lists require, instead of its display name.
 - The Lakebase Instances table showed "—" for every name (it read `name`; the

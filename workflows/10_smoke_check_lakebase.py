@@ -127,6 +127,9 @@ EXPECTED = [
     "uag_token_efficiency",          # tokens / reasoning / cache by model x coding agent (30d)
     "uag_request_tag_coverage",      # request-tag coverage per service; empty until request_tags is populated
     "uag_request_tag_keys",          # top request-tag keys (30d); empty until request_tags is populated
+    "uag_smart_routing_daily",       # coding-agent requests / spend / baseline spend, routed vs not (90d)
+    "uag_smart_routing_activity",    # daily sessions / users, all vs routed
+    "uag_smart_routing_totals",      # exact 7/30/90-day session / user counts, all vs routed
     "billing_cache_meta",
     # App-managed tables created in Phase 7 of 02_sync_to_lakebase. These were
     # historically created lazily by the app's startup hook, but the app SP
