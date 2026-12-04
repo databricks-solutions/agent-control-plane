@@ -161,7 +161,6 @@ function dataSourceBadge(source: string | undefined) {
 const tabs = [
   { id: 'traces', label: 'Traces', icon: Search },
   { id: 'experiments', label: 'Experiments', icon: FlaskConical },
-  { id: 'runs', label: 'Runs', icon: Activity },
   { id: 'tool-usage', label: 'Tool & Asset Usage', icon: Wrench },
   { id: 'ai-audit', label: 'AI Audit', icon: ScrollText },
   { id: 'models', label: 'Model Registry', icon: Database },
@@ -198,7 +197,7 @@ export default function ObservabilityPage() {
         <div>
           <h2 className="text-2xl font-bold text-gray-900 dark:text-gray-100">Observability</h2>
           <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-            MLflow traces, experiments, runs & model registry
+            MLflow traces, experiments (with their runs) & model registry
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -266,7 +265,6 @@ export default function ObservabilityPage() {
       {/* Tab content */}
       {activeTab === 'traces' && <TracesPanel workspaceUrl={workspaceUrl} workspaceId={wsParam} workspaceHosts={workspaceHosts} />}
       {activeTab === 'experiments' && <ExperimentsPanel workspaceUrl={workspaceUrl} workspaceId={wsParam} workspaceHosts={workspaceHosts} />}
-      {activeTab === 'runs' && <RunsPanel workspaceUrl={workspaceUrl} workspaceId={wsParam} workspaceHosts={workspaceHosts} />}
       {activeTab === 'tool-usage' && <ToolUsageOverview workspaceId={wsParam} />}
       {activeTab === 'ai-audit' && <AiAuditPanel />}
       {activeTab === 'models' && <ModelsPanel workspaceUrl={workspaceUrl} workspaceId={wsParam} workspaceHosts={workspaceHosts} />}
@@ -1625,15 +1623,20 @@ function ExperimentDetailView({
   onBack: () => void
 }) {
   const { data: runs, isLoading: runsLoading } = useMlflowRuns(experimentId)
-  const runList = runs || []
+  const runList = useMemo(() => (runs || []).map(toRestRun), [runs])
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
   const [expRunPage, setExpRunPage] = useState(0)
   const [expRunPageSize, setExpRunPageSize] = useState(10)
 
   const name = experiment?.name || '—'
   const shortName = name.split('/').pop() || name
-  const owner = experiment?.tags?.find((t: any) => t.key === 'mlflow.ownerEmail')?.value || '—'
-  const expType = experiment?.tags?.find((t: any) => t.key === 'mlflow.experimentType')?.value || '—'
+  // Tags arrive as [{key, value}] (REST) or a {key: value} map (cache) — read both.
+  const expTagList: Array<{ key: string; value: string }> = Array.isArray(experiment?.tags)
+    ? experiment.tags
+    : Object.entries(experiment?.tags || {}).map(([key, value]) => ({ key, value: String(value) }))
+  const tagValue = (k: string) => expTagList.find((t) => t.key === k)?.value
+  const owner = tagValue('mlflow.ownerEmail') || experiment?.owner || experiment?.creator || '—'
+  const expType = tagValue('mlflow.experimentType') || '—'
   const artifactLoc = experiment?.artifact_location || '—'
 
   const finishedRuns = runList.filter((r: any) => r.info?.status === 'FINISHED').length
@@ -1695,7 +1698,7 @@ function ExperimentDetailView({
         <MetricTile icon={Hash} label="Experiment ID" value={experimentId} />
         <MetricTile icon={User} label="Owner" value={owner} />
         <MetricTile icon={Tag} label="Type" value={expType} />
-        <MetricTile icon={Calendar} label="Created" value={tsToDate(experiment?.creation_time)} />
+        <MetricTile icon={Calendar} label="Created" value={experiment?.creation_time ? tsToDate(experiment.creation_time) : '—'} />
       </div>
 
       {/* Experiment info */}
@@ -1710,7 +1713,7 @@ function ExperimentDetailView({
             <MetadataRow label="Full Path" value={name} copyable />
             <MetadataRow label="Artifact Location" value={artifactLoc} copyable />
             <MetadataRow label="Last Updated" value={tsToDate(experiment?.last_update_time)} />
-            {experiment?.tags?.filter((t: any) =>
+            {expTagList.filter((t: any) =>
               !['mlflow.ownerEmail', 'mlflow.ownerId', 'mlflow.experimentType', 'mlflow.experiment.sourceName'].includes(t.key)
             ).map((t: any) => (
               <MetadataRow key={t.key} label={t.key} value={t.value} />
@@ -1733,6 +1736,9 @@ function ExperimentDetailView({
       <Card>
         <CardHeader className="pb-3">
           <CardTitle className="text-base">Runs in this Experiment</CardTitle>
+          {runList.length >= 1000 && (
+            <p className="text-[11px] text-gray-400 dark:text-gray-500">Showing the 1,000 most recent runs. Open the experiment in MLflow for older ones.</p>
+          )}
         </CardHeader>
         <CardContent>
           {runsLoading ? (
@@ -1808,6 +1814,20 @@ function ExperimentDetailView({
 /* ── Runs Panel ──────────────────────────────────────────────── */
 
 /** Normalize a run from either REST API format (nested info/data) or flat format (system table / cache) */
+/** Flat cache / system-table run row → the MLflow REST shape ({info, data}) the run views
+ *  read. REST rows pass through unchanged. */
+function toRestRun(r: any) {
+  if (r?.info) return r
+  const n = normalizeRun(r)
+  const kv = (m: Record<string, any>) => Object.entries(m || {}).map(([key, value]) => ({ key, value: String(value) }))
+  return {
+    info: { run_id: n.run_id, run_name: n.run_name, status: n.status, start_time: n.start_time, end_time: n.end_time,
+            experiment_id: n.experiment_id, user_id: n.user_id },
+    data: { metrics: n.metrics, params: kv(n.params), tags: kv({ ...n.tags, ...(n.run_name ? { 'mlflow.runName': n.run_name } : {}) }) },
+    workspace_id: n.workspace_id,
+  }
+}
+
 function normalizeRun(r: any) {
   // REST API format has r.info.run_id, system table / cache has r.run_id directly
   const info = r.info || {}
@@ -1857,136 +1877,6 @@ function normalizeRun(r: any) {
     params: paramsMap,
   }
 }
-
-function RunsPanel({ workspaceUrl, workspaceId, workspaceHosts }: { workspaceUrl: string; workspaceId?: string; workspaceHosts?: Record<string,string> }) {
-  const { data: runs, isLoading } = useMlflowRuns(undefined, workspaceId)
-  const runList = (runs || []).map(normalizeRun)
-  const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
-  const [evalRunPage, setEvalRunPage] = useState(0)
-  const [evalRunPageSize, setEvalRunPageSize] = useState(10)
-
-  const finished = runList.filter((r) => r.status === 'FINISHED').length
-  const failed = runList.filter((r) => r.status === 'FAILED').length
-  const avgDur =
-    runList.length > 0
-      ? runList.reduce((sum: number, r) => {
-          const start = Number(r.start_time || 0)
-          const end = Number(r.end_time || 0)
-          return sum + (end > start ? end - start : 0)
-        }, 0) / runList.length
-      : 0
-
-  if (selectedRunId) {
-    const run = (runs || []).find((r: any) => (r.info?.run_id || r.run_id) === selectedRunId)
-    // Resolve link base URL using the run's owning workspace.
-    const runWorkspaceUrl = resolveWorkspaceUrl(run?.workspace_id, workspaceHosts, workspaceUrl)
-    return (
-      <RunDetailView
-        run={run}
-        workspaceUrl={runWorkspaceUrl}
-        onBack={() => setSelectedRunId(null)}
-      />
-    )
-  }
-
-  return (
-    <div className="space-y-4">
-      <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-        <KpiCard title="Total Runs" value={runList.length} format="number" />
-        <KpiCard title="Finished" value={finished} format="number" />
-        <KpiCard title="Failed" value={failed} format="number" />
-        <KpiCard title="Avg Duration" value={avgDur} format="duration" />
-      </div>
-
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">Runs</CardTitle>
-          <p className="text-[11px] text-gray-400 dark:text-gray-500">
-            The account's most recent runs (up to 20,000). Open an experiment on the Experiments tab to see all of its runs.
-          </p>
-        </CardHeader>
-        <CardContent>
-          {isLoading ? (
-            <div className="flex items-center justify-center py-12 text-gray-400">
-              <Loader2 className="w-5 h-5 animate-spin mr-2" /> Loading…
-            </div>
-          ) : runList.length === 0 ? (
-            <div className="text-sm text-gray-400 text-center py-12">No runs found.</div>
-          ) : (
-            <>
-            <div className="divide-y divide-gray-100 dark:divide-gray-700">
-              {/* Header */}
-              <div className="grid grid-cols-12 gap-3 py-2 text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide">
-                <div className="col-span-1" />
-                <div className="col-span-3">Run Name</div>
-                <div className="col-span-2">Status</div>
-                <div className="col-span-2">Started</div>
-                <div className="col-span-2 text-right">Duration</div>
-                <div className="col-span-2">Source</div>
-              </div>
-              {(() => {
-                const totalPages = Math.max(1, Math.ceil(runList.length / evalRunPageSize))
-                const safePage = Math.min(evalRunPage, totalPages - 1)
-                return runList.slice(safePage * evalRunPageSize, (safePage + 1) * evalRunPageSize)
-              })().map((r) => {
-                const dur = Number(r.end_time || 0) - Number(r.start_time || 0)
-                const displayName = r.run_name || r.run_id?.substring(0, 12) || '—'
-                return (
-                  <div
-                    key={r.run_id}
-                    className="grid grid-cols-12 gap-3 py-2.5 items-center hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer rounded transition-colors"
-                    onClick={() => setSelectedRunId(r.run_id)}
-                  >
-                    <div className="col-span-1 flex justify-center">
-                      <ChevronRight className="w-4 h-4 text-gray-400" />
-                    </div>
-                    <div className="col-span-3">
-                      <div className="font-medium text-gray-900 dark:text-gray-100 text-xs">{displayName}</div>
-                      <div className="font-mono text-[11px] text-gray-400">
-                        {r.run_id?.substring(0, 16)}…
-                        {r.user_id && <span className="ml-1.5 text-gray-400">by {r.user_id.split('@')[0]}</span>}
-                      </div>
-                    </div>
-                    <div className="col-span-2 flex items-center gap-1.5">
-                      {statusIcon(r.status)} <span className="text-xs">{r.status}</span>
-                    </div>
-                    <div className="col-span-2 text-xs text-gray-500">{tsToDate(r.start_time)}</div>
-                    <div className="col-span-2 text-xs text-right font-medium">{dur > 0 ? msToReadable(dur) : '—'}</div>
-                    <div className="col-span-2 flex gap-1 flex-wrap items-center">
-                      {r.metrics.length > 0 ? (
-                        <>
-                          {r.metrics.slice(0, 2).map((m: any, idx: number) => {
-                            const norm = normalizeMetric(m)
-                            if (!norm) return null
-                            return (
-                              <Badge key={`${norm.name}-${idx}`} variant="default" className="text-[10px]">
-                                {norm.name.split('.').pop()}: {norm.value.toFixed(3)}
-                              </Badge>
-                            )
-                          })}
-                          {r.metrics.length > 2 && (
-                            <Badge variant="default" className="text-[10px]">+{r.metrics.length - 2}</Badge>
-                          )}
-                        </>
-                      ) : (
-                        <span className="text-xs text-gray-400">—</span>
-                      )}
-                      {dataSourceBadge(r.data_source)}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-            <TablePagination page={evalRunPage} totalItems={runList.length} pageSize={evalRunPageSize} onPageChange={setEvalRunPage} onPageSizeChange={setEvalRunPageSize} />
-            </>
-          )}
-        </CardContent>
-      </Card>
-    </div>
-  )
-}
-
-/* ── Run Detail View ─────────────────────────────────────────── */
 
 function RunDetailView({
   run,

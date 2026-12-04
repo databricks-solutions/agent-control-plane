@@ -577,9 +577,9 @@ except Exception as exc:
 
 # COMMAND ----------
 
-# The account's newest runs for the global Runs list; one experiment's runs are read
-# live by the app (all of them), so this cache doesn't have to hold every run.
-OBS_RUNS_CACHE = 20000
+# The app reads one experiment's runs live (all of them); this cache of the account's
+# newest runs is only its fallback when the live read fails.
+OBS_RUNS_CACHE = 5000
 print(f"▸ Querying system.mlflow.runs_latest (newest {OBS_RUNS_CACHE}) via SQL Statements API ...")
 try:
     st_runs = _execute_system_sql(f"""

@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Observability › Tool & Asset Usage now has data:** MCP tool calls through Unity
+  Gateway (calls, errors, latency), Vector Search index queries and Genie messages per
+  space, with KPIs, an activity trend per day / week / month and a 30-day date picker.
+  Span-level tool calls from traces still show when traces carry them.
 - **Unity Gateway › Migration Helper** (was Legacy AI Gateway). For every serving
   endpoint still taking traffic outside Unity Gateway: what it moves to (the matching
   `system.ai.*` model service) and what it takes — switch now, no Unity Gateway model
@@ -133,6 +137,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   activity card on Tools (it lives on Unity Gateway › Usage).
 
 ### Fixed
+- **Observability › Experiments:** opening an experiment now lists that experiment's runs
+  (all of them, newest first, up to 1,000), read live; before it showed the account's
+  newest cached runs, and its run table and KPIs read the wrong row shape. All active
+  experiments are listed (was capped at 5,000). The separate Runs tab is removed.
+- **Trace totals** count every cached trace in the window, not just the newest 10,000,
+  and Unity Catalog traces get their real status (all were stored as UNKNOWN). The
+  180- and 365-day trace windows are gone (the cache keeps 90 days).
 - By Gateway Service: "Model Spend via Unity Gateway" and "Top Service Share" summed only
   the 50 largest services; they now use the full total.
 - Unit Economics follows the workspace filter (it ignored it before).
