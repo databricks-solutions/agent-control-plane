@@ -30,23 +30,9 @@ import { StackedBarChart } from '@/components/charts/StackedBarChart'
 import { useChartColor } from '@/lib/useChartColor'
 import { AI_PRODUCT_COLOR, AI_PRODUCT_LABEL, ATTRIBUTION_LABEL, sortAiProducts } from '@/lib/aiProducts'
 import { LayoutDashboard, Layers, Users, Boxes } from 'lucide-react'
+import { fmtCost, fmtCount as fmtNumber } from '@/lib/formatters'
 
 /* ── helpers ──────────────────────────────────────────────────── */
-
-function fmtCost(v: number): string {
-  if (!v) return '$0'
-  if (v >= 1_000_000) return `$${(v / 1_000_000).toFixed(2)}M`
-  if (v >= 1000) return `$${(v / 1000).toFixed(1)}k`
-  if (v >= 1) return `$${v.toFixed(2)}`
-  return `$${v.toFixed(4)}`
-}
-
-function fmtNumber(v: number): string {
-  if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(1)}B`
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`
-  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`
-  return String(Math.round(v))
-}
 
 /* ── tabs ─────────────────────────────────────────────────────── */
 

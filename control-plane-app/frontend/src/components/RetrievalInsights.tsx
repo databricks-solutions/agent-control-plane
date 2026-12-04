@@ -11,6 +11,7 @@ import {
 } from '@/api/hooks'
 import { BRAND, DB_AXIS_TEXT, DB_GRID } from '@/lib/brand'
 import { bucketLabel, grainAdjective, rollupByGrain, type Grain } from '@/lib/timeRange'
+import { fmtCost, fmtCount } from '@/lib/formatters'
 
 /* Retrieval & Memory insight cards: spend vs usage, throttling vs real errors, caller mix. */
 
@@ -22,10 +23,8 @@ const TOOLTIP_STYLE = {
   color: 'var(--tooltip-text, #1B3139)',
 }
 
-const fmtNum = (v: number) =>
-  v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}K` : String(Math.round(v))
-const fmtUsd = (v: number) =>
-  v >= 1e6 ? `$${(v / 1e6).toFixed(2)}M` : v >= 1e3 ? `$${(v / 1e3).toFixed(1)}k` : `$${v.toFixed(2)}`
+const fmtNum = fmtCount
+const fmtUsd = fmtCost
 const pct = (n: number, d: number) => (d > 0 ? `${((n / d) * 100).toFixed(1)}%` : '—')
 
 /** Says whose data a card shows: billing / audit cover the account, REST inventory one workspace. */
@@ -74,8 +73,7 @@ export function VsSpendVsUsageCard({ days, grain, wsIds }: { days: VsRange; grai
     const from = t.usage_from || '9999-12-31'
     const daily = (data?.daily ?? []).map((d) => ({
       date: d.usage_date,
-      ab_cost: d.ab_cost,
-      other_cost: Math.max(0, d.cost - d.ab_cost),
+      cost: d.cost,
       // no audit data before usage_from: leave a gap instead of a misleading zero
       ...(d.usage_date >= from ? { queries: d.queries } : {}),
     }))
@@ -95,12 +93,7 @@ export function VsSpendVsUsageCard({ days, grain, wsIds }: { days: VsRange; grai
       <CardContent className="space-y-4">
         {isLoading ? <Loading what="spend vs usage" /> : (
           <>
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
-              <Stat
-                label="Agent Bricks share"
-                value={t.cost ? pct(t.ab_cost ?? 0, t.cost) : '—'}
-                hint={`${fmtUsd(t.ab_cost ?? 0)} of ${fmtUsd(t.cost ?? 0)} on Knowledge Assistant (ka-*) and Supervisor (mas-*) endpoints`}
-              />
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
               <Stat
                 label="Cost per 1k queries"
                 value={t.cost_per_1k_queries != null ? fmtUsd(t.cost_per_1k_queries) : '—'}
@@ -134,8 +127,7 @@ export function VsSpendVsUsageCard({ days, grain, wsIds }: { days: VsRange; grai
                       formatter={(v: number, name: string) => [name === 'Queries' ? fmtNum(v) : fmtUsd(v), name]}
                     />
                     <Legend wrapperStyle={{ fontSize: 13 }} />
-                    <Bar yAxisId="usd" dataKey="ab_cost" stackId="c" fill={BRAND.lava600} name="Agent Bricks spend" />
-                    <Bar yAxisId="usd" dataKey="other_cost" stackId="c" fill={BRAND.navy500} name="Other spend" />
+                    <Bar yAxisId="usd" dataKey="cost" fill={BRAND.navy500} name="Spend" />
                     <Line yAxisId="q" type="monotone" dataKey="queries" stroke={BRAND.blue600} strokeWidth={2} dot={false} name="Queries" connectNulls={false} />
                   </ComposedChart>
                 </ResponsiveContainer>

@@ -2158,16 +2158,16 @@ export function useVsReliability(days: VsRange = 30, workspaceIds: string[] = []
 }
 
 export interface VsSpendVsUsage {
-  daily: Array<{ usage_date: string; cost: number; ab_cost: number; queries: number }>
+  daily: Array<{ usage_date: string; cost: number; queries: number }>
   totals: {
-    cost?: number; ab_cost?: number; ab_share?: number; queries?: number; usage_days?: number
+    cost?: number; queries?: number; usage_days?: number
     usage_from?: string | null; cost_per_1k_queries?: number | null
     idle_cost?: number; idle_workspaces?: number; serving_cost?: number
     audited_cost?: number; audited_workspaces?: number; unaudited_cost?: number; unaudited_workspaces?: number
   }
 }
 
-/** Vector Search spend next to query volume, Agent Bricks share and spend without traffic. */
+/** Vector Search spend next to query volume, cost per 1k queries and spend without traffic. */
 export function useVsSpendVsUsage(days: VsRange = 30, workspaceIds: string[] = []) {
   return useQuery({
     queryKey: ['vector-search', 'spend-vs-usage', days, workspaceIds.join(',')],
@@ -2234,6 +2234,64 @@ export function useLakebaseWaitEvents(limit = 25, workspaceIds: string[] = []) {
     queryFn: async () => {
       const { data } = await apiClient.get('/vector-search/lakebase/wait-events', { params: { limit, ...wsParam(workspaceIds) } })
       return (Array.isArray(data) ? data : []) as LakebaseWaitEventRow[]
+    },
+  })
+}
+
+export interface LakebaseCoverage {
+  billed_projects: number; telemetry_projects: number; covered_projects: number
+  lifecycle: Array<{ state: 'active' | 'idle_7d' | 'idle_30d'; projects: number; cost_7d: number; cost_30d: number; cost_90d: number }>
+}
+
+/** Billed Lakebase projects vs projects with health telemetry, and project lifecycle. */
+export function useLakebaseCoverage(workspaceIds: string[] = []) {
+  return useQuery({
+    queryKey: ['vector-search', 'lakebase-coverage', workspaceIds.join(',')],
+    queryFn: async () => (await apiClient.get('/vector-search/lakebase/coverage', { params: wsParam(workspaceIds) })).data as LakebaseCoverage,
+  })
+}
+
+export interface LakebaseSessions {
+  daily: Array<{ usage_date: string; commits: number; rollbacks: number; deadlocks: number; sessions: number
+    fatal: number; killed: number; abandoned: number; cpu_seconds: number; backpressure_seconds: number }>
+  projects: Array<{ workspace_id: string; project_id: string; project_name: string; commits: number; rollbacks: number
+    deadlocks: number; sessions: number; failed_sessions: number; cpu_seconds: number; backpressure_seconds: number }>
+}
+
+/** Lakebase sessions / transactions / deadlocks / CPU backpressure per day + problem projects. */
+export function useLakebaseSessions(days: VsRange = 14, workspaceIds: string[] = []) {
+  return useQuery({
+    queryKey: ['vector-search', 'lakebase-sessions', days, workspaceIds.join(',')],
+    queryFn: async () => (await apiClient.get('/vector-search/lakebase/sessions', { params: { ...vsParams(days), ...wsParam(workspaceIds) } })).data as LakebaseSessions,
+  })
+}
+
+export interface LakebaseErrors {
+  classes: Array<{ sqlstate_class: string; label: string; severity: string; errors: number; projects: number; sample_message: string }>
+  projects: Array<{ workspace_id: string; project_id: string; project_name: string; errors: number; fatal: number; top_class: string }>
+  daily: Array<{ usage_date: string; severity: string; errors: number }>
+}
+
+/** Postgres errors by SQLSTATE class (last 7 days). */
+export function useLakebaseErrors(workspaceIds: string[] = []) {
+  return useQuery({
+    queryKey: ['vector-search', 'lakebase-errors', workspaceIds.join(',')],
+    queryFn: async () => (await apiClient.get('/vector-search/lakebase/errors', { params: wsParam(workspaceIds) })).data as LakebaseErrors,
+  })
+}
+
+export interface LakebaseTopQuery {
+  workspace_id: string; project_id: string; project_name: string; branch_name: string; queryid: string
+  query: string; calls: number; total_exec_ms: number; mean_ms: number | null; rows: number
+}
+
+/** Heaviest Lakebase statements by total execution time (last 7 days). */
+export function useLakebaseTopQueries(workspaceIds: string[] = []) {
+  return useQuery({
+    queryKey: ['vector-search', 'lakebase-top-queries', workspaceIds.join(',')],
+    queryFn: async () => {
+      const { data } = await apiClient.get('/vector-search/lakebase/top-queries', { params: wsParam(workspaceIds) })
+      return (Array.isArray(data) ? data : []) as LakebaseTopQuery[]
     },
   })
 }

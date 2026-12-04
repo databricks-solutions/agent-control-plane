@@ -269,3 +269,29 @@ def lakebase_wait_events(limit: int = Query(25, ge=1, le=100), workspace_ids: Op
 def lakebase_cost_by_project(days: int = Query(30, ge=1, le=365), workspace_ids: Optional[str] = Query(None), user: UserInfo = Depends(get_current_user)):
     """Lakebase cost per project/branch."""
     return vector_search_service.get_lakebase_cost_by_project(days, allowed_workspace_ids=_scope(user, workspace_ids))
+
+
+# ── Retrieval & Memory: Lakebase insights ───────────────────────
+
+@router.get("/lakebase/coverage")
+def lakebase_coverage(workspace_ids: Optional[str] = Query(None), user: UserInfo = Depends(get_current_user)):
+    """Billed projects vs projects with health telemetry; project lifecycle from billing."""
+    return vector_search_service.get_lakebase_coverage(allowed_workspace_ids=_scope(user, workspace_ids))
+
+
+@router.get("/lakebase/sessions")
+def lakebase_sessions(days: int = Query(14, ge=1, le=90), workspace_ids: Optional[str] = Query(None), user: UserInfo = Depends(get_current_user)):
+    """Daily sessions / transactions / deadlocks / CPU backpressure, and the projects with issues."""
+    return vector_search_service.get_lakebase_sessions(days, allowed_workspace_ids=_scope(user, workspace_ids))
+
+
+@router.get("/lakebase/errors")
+def lakebase_errors(workspace_ids: Optional[str] = Query(None), user: UserInfo = Depends(get_current_user)):
+    """Postgres errors by SQLSTATE class over the last 7 days."""
+    return vector_search_service.get_lakebase_errors(allowed_workspace_ids=_scope(user, workspace_ids))
+
+
+@router.get("/lakebase/top-queries")
+def lakebase_top_queries(limit: int = Query(25, ge=1, le=100), workspace_ids: Optional[str] = Query(None), user: UserInfo = Depends(get_current_user)):
+    """Heaviest statements by total execution time (last 7 days)."""
+    return vector_search_service.get_lakebase_top_queries(allowed_workspace_ids=_scope(user, workspace_ids), limit=limit)

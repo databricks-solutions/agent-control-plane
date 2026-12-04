@@ -138,3 +138,22 @@ export function makeValueFormatter(columnName: string | undefined, opts: { compa
     return percent ? `${formatted}%` : formatted
   }
 }
+
+/** Money as the Overview page shows it: $0, $4.50, $12.3k, $3.37M. */
+export function fmtCost(v: number): string {
+  if (!v) return '$0'
+  const sign = v < 0 ? '-' : ''
+  const a = Math.abs(v)
+  if (a >= 1_000_000) return `${sign}$${(a / 1_000_000).toFixed(2)}M`
+  if (a >= 1000) return `${sign}$${(a / 1000).toFixed(1)}k`
+  if (a >= 1) return `${sign}$${a.toFixed(2)}`
+  return `${sign}$${a.toFixed(4)}`
+}
+
+/** Counts as the Overview page shows them: 950, 12.3K, 4.5M, 1.2B. */
+export function fmtCount(v: number): string {
+  if (v >= 1_000_000_000) return `${(v / 1_000_000_000).toFixed(1)}B`
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`
+  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`
+  return String(Math.round(v))
+}

@@ -72,6 +72,9 @@ VS_CALLER_CLASS_TABLE = f"{CATALOG}.{SCHEMA}.vs_caller_class_daily"
 LB_HEALTH_TABLE = f"{CATALOG}.{SCHEMA}.lakebase_health_daily"
 LB_WAIT_TABLE = f"{CATALOG}.{SCHEMA}.lakebase_wait_events"
 LB_COST_PROJECT_TABLE = f"{CATALOG}.{SCHEMA}.lakebase_cost_by_project"
+LB_SESSION_TABLE = f"{CATALOG}.{SCHEMA}.lakebase_session_daily"
+LB_ERRORS_TABLE = f"{CATALOG}.{SCHEMA}.lakebase_errors_daily"
+LB_TOP_QUERIES_TABLE = f"{CATALOG}.{SCHEMA}.lakebase_top_queries"
 
 print(f"Target tables: {VS_ENDPOINTS_TABLE}, {VS_INDEXES_TABLE}, {LAKEBASE_INSTANCES_TABLE}, {KB_BILLING_TABLE}")
 print(f"Retrieval & Memory tables: {VS_USAGE_TABLE}, {VS_CALLERS_TABLE}, {LB_HEALTH_TABLE}, {LB_WAIT_TABLE}, {LB_COST_PROJECT_TABLE}")
@@ -609,6 +612,55 @@ LB_COST_PROJECT_SCHEMA = StructType([
     StructField("discovered_at", TimestampType(), False),
 ])
 
+# Session / transaction health + compute pressure per (day, project, branch).
+LB_SESSION_SCHEMA = StructType([
+    StructField("usage_date", StringType(), False),
+    StructField("workspace_id", StringType(), False),
+    StructField("project_id", StringType(), True),
+    StructField("project_name", StringType(), True),
+    StructField("branch_id", StringType(), True),
+    StructField("branch_name", StringType(), True),
+    StructField("xact_commit", LongType(), True),
+    StructField("xact_rollback", LongType(), True),
+    StructField("deadlocks", LongType(), True),
+    StructField("sessions_established", LongType(), True),
+    StructField("sessions_fatal", LongType(), True),
+    StructField("sessions_killed", LongType(), True),
+    StructField("sessions_abandoned", LongType(), True),
+    StructField("cpu_seconds", DoubleType(), True),
+    StructField("backpressure_seconds", DoubleType(), True),
+    StructField("discovered_at", TimestampType(), False),
+])
+
+# Postgres ERROR / FATAL / PANIC log lines per (day, project, severity, SQLSTATE).
+LB_ERRORS_SCHEMA = StructType([
+    StructField("usage_date", StringType(), False),
+    StructField("workspace_id", StringType(), False),
+    StructField("project_id", StringType(), True),
+    StructField("project_name", StringType(), True),
+    StructField("branch_name", StringType(), True),
+    StructField("severity", StringType(), True),
+    StructField("sqlstate", StringType(), True),
+    StructField("error_count", LongType(), True),
+    StructField("sample_message", StringType(), True),
+    StructField("discovered_at", TimestampType(), False),
+])
+
+# Heaviest statements per workspace over the query window (pg_stat_statements deltas).
+LB_TOP_QUERIES_SCHEMA = StructType([
+    StructField("workspace_id", StringType(), False),
+    StructField("project_id", StringType(), True),
+    StructField("project_name", StringType(), True),
+    StructField("branch_name", StringType(), True),
+    StructField("dbid", StringType(), True),
+    StructField("queryid", StringType(), True),
+    StructField("query", StringType(), True),
+    StructField("calls", LongType(), True),
+    StructField("total_exec_ms", DoubleType(), True),
+    StructField("rows", LongType(), True),
+    StructField("discovered_at", TimestampType(), False),
+])
+
 _KEPT_PREVIOUS: List[str] = []
 # Per-index caller cap for vs_index_callers — the drilldown shows the top callers.
 VS_CALLERS_PER_INDEX = 50
@@ -873,6 +925,119 @@ _n_lb_wait = _write_snapshot(lb_wait_raw, LB_WAIT_SCHEMA, LB_WAIT_TABLE, lambda 
 
 # COMMAND ----------
 
+# Session and transaction health. database_counters / compute_counters rows are
+# per-interval deltas (previous_ts → ts, ~30 s), so SUM per day is the day's total.
+LB_TOP_QUERIES_PER_WORKSPACE = 25
+print(f"▸ Querying system.lakebase.database_counters + compute_counters (last {LB_HEALTH_DAYS}d) ...")
+lb_session_raw = _spark_rows(f"""
+    WITH {LB_PROJECT_WS_CTE},
+    dbc AS (
+        SELECT CAST(c.ts AS DATE) AS usage_date, c.project_id, COALESCE(c.branch_id, '') AS branch_id,
+               MAX(NULLIF(CAST(c.workspace_id AS STRING), '')) AS workspace_id,
+               MAX(c.project_name) AS project_name, MAX(c.branch_name) AS branch_name,
+               SUM(COALESCE(c.xact_commit, 0))          AS xact_commit,
+               SUM(COALESCE(c.xact_rollback, 0))        AS xact_rollback,
+               SUM(COALESCE(c.deadlocks, 0))            AS deadlocks,
+               SUM(COALESCE(c.sessions_established, 0)) AS sessions_established,
+               SUM(COALESCE(c.sessions_fatal, 0))       AS sessions_fatal,
+               SUM(COALESCE(c.sessions_killed, 0))      AS sessions_killed,
+               SUM(COALESCE(c.sessions_abandoned, 0))   AS sessions_abandoned
+        FROM system.lakebase.database_counters c
+        WHERE c.ts >= current_timestamp() - INTERVAL {LB_HEALTH_DAYS} DAYS
+        GROUP BY 1, 2, 3
+    ),
+    cc AS (
+        SELECT CAST(k.ts AS DATE) AS usage_date, k.project_id, COALESCE(k.branch_id, '') AS branch_id,
+               SUM(COALESCE(k.host_cpu_seconds, 0))                AS cpu_seconds,
+               SUM(COALESCE(k.backpressure_throttling_seconds, 0)) AS backpressure_seconds
+        FROM system.lakebase.compute_counters k
+        WHERE k.ts >= current_timestamp() - INTERVAL {LB_HEALTH_DAYS} DAYS
+        GROUP BY 1, 2, 3
+    )
+    SELECT CAST(d.usage_date AS STRING) AS usage_date,
+           COALESCE(d.workspace_id, pw.workspace_id, '') AS workspace_id,
+           COALESCE(d.project_id, '') AS project_id, COALESCE(d.project_name, '') AS project_name,
+           d.branch_id, COALESCE(d.branch_name, '') AS branch_name,
+           d.xact_commit, d.xact_rollback, d.deadlocks, d.sessions_established, d.sessions_fatal,
+           d.sessions_killed, d.sessions_abandoned,
+           ROUND(COALESCE(cc.cpu_seconds, 0), 2) AS cpu_seconds,
+           ROUND(COALESCE(cc.backpressure_seconds, 0), 2) AS backpressure_seconds
+    FROM dbc d
+    LEFT JOIN cc ON cc.usage_date = d.usage_date AND cc.project_id = d.project_id AND cc.branch_id = d.branch_id
+    LEFT JOIN project_ws pw ON pw.project_id = d.project_id
+""", "Lakebase session health")
+_n_lb_session = _write_snapshot(lb_session_raw, LB_SESSION_SCHEMA, LB_SESSION_TABLE, lambda r: (
+    _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
+    _s(r["branch_id"]), _s(r["branch_name"]),
+    _n(r["xact_commit"]), _n(r["xact_rollback"]), _n(r["deadlocks"]), _n(r["sessions_established"]),
+    _n(r["sessions_fatal"]), _n(r["sessions_killed"]), _n(r["sessions_abandoned"]),
+    _f(r["cpu_seconds"]), _f(r["backpressure_seconds"]), now,
+))
+
+# COMMAND ----------
+
+# Postgres errors by SQLSTATE (ERROR / FATAL / PANIC). One sample message per group.
+print(f"▸ Querying system.lakebase.postgres_logs errors (last {WAIT_DAYS}d) ...")
+lb_errors_raw = _spark_rows(f"""
+    WITH {LB_PROJECT_WS_CTE}
+    SELECT CAST(CAST(l.ts AS DATE) AS STRING)                                         AS usage_date,
+           COALESCE(NULLIF(CAST(l.workspace_id AS STRING), ''), pw.workspace_id, '')  AS workspace_id,
+           COALESCE(l.project_id, '')                                                 AS project_id,
+           COALESCE(MAX(l.project_name), '')                                          AS project_name,
+           COALESCE(l.branch_name, '')                                                AS branch_name,
+           l.severity                                                                 AS severity,
+           COALESCE(l.sqlstate, '')                                                   AS sqlstate,
+           COUNT(*)                                                                   AS error_count,
+           SUBSTRING(MAX(l.message), 1, 300)                                          AS sample_message
+    FROM system.lakebase.postgres_logs l
+    LEFT JOIN project_ws pw ON pw.project_id = l.project_id
+    WHERE l.ts >= current_timestamp() - INTERVAL {WAIT_DAYS} DAYS
+      AND l.severity IN ('ERROR', 'FATAL', 'PANIC')
+    GROUP BY 1, 2, 3, 5, 6, 7
+""", "Lakebase postgres errors")
+_n_lb_errors = _write_snapshot(lb_errors_raw, LB_ERRORS_SCHEMA, LB_ERRORS_TABLE, lambda r: (
+    _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
+    _s(r["branch_name"]), _s(r["severity"]), _s(r["sqlstate"]), _n(r["error_count"]),
+    _s(r["sample_message"]), now,
+))
+
+# COMMAND ----------
+
+# Heaviest statements: pg_stat_statements_counters rows are per-interval deltas too.
+print(f"▸ Querying system.lakebase.pg_stat_statements_counters (last {WAIT_DAYS}d) ...")
+lb_top_q_raw = _spark_rows(f"""
+    WITH {LB_PROJECT_WS_CTE},
+    agg AS (
+        SELECT COALESCE(NULLIF(CAST(q.workspace_id AS STRING), ''), pw.workspace_id, '') AS workspace_id,
+               COALESCE(q.project_id, '')   AS project_id,
+               COALESCE(MAX(q.project_name), '') AS project_name,
+               COALESCE(q.branch_name, '')  AS branch_name,
+               COALESCE(CAST(q.dbid AS STRING), '') AS dbid,
+               CAST(q.queryid AS STRING)    AS queryid,
+               SUBSTRING(MAX(q.query), 1, 500) AS query,
+               SUM(COALESCE(q.calls, 0))           AS calls,
+               SUM(COALESCE(q.total_exec_time, 0)) AS total_exec_ms,
+               SUM(COALESCE(q.rows, 0))            AS rows
+        FROM system.lakebase.pg_stat_statements_counters q
+        LEFT JOIN project_ws pw ON pw.project_id = q.project_id
+        WHERE q.ts >= current_timestamp() - INTERVAL {WAIT_DAYS} DAYS
+          AND COALESCE(q.toplevel, true)
+        GROUP BY 1, 2, 4, 5, 6
+    )
+    SELECT * FROM (
+        SELECT agg.*, ROW_NUMBER() OVER (PARTITION BY workspace_id ORDER BY total_exec_ms DESC) AS rn
+        FROM agg
+    ) ranked
+    WHERE rn <= {LB_TOP_QUERIES_PER_WORKSPACE}
+""", "Lakebase top queries")
+_n_lb_top_q = _write_snapshot(lb_top_q_raw, LB_TOP_QUERIES_SCHEMA, LB_TOP_QUERIES_TABLE, lambda r: (
+    _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]), _s(r["branch_name"]),
+    _s(r["dbid"]), _s(r["queryid"]), _s(r["query"]), _n(r["calls"]), _f(r["total_exec_ms"]),
+    _n(r["rows"]), now,
+))
+
+# COMMAND ----------
+
 # Lakebase cost per project/branch, pre-aggregated for fixed windows. A day grain is
 # far too large to mirror on big accounts (~1.08M rows / 90d on the FE account) and the
 # app only ever shows a window total, so store one row per (window, workspace,
@@ -982,6 +1147,9 @@ result = {
     "vs_index_caller_rows": _n_vs_callers,
     "vs_error_rows": _n_vs_errors,
     "vs_caller_class_rows": _n_vs_cc,
+    "lakebase_session_rows": _n_lb_session,
+    "lakebase_error_rows": _n_lb_errors,
+    "lakebase_top_query_rows": _n_lb_top_q,
     "lakebase_health_rows": _n_lb_health,
     "lakebase_wait_event_rows": _n_lb_wait,
     "lakebase_cost_by_project_rows": _n_lb_cost,

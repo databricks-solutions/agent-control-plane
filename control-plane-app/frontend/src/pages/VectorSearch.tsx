@@ -35,11 +35,15 @@ import {
 } from '@/api/hooks'
 import { TimeRangePicker } from '@/components/TimeRangePicker'
 import { ScopeBadge, VsSpendVsUsageCard, VsReliabilityCards, VsCallerMixCard } from '@/components/RetrievalInsights'
+import {
+  LakebaseCoverageBanner, LakebaseLifecycleCard, LakebaseSessionsCard, LakebaseErrorsCard, LakebaseTopQueriesCard,
+} from '@/components/LakebaseInsights'
 import { useTimeRange, rollupByGrain, bucketStart, bucketLabel, grainAdjective, type Grain } from '@/lib/timeRange'
 import { apiClient } from '@/api/client'
 import { RefreshButton } from '@/components/RefreshButton'
 import { AccessPanel, AccessToggle } from '@/components/AccessPanel'
 import { WorkspaceTrendChart } from '@/components/WorkspaceTrendChart'
+import { WorkspaceCostTable } from '@/components/WorkspaceCostTable'
 import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
@@ -48,6 +52,8 @@ import { TablePagination } from '@/components/TablePagination'
 import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
 import { LazyChart } from '@/components/charts/LazyChart'
 import {
+  BarChart,
+  Bar,
   LineChart,
   Line,
   XAxis,
@@ -65,27 +71,29 @@ import {
   CheckCircle2,
   XCircle,
   Loader2,
-  ChevronUp,
-  ChevronDown,
   Layers,
   Activity,
 } from 'lucide-react'
-import { DB_GRID, DB_AXIS_TEXT } from '@/lib/brand'
+import { BRAND, DB_GRID, DB_AXIS_TEXT } from '@/lib/brand'
+import { fmtCost, fmtCount } from '@/lib/formatters'
 
 const WS_COLORS = ['#FF3621', '#2272B4', '#00A972', '#FFAB00', '#AB4057']
 
 /* ── helpers ─────────────────────────────────────────────────── */
 
-function fmtCost(v: number): string {
-  if (v >= 1000) return `$${(v / 1000).toFixed(1)}k`
-  if (v >= 1) return `$${v.toFixed(2)}`
-  return `$${v.toFixed(4)}`
-}
-
-function fmtNumber(v: number): string {
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`
-  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`
-  return String(Math.round(v))
+/** Vector Search spend by what it pays for (kb_billing_daily.workload_type). */
+const VS_WORKLOADS = [
+  { key: 'serving', label: 'Endpoint serving', color: BRAND.navy800 },
+  { key: 'index_sync', label: 'Index sync pipelines', color: BRAND.blue500 },
+  { key: 'storage', label: 'Storage', color: BRAND.yellow600 },
+  { key: 'other', label: 'Other', color: BRAND.navy400 },
+] as const
+function vsWorkloadKey(t: string | null | undefined): 'serving' | 'index_sync' | 'storage' | 'other' {
+  const v = (t || '').toLowerCase()
+  if (v === 'serving') return 'serving'
+  if (v === 'jobs' || v === 'ingest') return 'index_sync'
+  if (v === 'storage') return 'storage'
+  return 'other'
 }
 
 /* ── tabs ─────────────────────────────────────────────────────── */
@@ -200,13 +208,6 @@ const TOOLTIP_STYLE = {
   color: 'var(--tooltip-text, #1B3139)',
 }
 
-/* ── Sort helpers ────────────────────────────────────────────── */
-
-function SortIcon({ sortCol, sortDir, col }: { sortCol: string; sortDir: 'asc' | 'desc'; col: string }) {
-  if (sortCol !== col) return null
-  return sortDir === 'asc' ? <ChevronUp className="w-3 h-3 inline ml-0.5" /> : <ChevronDown className="w-3 h-3 inline ml-0.5" />
-}
-
 /* ── Overview Tab ────────────────────────────────────────────── */
 
 function OverviewTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Grain; selectedWsIds: string[] }) {
@@ -216,16 +217,6 @@ function OverviewTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
   const { data: kbTopWsDaily } = useKBTopWorkspacesDaily(days, kbPlotWs)
   const { data: wsDir } = useWorkspaceDirectory()
 
-  const [owSortCol, setOwSortCol] = useState<string>('total_cost')
-  const [owSortDir, setOwSortDir] = useState<'asc' | 'desc'>('desc')
-  const [owPage, setOwPage] = useState(0)
-  const [owPageSize, setOwPageSize] = useState(10)
-
-  const handleOwSort = (col: string) => {
-    if (owSortCol === col) setOwSortDir(d => d === 'asc' ? 'desc' : 'asc')
-    else { setOwSortCol(col); setOwSortDir('desc') }
-    setOwPage(0)
-  }
 
   const isLoading = overviewLoading || trendLoading
 
@@ -288,22 +279,6 @@ function OverviewTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
     return topWorkspaces.filter((w: any) => selectedWsIds.includes(String(w.workspace_id)))
   }, [topWorkspaces, selectedWsIds])
 
-  // Sorted + paginated workspaces
-  const sortedOwWorkspaces = useMemo(() => {
-    const rows = [...filteredWorkspaces]
-    rows.sort((a: any, b: any) => {
-      const av = owSortCol === 'workspace_id' ? String(a[owSortCol] || '') : Number(a[owSortCol] || 0)
-      const bv = owSortCol === 'workspace_id' ? String(b[owSortCol] || '') : Number(b[owSortCol] || 0)
-      const cmp = av < bv ? -1 : av > bv ? 1 : 0
-      return owSortDir === 'asc' ? cmp : -cmp
-    })
-    return rows
-  }, [filteredWorkspaces, owSortCol, owSortDir])
-
-  const pagedOwWorkspaces = useMemo(() => {
-    const start = owPage * owPageSize
-    return sortedOwWorkspaces.slice(start, start + owPageSize)
-  }, [sortedOwWorkspaces, owPage, owPageSize])
 
 
   if (isLoading) {
@@ -318,10 +293,10 @@ function OverviewTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
     <div className="space-y-4">
       {/* KPI row */}
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-        <KpiCard title="Total Cost (USD)" value={totalCost} format="currency" />
-        <KpiCard title="Vector Search Cost" value={Number(vs.total_cost_usd || 0)} format="currency" />
-        <KpiCard title="Lakebase Cost" value={Number(lb.total_cost_usd || 0)} format="currency" />
-        <KpiCard title="Total Workspaces" value={totalWorkspaces} format="number" />
+        <KpiCard title="Total Cost (USD)" value={fmtCost(totalCost)} />
+        <KpiCard title="Vector Search Cost" value={fmtCost(Number(vs.total_cost_usd || 0))} />
+        <KpiCard title="Lakebase Cost" value={fmtCost(Number(lb.total_cost_usd || 0))} />
+        <KpiCard title="Total Workspaces" value={fmtCount(totalWorkspaces)} />
       </div>
 
       {/* Combined Daily Cost Trend */}
@@ -340,9 +315,9 @@ function OverviewTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
                 <LineChart data={pivotedTrend}>
                   <CartesianGrid strokeDasharray="3 3" stroke={DB_GRID} />
                   <XAxis dataKey="date" tick={{ fontSize: 12, fill: DB_AXIS_TEXT }} tickFormatter={(v: string) => bucketLabel(String(v), grain)} />
-                  <YAxis tick={{ fontSize: 12, fill: DB_AXIS_TEXT }} tickFormatter={(v: number) => `$${v.toFixed(0)}`} />
+                  <YAxis tick={{ fontSize: 12, fill: DB_AXIS_TEXT }} tickFormatter={(v: number) => fmtCost(v)} />
                   <Tooltip
-                    formatter={(v: number, name: string) => [`$${v.toFixed(2)}`, name]}
+                    formatter={(v: number, name: string) => [fmtCost(v), name]}
                     contentStyle={TOOLTIP_STYLE}
                   />
                   <Legend wrapperStyle={{ fontSize: 13 }} />
@@ -373,57 +348,17 @@ function OverviewTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
         wsDir={wsDir}
       />
 
-      {/* Top Workspaces table */}
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">Top Workspaces by Spend</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {filteredWorkspaces.length === 0 ? (
-            <div className="text-center py-8 text-gray-400 dark:text-gray-500">No workspace cost data.</div>
-          ) : (
-            <>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                      <th className="pb-2 pr-4 font-medium cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200" onClick={() => handleOwSort('workspace_id')}>
-                        Workspace ID <SortIcon sortCol={owSortCol} sortDir={owSortDir} col="workspace_id" />
-                      </th>
-                      <th className="pb-2 pr-4 font-medium text-right cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200" onClick={() => handleOwSort('vs_cost')}>
-                        Vector Search <SortIcon sortCol={owSortCol} sortDir={owSortDir} col="vs_cost" />
-                      </th>
-                      <th className="pb-2 pr-4 font-medium text-right cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200" onClick={() => handleOwSort('lb_cost')}>
-                        Lakebase <SortIcon sortCol={owSortCol} sortDir={owSortDir} col="lb_cost" />
-                      </th>
-                      <th className="pb-2 font-medium text-right cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200" onClick={() => handleOwSort('total_cost')}>
-                        Total Cost <SortIcon sortCol={owSortCol} sortDir={owSortDir} col="total_cost" />
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                    {pagedOwWorkspaces.map((ws: any, i: number) => (
-                      <tr key={ws.workspace_id || i} className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                        <td className="py-2 pr-4 font-medium text-gray-900 dark:text-gray-100">{ws.workspace_id || '\u2014'}</td>
-                        <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCost(ws.vs_cost)}</td>
-                        <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCost(ws.lb_cost)}</td>
-                        <td className="py-2 text-right tabular-nums font-medium text-gray-900 dark:text-gray-100">{fmtCost(ws.total_cost)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <TablePagination
-                page={owPage}
-                totalItems={sortedOwWorkspaces.length}
-                pageSize={owPageSize}
-                onPageChange={setOwPage}
-                onPageSizeChange={setOwPageSize}
-              />
-            </>
-          )}
-        </CardContent>
-      </Card>
+      <WorkspaceCostTable
+        title="Workspaces"
+        subtitle="Vector Search and Lakebase spend per workspace in this range"
+        rows={filteredWorkspaces}
+        columns={[
+          { key: 'vs_cost', label: 'Vector Search', kind: 'cost' },
+          { key: 'lb_cost', label: 'Lakebase', kind: 'cost' },
+          { key: 'total_cost', label: 'Total', kind: 'cost', strong: true },
+        ]}
+        wsDir={wsDir}
+      />
     </div>
   )
 }
@@ -569,10 +504,10 @@ function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         {/* usage comes from audit, kept 30 days */}
-        <KpiCard title={`Queries (${Math.min(vsDays(days), 30)}d)`} value={rt.queries} format="number" />
+        <KpiCard title={`Queries (${Math.min(vsDays(days), 30)}d)`} value={fmtCount(rt.queries)} />
         <KpiCard title="Throttled (429)" value={rt.requests > 0 ? (rt.throttled / rt.requests) * 100 : 0} format="percentage" />
         <KpiCard title="Other Error Rate" value={rt.requests > 0 ? ((rt.errors - rt.throttled) / rt.requests) * 100 : 0} format="percentage" />
-        <KpiCard title="Indexes Queried" value={activeIndexes} format="number" />
+        <KpiCard title="Indexes Queried" value={fmtCount(activeIndexes)} />
       </div>
 
       <VsReliabilityCards data={reliability} grain={grain} wsDir={wsDir} />
@@ -613,7 +548,7 @@ function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain
                             <div className="text-[11px] text-gray-400 truncate max-w-[220px]">{r.endpoint_name || r.workspace_id}</div>
                           </td>
                           <td className="py-2 pr-4"><ManagedByBadge managedBy={r.managed_by} /></td>
-                          <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtNumber(Number(r.query_count || 0))}</td>
+                          <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCount(Number(r.query_count || 0))}</td>
                           <td className="py-2 pr-4 text-right tabular-nums">
                             <span className={r.error_rate > 0.05 ? 'text-red-600 dark:text-red-400' : 'text-gray-700 dark:text-gray-300'}>
                               {(r.error_rate * 100).toFixed(1)}%
@@ -675,7 +610,7 @@ function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain
                     {callers.map((c, i) => (
                       <tr key={`${c.caller}-${i}`} className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
                         <td className="py-2 pr-4 text-gray-900 dark:text-gray-100 text-xs" title={c.caller}>{callerLabel(c.caller)}</td>
-                        <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtNumber(Number(c.request_count || 0))}</td>
+                        <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCount(Number(c.request_count || 0))}</td>
                         <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{Number(c.error_count || 0)}</td>
                         <td className="py-2 text-xs text-gray-500">{c.last_seen ? new Date(c.last_seen).toLocaleString() : '—'}</td>
                       </tr>
@@ -696,6 +631,7 @@ function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain
 function LakebaseHealthSection({ days, grain, wsIds }: { days: VsRange; grain: Grain; wsIds: string[] }) {
   const { data: healthRaw, isLoading: healthLoading } = useLakebaseHealth(days, wsIds)
   const { data: waitsRaw, isLoading: waitsLoading } = useLakebaseWaitEvents(25, wsIds)
+  const { data: wsDir } = useWorkspaceDirectory()
   const seesAccountWide = useSeesAccountWide()
 
   const health: LakebaseHealthRow[] = Array.isArray(healthRaw) ? healthRaw : []
@@ -749,12 +685,15 @@ function LakebaseHealthSection({ days, grain, wsIds }: { days: VsRange; grain: G
       <div className="flex items-center gap-3 pt-1">
         <Activity className="w-5 h-5 text-gray-400" />
         <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Operational Health</h3>
+        <ScopeBadge scope="account" />
         <div className="flex-1 border-t border-gray-200 dark:border-gray-700" />
       </div>
 
+      <LakebaseCoverageBanner wsIds={wsIds} />
+
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-        <KpiCard title="Projects Monitored" value={projectCount} format="number" />
-        <KpiCard title="Peak Connections" value={peakConnections} format="number" />
+        <KpiCard title="Projects Monitored" value={fmtCount(projectCount)} />
+        <KpiCard title="Peak Connections" value={fmtCount(peakConnections)} />
         <KpiCard title="Largest Database" value={formatBytes(largestDb)} />
         <KpiCard title="Top Wait Event" value={topWait ? topWait.wait_event_name : '—'} />
       </div>
@@ -838,8 +777,8 @@ function LakebaseHealthSection({ days, grain, wsIds }: { days: VsRange; grain: G
                       <td className="py-2 pr-4 text-xs font-medium text-gray-900 dark:text-gray-100">{w.wait_event_name}</td>
                       <td className="py-2 pr-4 text-xs text-gray-500">{w.wait_class_name}</td>
                       <td className="py-2 pr-4 text-xs text-gray-600 dark:text-gray-300">{projectSeriesLabel({ project_name: w.project_name, project_id: '', branch_name: w.branch_name })}</td>
-                      <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtNumber(Number(w.wait_event_count || 0))}</td>
-                      <td className="py-2 text-right tabular-nums text-gray-700 dark:text-gray-300">{Math.round(Number(w.wait_event_time || 0)).toLocaleString()}</td>
+                      <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCount(Number(w.wait_event_count || 0))}</td>
+                      <td className="py-2 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCount(Number(w.wait_event_time || 0))}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -849,6 +788,10 @@ function LakebaseHealthSection({ days, grain, wsIds }: { days: VsRange; grain: G
           )}
         </CardContent>
       </Card>
+
+      <LakebaseSessionsCard days={days} grain={grain} wsIds={wsIds} wsDir={wsDir} />
+      <LakebaseErrorsCard wsIds={wsIds} wsDir={wsDir} />
+      <LakebaseTopQueriesCard wsIds={wsIds} wsDir={wsDir} />
     </div>
   )
 }
@@ -903,7 +846,7 @@ function LakebaseProjectCostCard({ days: range, wsIds }: { days: VsRange; wsIds:
                   {paged.map((r, i) => (
                     <tr key={`${r.project_id}-${r.branch_id}-${i}`} className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
                       <td className="py-2 pr-4 text-gray-900 dark:text-gray-100 text-xs">{projectSeriesLabel({ project_name: r.project_name, project_id: r.project_id, branch_name: r.branch_name })}</td>
-                      <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtNumber(Number(r.total_dbus || 0))}</td>
+                      <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCount(Number(r.total_dbus || 0))}</td>
                       <td className="py-2 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCost(Number(r.total_cost_usd || 0))}</td>
                     </tr>
                   ))}
@@ -935,10 +878,6 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
   const { data: vsWsDir } = useWorkspaceDirectory()
   const [indexAccess, setIndexAccess] = useState<string | null>(null)
 
-  const [sortCol, setSortCol] = useState<string>('total_cost_usd')
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
-  const [wsPage, setWsPage] = useState(0)
-  const [wsPageSize, setWsPageSize] = useState(10)
   const [healthPage, setHealthPage] = useState(0)
   const [healthPageSize, setHealthPageSize] = useState(10)
 
@@ -946,15 +885,13 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
   const costByWorkspace = Array.isArray(data?.cost_by_workspace) ? data.cost_by_workspace : []
   const costTrendByWorkload = Array.isArray(data?.cost_trend_by_workload) ? data.cost_trend_by_workload : []
 
-  // Pivot cost_trend_by_workload by date
+  // Pivot cost_trend_by_workload by date into what the spend pays for.
   const trendByDate = useMemo(() => {
-    const map: Record<string, { date: string; ingest: number; serving: number; storage: number }> = {}
+    const map: Record<string, { date: string; serving: number; index_sync: number; storage: number; other: number }> = {}
     for (const row of costTrendByWorkload) {
       const date = row.usage_date || ''
-      if (!map[date]) map[date] = { date, ingest: 0, serving: 0, storage: 0 }
-      const wt = (row.workload_type || 'ingest').toLowerCase() as 'ingest' | 'serving' | 'storage'
-      const cost = Number(row.total_cost_usd || 0)
-      map[date][wt] = cost
+      if (!map[date]) map[date] = { date, serving: 0, index_sync: 0, storage: 0, other: 0 }
+      map[date][vsWorkloadKey(row.workload_type)] += Number(row.total_cost_usd || 0)
     }
     return rollupByGrain(Object.values(map).sort((a, b) => a.date.localeCompare(b.date)), grain)
   }, [costTrendByWorkload, grain])
@@ -967,33 +904,9 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
       total_cost_usd: Number(r.total_cost_usd || 0),
       endpoint_count: Number(r.endpoint_count || 0),
     }))
-    rows.sort((a: any, b: any) => {
-      const av = a[sortCol] ?? 0
-      const bv = b[sortCol] ?? 0
-      if (typeof av === 'string') return sortDir === 'asc' ? av.localeCompare(bv) : bv.localeCompare(av)
-      return sortDir === 'asc' ? av - bv : bv - av
-    })
     return rows
-  }, [costByWorkspace, sortCol, sortDir])
+  }, [costByWorkspace])
 
-  const pagedWorkspaces = sortedWorkspaces.slice(wsPage * wsPageSize, (wsPage + 1) * wsPageSize)
-
-  const handleSort = (col: string) => {
-    if (sortCol === col) {
-      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
-    } else {
-      setSortCol(col)
-      setSortDir('desc')
-    }
-    setWsPage(0)
-  }
-
-
-  // Filter workspaces by selected workspace
-  const filteredVsWorkspaces = useMemo(() => {
-    if (!selectedWsIds.length) return pagedWorkspaces
-    return sortedWorkspaces.filter((w: any) => selectedWsIds.includes(String(w.workspace_id)))
-  }, [sortedWorkspaces, pagedWorkspaces, selectedWsIds])
 
   // Health KPIs
   const safeIndexDetails = Array.isArray(indexDetails) ? indexDetails : []
@@ -1027,16 +940,19 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
 
       {/* Cost KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-        <KpiCard title="Total VS Cost (USD)" value={costSummary?.total_cost_usd ?? 0} format="currency" />
-        <KpiCard title="Total DBUs" value={costSummary?.total_dbus ?? 0} format="number" />
-        <KpiCard title="Endpoints" value={costSummary?.endpoint_count ?? 0} format="number" />
-        <KpiCard title="Workspaces" value={costSummary?.workspace_count ?? 0} format="number" />
+        <KpiCard title="Total VS Cost (USD)" value={fmtCost(costSummary?.total_cost_usd ?? 0)} />
+        <KpiCard title="Total DBUs" value={fmtCount(costSummary?.total_dbus ?? 0)} />
+        <KpiCard title="Endpoints" value={fmtCount(costSummary?.endpoint_count ?? 0)} />
+        <KpiCard title="Workspaces" value={fmtCount(costSummary?.workspace_count ?? 0)} />
       </div>
 
       {/* Daily Cost by Workload Type */}
       <Card>
         <CardHeader className="pb-3">
           <CardTitle className="text-base">{grainAdjective(grain)} Cost by Workload Type</CardTitle>
+          <p className="text-xs text-gray-500 dark:text-gray-400">
+            Endpoint serving is billed for every hour an endpoint is up; index sync is the pipelines that embed and sync source tables into Delta Sync indexes.
+          </p>
         </CardHeader>
         <CardContent>
           {trendByDate.length === 0 ? (
@@ -1046,26 +962,25 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
           ) : (
             <LazyChart height={300}>
               <ResponsiveContainer width="100%" height={300}>
-                <LineChart data={trendByDate}>
+                <BarChart data={trendByDate}>
                   <CartesianGrid strokeDasharray="3 3" stroke={DB_GRID} />
                   <XAxis dataKey="date" tick={{ fontSize: 12, fill: DB_AXIS_TEXT }} tickFormatter={(v: string) => bucketLabel(String(v), grain)} />
-                  <YAxis tick={{ fontSize: 12, fill: DB_AXIS_TEXT }} tickFormatter={(v: number) => `$${v.toFixed(0)}`} />
+                  <YAxis tick={{ fontSize: 12, fill: DB_AXIS_TEXT }} tickFormatter={(v: number) => fmtCost(v)} />
                   <Tooltip
-                    formatter={(v: number, name: string) => [`$${v.toFixed(2)}`, name]}
+                    formatter={(v: number, name: string) => [fmtCost(v), name]}
+                    labelFormatter={(v: string) => bucketLabel(String(v), grain)}
                     contentStyle={TOOLTIP_STYLE}
                   />
                   <Legend wrapperStyle={{ fontSize: 13 }} />
-                  <Line type="monotone" dataKey="ingest" stroke="#2272B4" strokeWidth={2} dot={false} name="Ingest" />
-                  <Line type="monotone" dataKey="serving" stroke="#00A972" strokeWidth={2} dot={false} name="Serving" />
-                  <Line type="monotone" dataKey="storage" stroke="#FFAB00" strokeWidth={2} dot={false} name="Storage" />
-                </LineChart>
+                  {VS_WORKLOADS.map((w) => (
+                    <Bar key={w.key} dataKey={w.key} stackId="wl" fill={w.color} name={w.label} />
+                  ))}
+                </BarChart>
               </ResponsiveContainer>
             </LazyChart>
           )}
         </CardContent>
       </Card>
-
-      <VsSpendVsUsageCard days={days} grain={grain} wsIds={selectedWsIds} />
 
       {/* Daily Vector Search cost per workspace — pick which to plot (default: top 5) */}
       <WorkspaceTrendChart
@@ -1078,71 +993,18 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
         wsDir={vsWsDir}
       />
 
-      {/* All Workspaces table */}
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">All Workspaces</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {filteredVsWorkspaces.length === 0 ? (
-            <div className="text-center py-8 text-gray-400 dark:text-gray-500">No workspace data.</div>
-          ) : (
-            <>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                      <th
-                        className="pb-2 pr-4 font-medium cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
-                        onClick={() => handleSort('workspace_id')}
-                      >
-                        Workspace ID <SortIcon sortCol={sortCol} sortDir={sortDir} col="workspace_id" />
-                      </th>
-                      <th
-                        className="pb-2 pr-4 font-medium text-right cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
-                        onClick={() => handleSort('total_dbus')}
-                      >
-                        Total DBUs <SortIcon sortCol={sortCol} sortDir={sortDir} col="total_dbus" />
-                      </th>
-                      <th
-                        className="pb-2 pr-4 font-medium text-right cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
-                        onClick={() => handleSort('total_cost_usd')}
-                      >
-                        Total Cost (USD) <SortIcon sortCol={sortCol} sortDir={sortDir} col="total_cost_usd" />
-                      </th>
-                      <th
-                        className="pb-2 font-medium text-right cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
-                        onClick={() => handleSort('endpoint_count')}
-                      >
-                        Endpoint Count <SortIcon sortCol={sortCol} sortDir={sortDir} col="endpoint_count" />
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                    {filteredVsWorkspaces.map((row: any, i: number) => (
-                      <tr key={row.workspace_id || i} className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                        <td className="py-2 pr-4 font-medium text-gray-900 dark:text-gray-100">{row.workspace_id || '\u2014'}</td>
-                        <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtNumber(row.total_dbus)}</td>
-                        <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCost(row.total_cost_usd)}</td>
-                        <td className="py-2 text-right tabular-nums text-gray-700 dark:text-gray-300">{row.endpoint_count}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              {selectedWsIds.length === 0 && (
-                <TablePagination
-                  page={wsPage}
-                  totalItems={sortedWorkspaces.length}
-                  pageSize={wsPageSize}
-                  onPageChange={setWsPage}
-                  onPageSizeChange={setWsPageSize}
-                />
-              )}
-            </>
-          )}
-        </CardContent>
-      </Card>
+      <VsSpendVsUsageCard days={days} grain={grain} wsIds={selectedWsIds} />
+
+      <WorkspaceCostTable
+        title="Vector Search Cost by Workspace"
+        rows={selectedWsIds.length ? sortedWorkspaces.filter((w: any) => selectedWsIds.includes(String(w.workspace_id))) : sortedWorkspaces}
+        columns={[
+          { key: 'total_dbus', label: 'DBUs', kind: 'count' },
+          { key: 'endpoint_count', label: 'Endpoints', kind: 'count' },
+          { key: 'total_cost_usd', label: 'Cost', kind: 'cost', strong: true },
+        ]}
+        wsDir={vsWsDir}
+      />
 
       {/* Usage leads: query volume, errors, callers, Agent Bricks ownership */}
       <VectorSearchUsageSection days={days} grain={grain} wsIds={selectedWsIds} />
@@ -1158,10 +1020,10 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
 
       {/* Health KPIs */}
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-        <KpiCard title="Total Indexed Rows" value={totalRows} format="number" />
-        <KpiCard title="Ready Indexes" value={readyCount} format="number" />
+        <KpiCard title="Total Indexed Rows" value={fmtCount(totalRows)} />
+        <KpiCard title="Ready Indexes" value={fmtCount(readyCount)} />
         <KpiCard title="Endpoint Uptime" value={uptimePct ?? "—"} format={uptimePct === null ? undefined : "percentage"} />
-        <KpiCard title="Health Snapshots" value={totalSnapshots} format="number" />
+        <KpiCard title="Health Snapshots" value={fmtCount(totalSnapshots)} />
       </div>
 
       {/* Index Sync Status table */}
@@ -1211,7 +1073,7 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
                         </Badge>
                       </td>
                       <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">
-                        {Number(idx.indexed_row_count || 0).toLocaleString()}
+                        {fmtCount(Number(idx.indexed_row_count || 0))}
                       </td>
                       <td className="py-2 pr-4 text-xs text-gray-500 truncate max-w-[180px]" title={idx.source_table}>
                         {idx.source_table?.split('.').pop() || '\u2014'}
@@ -1312,11 +1174,6 @@ function LakebaseTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
   const { data: wsDir } = useWorkspaceDirectory()
   const [lbAccess, setLbAccess] = useState<string | null>(null)
 
-  const [sortCol, setSortCol] = useState<string>('total_cost_usd')
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc')
-  const [wsPage, setWsPage] = useState(0)
-  const [wsPageSize, setWsPageSize] = useState(10)
-
   const isLoading = summaryLoading || trendLoading || instancesLoading
 
   const safeInstances = Array.isArray(instances) ? instances : []
@@ -1358,11 +1215,20 @@ function LakebaseTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
       .reduce((s: number, r: any) => s + Number(r.total_cost_usd || 0), 0)
   }, [safeCostByType])
 
+  // Synced tables: Delta -> Lakebase sync pipelines, billed on the serverless JOBS SKU.
+  const syncedCost = useMemo(() => {
+    return safeCostByType
+      .filter((r: any) => (r.cost_type || '').toLowerCase() === 'jobs')
+      .reduce((s: number, r: any) => s + Number(r.total_cost_usd || 0), 0)
+  }, [safeCostByType])
+
   // Trend data for chart
   const trendData = useMemo(() => {
     const rows = safeCostTrend.map((r: any) => ({
       date: r.usage_date || r.date || '',
-      cost: Number(r.total_cost_usd || r.cost || 0),
+      compute: Number(r.compute_cost || 0),
+      storage: Number(r.storage_cost || 0),
+      synced: Number(r.synced_cost || 0),
     })).sort((a: any, b: any) => a.date.localeCompare(b.date))
     return rollupByGrain(rows, grain)
   }, [safeCostTrend, grain])
@@ -1374,36 +1240,16 @@ function LakebaseTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
       total_dbus: Number(r.total_dbus || 0),
       total_cost_usd: Number(r.total_cost_usd || 0),
     }))
-    rows.sort((a: any, b: any) => {
-      const av = a[sortCol] ?? 0
-      const bv = b[sortCol] ?? 0
-      if (typeof av === 'string') return sortDir === 'asc' ? av.localeCompare(bv) : bv.localeCompare(av)
-      return sortDir === 'asc' ? av - bv : bv - av
-    })
     return rows
-  }, [safeCostByWorkspace, sortCol, sortDir])
+  }, [safeCostByWorkspace])
 
 
-  const handleSort = (col: string) => {
-    if (sortCol === col) {
-      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))
-    } else {
-      setSortCol(col)
-      setSortDir('desc')
-    }
-    setWsPage(0)
-  }
-
-
-  // Filter workspaces by selected workspace
-  // Filter by the page's workspace selection, then paginate (always).
+  // Filter by the page's workspace selection (the table sorts, searches and pages).
   const filteredLbWorkspaces = useMemo(() => (
     selectedWsIds.length
       ? sortedWorkspaces.filter((w: any) => selectedWsIds.includes(String(w.workspace_id)))
       : sortedWorkspaces
   ), [sortedWorkspaces, selectedWsIds])
-  const wsPageSafe = Math.min(wsPage, Math.max(0, Math.ceil(filteredLbWorkspaces.length / wsPageSize) - 1))
-  const pagedLbWorkspaces = filteredLbWorkspaces.slice(wsPageSafe * wsPageSize, (wsPageSafe + 1) * wsPageSize)
 
   if (isLoading) {
     return (
@@ -1418,29 +1264,34 @@ function LakebaseTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
       <div className="flex items-center gap-3 pt-4">
         <Database className="w-5 h-5 text-gray-400" />
         <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Cost</h3>
+        <ScopeBadge scope="account" />
         <div className="flex-1 border-t border-gray-200 dark:border-gray-700" />
       </div>
 
       {/* KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-        <KpiCard title="Total Lakebase Cost" value={costSummary?.total_cost_usd ?? 0} format="currency" />
-        <KpiCard title="Total DBUs" value={costSummary?.total_dbus ?? 0} format="number" />
-        <KpiCard title="Instances" value={safeInstances.length} format="number" />
-        <KpiCard title="Workspaces" value={costSummary?.workspace_count ?? 0} format="number" />
+        <KpiCard title="Total Lakebase Cost" value={fmtCost(costSummary?.total_cost_usd ?? 0)} />
+        <KpiCard title="Total DBUs" value={fmtCount(costSummary?.total_dbus ?? 0)} />
+        <KpiCard title="Instances" value={fmtCount(safeInstances.length)} />
+        <KpiCard title="Workspaces" value={fmtCount(costSummary?.workspace_count ?? 0)} />
       </div>
 
-      {/* Cost Type Summary — compute vs storage */}
+      {/* What the spend pays for: compute + storage + synced-table pipelines = total */}
       {safeCostByType.length > 0 && (
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-          <KpiCard title="Compute Cost" value={computeCost} format="currency" />
-          <KpiCard title="Storage Cost" value={storageCost} format="currency" />
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+          <KpiCard title="Database Compute" value={fmtCost(computeCost)} />
+          <KpiCard title="Storage" value={fmtCost(storageCost)} />
+          <KpiCard title="Synced Table Pipelines" value={fmtCost(syncedCost)} />
         </div>
       )}
 
       {/* Daily Cost Trend */}
       <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="text-base">{grainAdjective(grain)} Cost Trend</CardTitle>
+          <CardTitle className="text-base">{grainAdjective(grain)} Cost by Type</CardTitle>
+          <p className="text-xs text-gray-500 dark:text-gray-400">
+            Synced table pipelines are the serverless jobs that keep Delta tables synced into Lakebase; they bill separately from the database itself.
+          </p>
         </CardHeader>
         <CardContent>
           {trendData.length === 0 ? (
@@ -1450,16 +1301,20 @@ function LakebaseTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
           ) : (
             <LazyChart height={300}>
               <ResponsiveContainer width="100%" height={300}>
-                <LineChart data={trendData}>
+                <BarChart data={trendData}>
                   <CartesianGrid strokeDasharray="3 3" stroke={DB_GRID} />
                   <XAxis dataKey="date" tick={{ fontSize: 12, fill: DB_AXIS_TEXT }} tickFormatter={(v: string) => bucketLabel(String(v), grain)} />
-                  <YAxis tick={{ fontSize: 12, fill: DB_AXIS_TEXT }} tickFormatter={(v: number) => `$${v.toFixed(0)}`} />
+                  <YAxis tick={{ fontSize: 12, fill: DB_AXIS_TEXT }} tickFormatter={(v: number) => fmtCost(v)} />
                   <Tooltip
-                    formatter={(v: number) => [`$${v.toFixed(2)}`, 'Cost']}
+                    formatter={(v: number, name: string) => [fmtCost(v), name]}
+                    labelFormatter={(v: string) => bucketLabel(String(v), grain)}
                     contentStyle={TOOLTIP_STYLE}
                   />
-                  <Line type="monotone" dataKey="cost" stroke="#2272B4" strokeWidth={2} dot={false} name="Lakebase Cost" />
-                </LineChart>
+                  <Legend wrapperStyle={{ fontSize: 13 }} />
+                  <Bar dataKey="compute" stackId="lb" fill={BRAND.navy800} name="Database compute" />
+                  <Bar dataKey="storage" stackId="lb" fill={BRAND.yellow600} name="Storage" />
+                  <Bar dataKey="synced" stackId="lb" fill={BRAND.blue500} name="Synced table pipelines" />
+                </BarChart>
               </ResponsiveContainer>
             </LazyChart>
           )}
@@ -1480,62 +1335,17 @@ function LakebaseTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
       {/* Per-project cost (LAKEBASE usage tagged with project_id) */}
       <LakebaseProjectCostCard days={days} wsIds={selectedWsIds} />
 
-      {/* Cost by Workspace table */}
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">Cost by Workspace</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {filteredLbWorkspaces.length === 0 ? (
-            <div className="text-center py-8 text-gray-400 dark:text-gray-500">No workspace cost data.</div>
-          ) : (
-            <>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                      <th
-                        className="pb-2 pr-4 font-medium cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
-                        onClick={() => handleSort('workspace_id')}
-                      >
-                        Workspace <SortIcon sortCol={sortCol} sortDir={sortDir} col="workspace_id" />
-                      </th>
-                      <th
-                        className="pb-2 pr-4 font-medium text-right cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
-                        onClick={() => handleSort('total_dbus')}
-                      >
-                        Total DBUs <SortIcon sortCol={sortCol} sortDir={sortDir} col="total_dbus" />
-                      </th>
-                      <th
-                        className="pb-2 font-medium text-right cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
-                        onClick={() => handleSort('total_cost_usd')}
-                      >
-                        Total Cost (USD) <SortIcon sortCol={sortCol} sortDir={sortDir} col="total_cost_usd" />
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                    {pagedLbWorkspaces.map((row: any, i: number) => (
-                      <tr key={row.workspace_id || i} className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                        <td className="py-2 pr-4 font-medium text-gray-900 dark:text-gray-100" title={row.workspace_id}>{row.workspace_id ? workspaceOption(row.workspace_id, wsDir).label : '\u2014'}</td>
-                        <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtNumber(row.total_dbus)}</td>
-                        <td className="py-2 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCost(row.total_cost_usd)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <TablePagination
-                page={wsPageSafe}
-                totalItems={filteredLbWorkspaces.length}
-                pageSize={wsPageSize}
-                onPageChange={setWsPage}
-                onPageSizeChange={setWsPageSize}
-              />
-            </>
-          )}
-        </CardContent>
-      </Card>
+      <LakebaseLifecycleCard wsIds={selectedWsIds} />
+
+      <WorkspaceCostTable
+        title="Lakebase Cost by Workspace"
+        rows={filteredLbWorkspaces}
+        columns={[
+          { key: 'total_dbus', label: 'DBUs', kind: 'count' },
+          { key: 'total_cost_usd', label: 'Cost', kind: 'cost', strong: true },
+        ]}
+        wsDir={wsDir}
+      />
 
       {/* Operational health: connections, DB size, wait events */}
       <LakebaseHealthSection days={days} grain={grain} wsIds={selectedWsIds} />
