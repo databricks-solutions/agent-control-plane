@@ -128,6 +128,12 @@ async def list_runs(
     """Search MLflow runs, optionally cross-workspace."""
     try:
         token = _obo_token(request)
+        exp_ids = [e.strip() for e in (experiment_ids or "").split(",") if e.strip()]
+        if len(exp_ids) == 1 and (workspace_id == "all" or workspace_ids or workspace_id):
+            # One experiment's runs (the Experiments drill-down): read live and in full
+            # instead of from the account-wide "newest runs" cache.
+            return mlflow_service.get_experiment_runs(
+                exp_ids[0], allowed_workspace_ids=resolve_scope(user, None))
         ids = [w for w in (workspace_ids.split(",") if workspace_ids else []) if w]
         if ids:
             # Multi-select: intersect requested workspaces with the caller's scope.

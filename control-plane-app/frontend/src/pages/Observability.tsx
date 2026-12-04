@@ -161,7 +161,7 @@ function dataSourceBadge(source: string | undefined) {
 const tabs = [
   { id: 'traces', label: 'Traces', icon: Search },
   { id: 'experiments', label: 'Experiments', icon: FlaskConical },
-  { id: 'runs', label: 'Evaluation Runs', icon: Activity },
+  { id: 'runs', label: 'Runs', icon: Activity },
   { id: 'tool-usage', label: 'Tool & Asset Usage', icon: Wrench },
   { id: 'ai-audit', label: 'AI Audit', icon: ScrollText },
   { id: 'models', label: 'Model Registry', icon: Database },
@@ -198,7 +198,7 @@ export default function ObservabilityPage() {
         <div>
           <h2 className="text-2xl font-bold text-gray-900 dark:text-gray-100">Observability</h2>
           <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-            MLflow traces, experiments, evaluation runs & model registry
+            MLflow traces, experiments, runs & model registry
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -473,7 +473,7 @@ function AiAuditPanel() {
 
 /* ── Traces Panel ────────────────────────────────────────────── */
 
-const TRACE_WINDOW_OPTIONS = [7, 14, 30, 90, 180, 365] as const
+const TRACE_WINDOW_OPTIONS = [7, 14, 30, 90] as const  // the trace cache keeps 90 days
 type TraceWindow = (typeof TRACE_WINDOW_OPTIONS)[number]
 
 function TracesPanel({ workspaceUrl, workspaceId, workspaceHosts }: { workspaceUrl: string; workspaceId?: string; workspaceHosts?: Record<string,string> }) {
@@ -1970,7 +1970,10 @@ function RunsPanel({ workspaceUrl, workspaceId, workspaceHosts }: { workspaceUrl
 
       <Card>
         <CardHeader className="pb-3">
-          <CardTitle className="text-base">Evaluation Runs</CardTitle>
+          <CardTitle className="text-base">Runs</CardTitle>
+          <p className="text-[11px] text-gray-400 dark:text-gray-500">
+            The account's most recent runs (up to 20,000). Open an experiment on the Experiments tab to see all of its runs.
+          </p>
         </CardHeader>
         <CardContent>
           {isLoading ? (

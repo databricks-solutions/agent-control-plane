@@ -567,7 +567,6 @@ try:
         FROM system.mlflow.experiments_latest
         WHERE delete_time IS NULL
         ORDER BY COALESCE(update_time, create_time) DESC
-        LIMIT 5000
     """)
     for e in st_experiments:
         e["data_source"] = "system_table"
@@ -578,9 +577,12 @@ except Exception as exc:
 
 # COMMAND ----------
 
-print("▸ Querying system.mlflow.runs_latest via SQL Statements API ...")
+# The account's newest runs for the global Runs list; one experiment's runs are read
+# live by the app (all of them), so this cache doesn't have to hold every run.
+OBS_RUNS_CACHE = 20000
+print(f"▸ Querying system.mlflow.runs_latest (newest {OBS_RUNS_CACHE}) via SQL Statements API ...")
 try:
-    st_runs = _execute_system_sql("""
+    st_runs = _execute_system_sql(f"""
         SELECT
             run_id,
             CAST(experiment_id AS STRING) AS experiment_id,
@@ -596,7 +598,7 @@ try:
         FROM system.mlflow.runs_latest
         WHERE delete_time IS NULL
         ORDER BY start_time DESC
-        LIMIT 5000
+        LIMIT {OBS_RUNS_CACHE}
     """)
     for r in st_runs:
         r["data_source"] = "system_table"
@@ -836,11 +838,22 @@ if all_experiments:
                    artifact_location = EXCLUDED.artifact_location,
                    tags = COALESCE(EXCLUDED.tags, observability_experiments.tags),
                    data_source = EXCLUDED.data_source, last_synced = EXCLUDED.last_synced""",
-            exp_values, page_size=100,
+            exp_values, page_size=1000,
         )
         obs_conn.commit()
         exp_count = len(exp_values)
 print(f"✅ Upserted {exp_count} experiments (system_table)")
+# Drop experiments this snapshot no longer has (deleted ones) so the cache doesn't grow
+# forever — only after a non-empty snapshot, never on a failed read.
+if exp_count:
+    try:
+        with obs_conn.cursor() as cur:
+            cur.execute("DELETE FROM observability_experiments WHERE data_source = 'system_table' AND last_synced < %s", (now,))
+            print(f"  🧹 {cur.rowcount} stale experiments removed")
+        obs_conn.commit()
+    except Exception as exc:
+        obs_conn.rollback()
+        print(f"  ⚠️  stale-experiment cleanup skipped: {exc}")
 
 # COMMAND ----------
 
@@ -895,11 +908,21 @@ if st_runs:
                    user_id = EXCLUDED.user_id, run_name = EXCLUDED.run_name,
                    tags = EXCLUDED.tags, params = EXCLUDED.params, metrics = EXCLUDED.metrics,
                    data_source = EXCLUDED.data_source, last_synced = EXCLUDED.last_synced""",
-            run_values, page_size=100,
+            run_values, page_size=1000,
         )
         obs_conn.commit()
         run_count = len(run_values)
 print(f"✅ Upserted {run_count} runs (system_table)")
+# Keep the cache to this snapshot (the newest runs): drop rows it no longer includes.
+if run_count:
+    try:
+        with obs_conn.cursor() as cur:
+            cur.execute("DELETE FROM observability_runs WHERE data_source = 'system_table' AND last_synced < %s", (now,))
+            print(f"  🧹 {cur.rowcount} older cached runs removed")
+        obs_conn.commit()
+    except Exception as exc:
+        obs_conn.rollback()
+        print(f"  ⚠️  stale-run cleanup skipped: {exc}")
 
 # COMMAND ----------
 

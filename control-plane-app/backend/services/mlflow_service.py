@@ -8,7 +8,9 @@ the host URL via workspace_registry and makes OBO calls against the remote
 workspace.  The fan-out for "all workspaces" uses ThreadPoolExecutor for
 parallel requests.
 """
+import json
 import json as _json
+import re
 import httpx
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any, Optional
@@ -1726,4 +1728,80 @@ def get_observability_workspaces(allowed_workspace_ids: Optional[List[str]] = No
         )
         return rows
     except Exception:
+        return []
+
+
+
+_NUMERIC_ID = re.compile(r"^[0-9]{1,30}$")
+EXPERIMENT_RUNS_LIMIT = 1000
+
+
+def _parse_json_field(v, default):
+    if v is None:
+        return default
+    if isinstance(v, (dict, list)):
+        return v
+    try:
+        return json.loads(v)
+    except Exception:
+        return default
+
+
+def get_experiment_runs(
+    experiment_id: str,
+    allowed_workspace_ids: Optional[List[str]] = None,
+    limit: int = EXPERIMENT_RUNS_LIMIT,
+) -> List[Dict[str, Any]]:
+    """Every run of one experiment (newest first, up to ``limit``), read live from
+    system.mlflow.runs_latest — the Lakebase cache only keeps the account's newest runs,
+    so an experiment's own runs can be missing from it. Same row shape as the cache.
+    Scoped callers only see runs in their workspaces. Falls back to the cache (filtered
+    to this experiment) when the live query fails."""
+    exp = str(experiment_id or "").strip()
+    if not _NUMERIC_ID.match(exp):
+        return []
+    ws_clause = ""
+    if allowed_workspace_ids is not None:
+        ids = [w for w in allowed_workspace_ids if _NUMERIC_ID.match(str(w))]
+        if not ids:
+            return []
+        ws_clause = f" AND CAST(workspace_id AS STRING) IN ({', '.join(repr(str(w)) for w in ids)})"
+    sql = f"""
+        SELECT run_id, CAST(experiment_id AS STRING) AS experiment_id,
+               CAST(workspace_id AS STRING) AS workspace_id, status,
+               CAST(UNIX_TIMESTAMP(start_time) * 1000 AS BIGINT) AS start_time,
+               CAST(UNIX_TIMESTAMP(end_time) * 1000 AS BIGINT) AS end_time,
+               created_by AS user_id, run_name,
+               TO_JSON(tags) AS tags, TO_JSON(params) AS params, TO_JSON(aggregated_metrics) AS metrics
+        FROM system.mlflow.runs_latest
+        WHERE delete_time IS NULL AND CAST(experiment_id AS STRING) = '{exp}'{ws_clause}
+        ORDER BY start_time DESC
+        LIMIT {int(limit)}"""
+    try:
+        rows = _execute_system_sql(sql)
+    except Exception as exc:
+        logger.warning("live experiment runs failed: %s", exc)
+        rows = None
+    if rows:
+        out = []
+        for r in rows:
+            out.append({**r,
+                        "start_time": int(r.get("start_time") or 0),
+                        "end_time": int(r["end_time"]) if r.get("end_time") else None,
+                        "tags": _parse_json_field(r.get("tags"), {}),
+                        "params": _parse_json_field(r.get("params"), {}),
+                        "metrics": _parse_json_field(r.get("metrics"), []),
+                        "data_source": "system_table"})
+        return out
+    # Fallback: whatever the cache holds for this experiment.
+    try:
+        params: tuple = (exp, limit)
+        where = "experiment_id = %s"
+        if allowed_workspace_ids is not None:
+            where += " AND workspace_id = ANY(%s)"
+            params = (exp, list(allowed_workspace_ids), limit)
+        return execute_query(
+            f"SELECT * FROM observability_runs WHERE {where} ORDER BY start_time DESC LIMIT %s", params)
+    except Exception as exc:
+        logger.warning("cached experiment runs failed: %s", exc)
         return []
