@@ -222,6 +222,24 @@ def usage_indexes(days: int = Query(30, ge=1, le=365), workspace_ids: Optional[s
     return vector_search_service.get_vs_index_usage(days, allowed_workspace_ids=_scope(user, workspace_ids))
 
 
+@router.get("/usage/reliability")
+def usage_reliability(days: int = Query(30, ge=1, le=365), workspace_ids: Optional[str] = Query(None), user: UserInfo = Depends(get_current_user)):
+    """Throttling (429) vs other errors: daily, by workspace, by status code."""
+    return vector_search_service.get_vs_reliability(days, allowed_workspace_ids=_scope(user, workspace_ids))
+
+
+@router.get("/usage/spend-vs-usage")
+def usage_spend_vs_usage(days: int = Query(30, ge=1, le=365), workspace_ids: Optional[str] = Query(None), user: UserInfo = Depends(get_current_user)):
+    """Daily VS cost (with Agent Bricks part) next to queries; cost / 1k queries; spend without traffic."""
+    return vector_search_service.get_vs_spend_vs_usage(days, allowed_workspace_ids=_scope(user, workspace_ids))
+
+
+@router.get("/usage/caller-mix")
+def usage_caller_mix(days: int = Query(30, ge=1, le=365), workspace_ids: Optional[str] = Query(None), user: UserInfo = Depends(get_current_user)):
+    """Requests by caller class (User / App / Genie / Service principal)."""
+    return vector_search_service.get_vs_caller_mix(days, allowed_workspace_ids=_scope(user, workspace_ids))
+
+
 @router.get("/usage/callers")
 def usage_callers(
     index_name: str = Query(..., min_length=1),

@@ -1185,3 +1185,211 @@ def get_lakebase_cost_by_project(days: int = 30, allowed_workspace_ids: Optional
          "total_cost_usd": round(_as_float(r.get("total_cost_usd")), 4)}
         for r in rows
     ]
+
+
+# ── Retrieval insights: reliability, spend vs usage, caller mix ─────────────
+# Agent Bricks endpoints: Knowledge Assistant (ka-*) and multi-agent supervisor (mas-*).
+_AB_ENDPOINT_SQL = "(endpoint_name LIKE 'ka-%%' OR endpoint_name LIKE 'mas-%%')"
+
+
+def get_vs_reliability(days: int = 30, allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Throttling (HTTP 429 — endpoint at capacity) kept apart from real failures:
+    a daily series, the most-throttled workspaces and errors by status code."""
+    empty: Dict[str, Any] = {"daily": [], "by_workspace": [], "by_status": [],
+                             "totals": {"requests": 0, "queries": 0, "throttled": 0, "errors": 0}}
+    if allowed_workspace_ids is not None and not allowed_workspace_ids:
+        return empty
+    params = {**_win(days), "ws": allowed_workspace_ids}
+    where = _where(["usage_date BETWEEN %(lo)s AND %(hi)s", _ws_pred(allowed_workspace_ids)])
+    daily = _safe_query(
+        f"""SELECT CAST(usage_date AS TEXT) AS usage_date,
+                   SUM(request_count) AS requests,
+                   SUM(CASE WHEN action = 'queryVectorIndex' THEN request_count ELSE 0 END) AS queries,
+                   SUM(COALESCE(throttled_count, 0)) AS throttled,
+                   SUM(error_count) AS errors
+            FROM vs_index_usage_daily {where}
+            GROUP BY usage_date ORDER BY usage_date""",
+        params, "vs_index_usage_daily (reliability)",
+    )
+    by_ws = _safe_query(
+        f"""SELECT workspace_id, SUM(request_count) AS requests,
+                   SUM(COALESCE(throttled_count, 0)) AS throttled, SUM(error_count) AS errors
+            FROM vs_index_usage_daily {where}
+            GROUP BY workspace_id
+            HAVING SUM(error_count) > 0
+            ORDER BY SUM(COALESCE(throttled_count, 0)) DESC, SUM(error_count) DESC
+            LIMIT 10""",
+        params, "vs_index_usage_daily (throttled workspaces)",
+    )
+    by_status = _safe_query(
+        f"""SELECT status_code, action, SUM(error_count) AS error_count
+            FROM vs_errors_daily {where}
+            GROUP BY status_code, action ORDER BY SUM(error_count) DESC LIMIT 25""",
+        params, "vs_errors_daily",
+    )
+    out_daily = [{
+        "usage_date": r["usage_date"],
+        "requests": _as_int(r.get("requests")),
+        "queries": _as_int(r.get("queries")),
+        "throttled": _as_int(r.get("throttled")),
+        "other_errors": max(0, _as_int(r.get("errors")) - _as_int(r.get("throttled"))),
+    } for r in daily]
+    totals = {
+        "requests": sum(d["requests"] for d in out_daily),
+        "queries": sum(d["queries"] for d in out_daily),
+        "throttled": sum(d["throttled"] for d in out_daily),
+        "errors": sum(d["throttled"] + d["other_errors"] for d in out_daily),
+    }
+    return {
+        "daily": out_daily,
+        "by_workspace": [{
+            "workspace_id": r.get("workspace_id") or "",
+            "requests": _as_int(r.get("requests")),
+            "throttled": _as_int(r.get("throttled")),
+            "errors": _as_int(r.get("errors")),
+        } for r in by_ws],
+        "by_status": [{
+            "status_code": _as_int(r.get("status_code")),
+            "action": r.get("action") or "",
+            "error_count": _as_int(r.get("error_count")),
+        } for r in by_status],
+        "totals": totals,
+    }
+
+
+def get_vs_spend_vs_usage(days: int = 30, allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Vector Search spend next to query volume.
+
+    * daily cost (and the Agent Bricks part of it) with daily queries;
+    * cost per 1k queries: serving spend of the workspaces that appear in the audit log
+      divided by their queries (the rest have no query data to divide by);
+    * "spend without traffic": serving cost on days an audited workspace logged no
+      request. Workspaces absent from the audit log are reported as not covered.
+    """
+    empty: Dict[str, Any] = {"daily": [], "totals": {}}
+    if allowed_workspace_ids is not None and not allowed_workspace_ids:
+        return empty
+    params = {**_win(days), "ws": allowed_workspace_ids}
+    ws_b = _ws_pred(allowed_workspace_ids)
+    cost = _safe_query(
+        f"""SELECT CAST(usage_date AS TEXT) AS usage_date,
+                   SUM(total_cost_usd) AS cost,
+                   SUM(CASE WHEN {_AB_ENDPOINT_SQL} THEN total_cost_usd ELSE 0 END) AS ab_cost
+            FROM kb_billing_daily
+            {_where(["product = 'VECTOR_SEARCH'", "usage_date BETWEEN %(lo)s AND %(hi)s", ws_b])}
+            GROUP BY usage_date ORDER BY usage_date""",
+        params, "kb_billing_daily (spend vs usage)",
+    )
+    usage = _safe_query(
+        f"""SELECT CAST(usage_date AS TEXT) AS usage_date,
+                   SUM(CASE WHEN action = 'queryVectorIndex' THEN request_count ELSE 0 END) AS queries
+            FROM vs_index_usage_daily
+            {_where(["usage_date BETWEEN %(lo)s AND %(hi)s", ws_b])}
+            GROUP BY usage_date""",
+        params, "vs_index_usage_daily (spend vs usage)",
+    )
+    # Only workspaces that appear in the audit log at all can be judged: many billed
+    # workspaces log no vectorSearch events, and counting them as "idle" would call
+    # most spend idle. Their spend is reported separately as not covered by audit.
+    idle = _safe_query(
+        f"""WITH cov AS (SELECT MIN(usage_date) AS d0 FROM vs_index_usage_daily),
+            b AS (
+               SELECT usage_date, workspace_id, SUM(total_cost_usd) AS cost
+               FROM kb_billing_daily, cov
+               {_where(["product = 'VECTOR_SEARCH'", "workload_type = 'serving'",
+                        "usage_date BETWEEN %(lo)s AND %(hi)s", "usage_date >= cov.d0", ws_b])}
+               GROUP BY usage_date, workspace_id
+            ),
+            u AS (
+               SELECT usage_date, workspace_id, SUM(request_count) AS requests,
+                      SUM(CASE WHEN action = 'queryVectorIndex' THEN request_count ELSE 0 END) AS queries
+               FROM vs_index_usage_daily
+               {_where(["usage_date BETWEEN %(lo)s AND %(hi)s", ws_b])}
+               GROUP BY usage_date, workspace_id
+            ),
+            audited AS (SELECT DISTINCT workspace_id FROM u)
+            SELECT
+              COALESCE(SUM(CASE WHEN a.workspace_id IS NOT NULL AND COALESCE(u.requests, 0) = 0 THEN b.cost END), 0) AS idle_cost,
+              COUNT(DISTINCT CASE WHEN a.workspace_id IS NOT NULL AND COALESCE(u.requests, 0) = 0 THEN b.workspace_id END) AS idle_workspaces,
+              COALESCE(SUM(CASE WHEN a.workspace_id IS NOT NULL THEN b.cost END), 0) AS audited_cost,
+              COUNT(DISTINCT a.workspace_id) AS audited_workspaces,
+              COALESCE(SUM(CASE WHEN a.workspace_id IS NULL THEN b.cost END), 0) AS unaudited_cost,
+              COUNT(DISTINCT CASE WHEN a.workspace_id IS NULL THEN b.workspace_id END) AS unaudited_workspaces,
+              COALESCE(SUM(b.cost), 0) AS serving_cost
+            FROM b
+            LEFT JOIN audited a ON a.workspace_id = b.workspace_id
+            LEFT JOIN u ON u.usage_date = b.usage_date AND u.workspace_id = b.workspace_id""",
+        params, "vs spend without traffic",
+    )
+    audited_q = _safe_query(
+        f"""SELECT COALESCE(SUM(request_count), 0) AS queries FROM vs_index_usage_daily
+            {_where(["usage_date BETWEEN %(lo)s AND %(hi)s", "action = 'queryVectorIndex'", ws_b])}""",
+        params, "vs audited queries",
+    )
+    q_by_day = {r["usage_date"]: _as_int(r.get("queries")) for r in usage}
+    daily = [{
+        "usage_date": r["usage_date"],
+        "cost": round(_as_float(r.get("cost")), 2),
+        "ab_cost": round(_as_float(r.get("ab_cost")), 2),
+        "queries": q_by_day.get(r["usage_date"], 0),
+    } for r in cost]
+    covered = [d for d in daily if d["usage_date"] in q_by_day]
+    cov_queries = sum(d["queries"] for d in covered)
+    i = idle[0] if idle else {}
+    audited_cost = _as_float(i.get("audited_cost"))
+    audited_queries = _as_int((audited_q[0] if audited_q else {}).get("queries"))
+    total_cost = sum(d["cost"] for d in daily)
+    ab_cost = sum(d["ab_cost"] for d in daily)
+    return {
+        "daily": daily,
+        "totals": {
+            "cost": round(total_cost, 2),
+            "ab_cost": round(ab_cost, 2),
+            "ab_share": (ab_cost / total_cost) if total_cost else 0.0,
+            "queries": cov_queries,
+            "usage_days": len(covered),
+            "usage_from": covered[0]["usage_date"] if covered else None,
+            # serving spend of audited workspaces / their queries (others have no query data)
+            "cost_per_1k_queries": (audited_cost / audited_queries * 1000) if audited_queries else None,
+            "idle_cost": round(_as_float(i.get("idle_cost")), 2),
+            "idle_workspaces": _as_int(i.get("idle_workspaces")),
+            "audited_cost": round(audited_cost, 2),
+            "audited_workspaces": _as_int(i.get("audited_workspaces")),
+            "unaudited_cost": round(_as_float(i.get("unaudited_cost")), 2),
+            "unaudited_workspaces": _as_int(i.get("unaudited_workspaces")),
+            "serving_cost": round(_as_float(i.get("serving_cost")), 2),
+        },
+    }
+
+
+def get_vs_caller_mix(days: int = 30, allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Requests by caller class (User / App / Genie / Service principal), totals + daily."""
+    if allowed_workspace_ids is not None and not allowed_workspace_ids:
+        return {"classes": [], "daily": []}
+    params = {**_win(days), "ws": allowed_workspace_ids}
+    where = _where(["usage_date BETWEEN %(lo)s AND %(hi)s", _ws_pred(allowed_workspace_ids)])
+    classes = _safe_query(
+        f"""SELECT caller_class, SUM(request_count) AS requests, SUM(error_count) AS errors,
+                   SUM(throttled_count) AS throttled, MAX(distinct_callers) AS peak_identities,
+                   COUNT(DISTINCT workspace_id) AS workspaces
+            FROM vs_caller_class_daily {where}
+            GROUP BY caller_class ORDER BY SUM(request_count) DESC""",
+        params, "vs_caller_class_daily",
+    )
+    daily = _safe_query(
+        f"""SELECT CAST(usage_date AS TEXT) AS usage_date, caller_class, SUM(request_count) AS requests
+            FROM vs_caller_class_daily {where}
+            GROUP BY usage_date, caller_class ORDER BY usage_date""",
+        params, "vs_caller_class_daily (daily)",
+    )
+    return {
+        "classes": [{
+            "caller_class": r.get("caller_class") or "",
+            "requests": _as_int(r.get("requests")),
+            "errors": _as_int(r.get("errors")),
+            "throttled": _as_int(r.get("throttled")),
+            "workspaces": _as_int(r.get("workspaces")),
+        } for r in classes],
+        "daily": [{"usage_date": r["usage_date"], "caller_class": r.get("caller_class") or "",
+                   "requests": _as_int(r.get("requests"))} for r in daily],
+    }
