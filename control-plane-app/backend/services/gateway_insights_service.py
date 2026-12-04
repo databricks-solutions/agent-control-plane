@@ -1083,3 +1083,111 @@ def get_user_spend_detail(
                         params, f"user detail {key}")
         ]
     return out
+
+
+
+# ── Migration Helper (legacy serving endpoints → Unity Gateway) ──────────────
+
+_MIGRATION_TOP_CALLERS = 50
+
+# What it takes to move an endpoint's callers onto Unity Gateway.
+MIGRATION_STATUS = {
+    "switch": "Switch now",                  # pay-per-token with a system.ai.* service
+    "no_service": "No Unity Gateway model yet",  # pay-per-token, model not offered as a service
+    "provider_service": "Create a provider service",  # external model (OpenAI, Bedrock, …)
+    "not_supported": "Not supported yet",    # custom CPU/GPU model, feature spec, agent
+}
+
+
+def _migration_status(is_ppt: bool, entity_type: Optional[str], replacement: Optional[str]) -> str:
+    if is_ppt:
+        return "switch" if replacement else "no_service"
+    if (entity_type or "").upper() == "EXTERNAL_MODEL":
+        return "provider_service"
+    return "not_supported"
+
+
+def get_migration_plan(grain: str = "week", allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Everything the Migration Helper needs to move callers off legacy serving endpoints:
+    the readiness totals, each endpoint's kind, its Unity Gateway replacement and what it
+    takes to switch, the callers to contact, and legacy vs Unity Gateway requests over
+    time. Workspace-scoped like the legacy traffic panel."""
+    from backend.utils.time_window import bucket_sql
+    base = get_legacy_traffic(allowed_workspace_ids)
+    out: Dict[str, Any] = {**base, "plan": [], "status_summary": [], "callers": [], "trend": [],
+                           "legacy_share": None, "status_labels": MIGRATION_STATUS}
+    if not base.get("available") or (allowed_workspace_ids is not None and not allowed_workspace_ids):
+        return out
+    scoped = allowed_workspace_ids is not None
+    params: Dict[str, Any] = {"ws": list(allowed_workspace_ids)} if scoped else {}
+    ws_and = "AND workspace_id = ANY(%(ws)s)" if scoped else ""
+
+    endpoints = base.get("endpoints", [])
+    # Served entity kind per endpoint (FOUNDATION_MODEL / EXTERNAL_MODEL / CUSTOM_MODEL / FEATURE_SPEC).
+    kinds: Dict[tuple, Dict[str, Any]] = {}
+    for r in _q(f"""SELECT workspace_id, endpoint_name, MAX(entity_type) AS entity_type,
+                           MAX(entity_name) AS entity_name, MAX(provider) AS provider, MAX(task) AS task
+                    FROM serving_endpoints_inventory WHERE TRUE {ws_and}
+                    GROUP BY workspace_id, endpoint_name""", params, "serving inventory kinds"):
+        kinds[(str(r.get("workspace_id") or ""), r.get("endpoint_name"))] = r
+    services = {r["full_name"] for r in _q(
+        "SELECT full_name FROM gateway_services_inventory WHERE full_name LIKE 'system.ai.%%'",
+        {}, "system.ai services") if r.get("full_name")}
+
+    plan, by_status = [], {}
+    for e in endpoints:
+        k = kinds.get((str(e.get("workspace_id") or ""), e.get("endpoint_name")), {})
+        name = e.get("endpoint_name") or ""
+        candidate = "system.ai." + name[len("databricks-"):] if name.startswith("databricks-") else None
+        replacement = candidate if candidate in services else None
+        status = _migration_status(e.get("is_pay_per_token", False), k.get("entity_type"), replacement)
+        plan.append({**e, "entity_type": k.get("entity_type"), "served_model": k.get("entity_name"),
+                     "provider": k.get("provider"), "task": k.get("task"),
+                     "replacement": replacement, "status": status})
+        b = by_status.setdefault(status, {"status": status, "label": MIGRATION_STATUS[status],
+                                          "endpoints": 0, "requests": 0})
+        b["endpoints"] += 1
+        b["requests"] += e.get("request_count", 0)
+    out["plan"] = plan
+    out["status_summary"] = sorted(by_status.values(), key=lambda b: -b["requests"])
+
+    # Callers still on legacy endpoints (who to contact), biggest first.
+    where = "WHERE workspace_id = ANY(%(ws)s)" if scoped else ""
+    out["callers"] = [
+        {"requester": r.get("requester"), "requests": _int(r.get("requests")), "endpoints": _int(r.get("endpoints")),
+         "pay_per_token_requests": _int(r.get("ppt")), "last_seen": str(r["last_seen"]) if r.get("last_seen") else None}
+        for r in _q(f"""SELECT requester, SUM(request_count) AS requests,
+                               COUNT(DISTINCT workspace_id || '/' || endpoint_name) AS endpoints,
+                               SUM(CASE WHEN is_pay_per_token THEN request_count ELSE 0 END) AS ppt,
+                               MAX(last_seen) AS last_seen
+                        FROM legacy_endpoint_traffic {where}
+                        GROUP BY requester ORDER BY requests DESC LIMIT {_MIGRATION_TOP_CALLERS}""",
+                    params, "migration callers")
+    ]
+
+    # Legacy vs Unity Gateway model requests over time.
+    g = grain if grain in ("day", "week", "month") else "week"
+    legacy = {str(r["k"]): r for r in _q(f"""
+        SELECT ({bucket_sql("usage_date", g)})::TEXT AS k, SUM(requests) AS requests,
+               SUM(CASE WHEN is_pay_per_token THEN requests ELSE 0 END) AS ppt
+        FROM legacy_traffic_daily WHERE TRUE {ws_and} GROUP BY 1""", params, "legacy daily") if r.get("k")}
+    ug = {str(r["k"]): _int(r.get("requests")) for r in _q(f"""
+        SELECT ({bucket_sql("usage_date", g)})::TEXT AS k, SUM(request_count) AS requests
+        FROM uag_usage_daily_fact WHERE service_type <> 'MCP_SERVICE' {ws_and} GROUP BY 1""",
+        params, "gateway daily") if r.get("k")}
+    trend = []
+    for k in sorted(set(legacy) | set(ug)):
+        lr = _int(legacy.get(k, {}).get("requests"))
+        ur = ug.get(k)
+        trend.append({"period": k, "legacy_requests": lr, "legacy_pay_per_token": _int(legacy.get(k, {}).get("ppt")),
+                      "gateway_requests": ur,
+                      "legacy_share": _pct(lr, lr + ur) if ur is not None and (lr + ur) else None})
+    out["trend"] = trend
+    out["grain"] = g
+    # Share of model traffic still on legacy endpoints, over the days both sources cover.
+    # Without legacy history (table not synced yet) there is no share to report.
+    both = [t for t in trend if t["gateway_requests"] is not None] if legacy else []
+    lr_sum = sum(t["legacy_requests"] for t in both)
+    ur_sum = sum(t["gateway_requests"] or 0 for t in both)
+    out["legacy_share"] = _pct(lr_sum, lr_sum + ur_sum) if (lr_sum + ur_sum) else None
+    return out

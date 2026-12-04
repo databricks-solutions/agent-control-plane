@@ -444,3 +444,44 @@ def test_usage_explorer_extras_follow_filters():
     assert out["guardrails"][0]["checked_requests"] == 3
     extras = [c for c in rec.calls if any(x in c[0] for x in ("uag_usage_dims_daily", "uag_mcp_tool_usage_daily", "uag_guardrail_usage_daily"))]
     assert extras and all("f.workspace_id = ANY(%(ws)s)" in c[0] and "uag_service_tags" in c[0] for c in extras)
+
+
+class TestMigrationPlan:
+    def _run(self, allowed=None):
+        from backend.services import gateway_insights_service as g
+        legacy = {"available": True, "scoped": allowed is not None, "window_days": 30, "totals": {"requests": 120},
+                  "endpoints": [
+                      {"workspace_id": "w1", "endpoint_name": "databricks-claude-sonnet-4-6", "is_pay_per_token": True, "request_count": 100},
+                      {"workspace_id": "w1", "endpoint_name": "databricks-old-model", "is_pay_per_token": True, "request_count": 5},
+                      {"workspace_id": "w1", "endpoint_name": "my-openai", "is_pay_per_token": False, "request_count": 10},
+                      {"workspace_id": "w1", "endpoint_name": "my-custom", "is_pay_per_token": False, "request_count": 5}],
+                  "note": None, "docs_url": "x"}
+        rec = _Recorder({
+            "FROM serving_endpoints_inventory": [{"workspace_id": "w1", "endpoint_name": "my-openai", "entity_type": "EXTERNAL_MODEL"},
+                                                 {"workspace_id": "w1", "endpoint_name": "my-custom", "entity_type": "CUSTOM_MODEL"}],
+            "FROM gateway_services_inventory": [{"full_name": "system.ai.claude-sonnet-4-6"}],
+            "GROUP BY requester ORDER BY": [{"requester": "a@x.com", "requests": 50, "endpoints": 2, "ppt": 40, "last_seen": "2026-12-02"}],
+            "FROM legacy_traffic_daily": [{"k": "2026-11-23", "requests": 30, "ppt": 20}, {"k": "2026-11-30", "requests": 10, "ppt": 5}],
+            "FROM uag_usage_daily_fact": [{"k": "2026-11-30", "requests": 90}],
+        })
+        with patch(f"{SVC}.get_legacy_traffic", return_value=legacy), patch(f"{SVC}.execute_query", rec):
+            return g.get_migration_plan("week", allowed_workspace_ids=allowed), rec
+
+    def test_statuses_replacements_and_share(self):
+        out, rec = self._run()
+        by = {p["endpoint_name"]: p for p in out["plan"]}
+        assert by["databricks-claude-sonnet-4-6"]["status"] == "switch"
+        assert by["databricks-claude-sonnet-4-6"]["replacement"] == "system.ai.claude-sonnet-4-6"
+        assert by["databricks-old-model"]["status"] == "no_service" and by["databricks-old-model"]["replacement"] is None
+        assert by["my-openai"]["status"] == "provider_service" and by["my-custom"]["status"] == "not_supported"
+        assert out["status_summary"][0] == {"status": "switch", "label": "Switch now", "endpoints": 1, "requests": 100}
+        assert out["callers"][0]["pay_per_token_requests"] == 40
+        assert out["trend"][0]["gateway_requests"] is None and out["trend"][1]["legacy_share"] == 10.0
+        assert out["legacy_share"] == 10.0          # only weeks both sources cover
+        assert any("date_trunc('week', usage_date)::date" in c[0] for c in rec.calls)
+
+    def test_scoped_reads_are_filtered(self):
+        out, rec = self._run(allowed=["w1"])
+        scoped = [c for c in rec.calls if any(t in c[0] for t in ("serving_endpoints_inventory", "legacy_endpoint_traffic",
+                                                                  "legacy_traffic_daily", "uag_usage_daily_fact"))]
+        assert scoped and all(c[1].get("ws") == ["w1"] for c in scoped)

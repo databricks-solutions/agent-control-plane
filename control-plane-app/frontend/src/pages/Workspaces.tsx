@@ -30,13 +30,9 @@ import { Badge } from '@/components/ui/badge'
 import { KpiCard } from '@/components/KpiCard'
 import { TablePagination } from '@/components/TablePagination'
 import { BarChart } from '@/components/charts/BarChart'
-import { DB_COLORS } from '@/lib/brand'
 import {
-  Globe,
   LayoutDashboard,
   DollarSign,
-  Bot,
-  Zap,
   Server,
   ChevronRight,
   ArrowLeft,
@@ -50,18 +46,6 @@ import {
   Wrench,
   RefreshCw,
 } from 'lucide-react'
-import {
-  LineChart as RechartsLineChart,
-  Line,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  Legend,
-  ResponsiveContainer,
-} from 'recharts'
-import { LazyChart } from '@/components/charts/LazyChart'
-import { DB_GRID, DB_AXIS_TEXT } from '@/lib/brand'
 
 /* ── helpers ──────────────────────────────────────────────────── */
 

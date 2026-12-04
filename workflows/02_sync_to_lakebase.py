@@ -2527,6 +2527,17 @@ try:
 except Exception:
     uag_conn.rollback()
 
+# Daily legacy requests (90d) — Migration Helper progress trend. Written by 06.
+legacy_daily_count = _mirror(
+    f"{CATALOG}.{SCHEMA}.legacy_traffic_daily", "legacy_traffic_daily",
+    """CREATE TABLE IF NOT EXISTS legacy_traffic_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', is_pay_per_token BOOLEAN NOT NULL,
+        requests BIGINT DEFAULT 0, endpoints BIGINT DEFAULT 0, requesters BIGINT DEFAULT 0,
+        discovered_at TIMESTAMP WITH TIME ZONE, last_synced TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        PRIMARY KEY (usage_date, workspace_id, is_pay_per_token))""",
+    ["usage_date", "workspace_id", "is_pay_per_token", "requests", "endpoints", "requesters", "discovered_at"],
+)
+
 # Legacy (v1) traffic the gateway did NOT log, last 30d — migration-readiness panel
 # on the Legacy AI Gateway tab. Written by 06_discover_gateway_usage.
 legacy_traffic_count = _mirror(

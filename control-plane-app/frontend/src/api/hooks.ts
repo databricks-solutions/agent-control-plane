@@ -2373,6 +2373,32 @@ export function useLegacyTraffic() {
   })
 }
 
+export type MigrationStatus = 'switch' | 'no_service' | 'provider_service' | 'not_supported'
+
+export interface MigrationPlanEndpoint extends LegacyTrafficEndpoint {
+  entity_type: string | null; served_model: string | null; provider: string | null; task: string | null
+  replacement: string | null; status: MigrationStatus
+}
+
+export interface MigrationPlan extends LegacyTrafficResponse {
+  plan: MigrationPlanEndpoint[]
+  status_summary: Array<{ status: MigrationStatus; label: string; endpoints: number; requests: number }>
+  status_labels: Record<MigrationStatus, string>
+  callers: Array<{ requester: string; requests: number; endpoints: number; pay_per_token_requests: number; last_seen: string | null }>
+  trend: Array<{ period: string; legacy_requests: number; legacy_pay_per_token: number; gateway_requests: number | null; legacy_share: number | null }>
+  legacy_share: number | null
+  grain?: string
+}
+
+export function useMigrationPlan(grain: 'day' | 'week' | 'month') {
+  return useQuery({
+    queryKey: ['gateway', 'migration-plan', grain],
+    queryFn: async () => (await apiClient.get('/gateway/migration-plan', { params: { grain } })).data as MigrationPlan,
+    staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
+  })
+}
+
 // Per-model token mix (uag_token_efficiency, 30d, non-MCP).
 export interface TokenEfficiencyRow {
   destination_model: string

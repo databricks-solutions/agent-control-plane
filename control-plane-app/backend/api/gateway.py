@@ -533,6 +533,14 @@ def skills(user: UserInfo = Depends(get_current_user)):
 
 
 
+@router.get("/migration-plan")
+def migration_plan(grain: str = Query("week", pattern="^(day|week|month)$"),
+                   user: UserInfo = Depends(get_current_user)):
+    """Migration Helper: legacy endpoints with their Unity Gateway replacement and status,
+    callers to contact, and legacy vs Unity Gateway requests over time."""
+    return gateway_insights_service.get_migration_plan(grain, allowed_workspace_ids=get_allowed_workspace_ids(user))
+
+
 @router.get("/legacy-traffic")
 def legacy_traffic(user: UserInfo = Depends(get_current_user)):
     """Serving endpoints still receiving traffic outside Unity Gateway (30d, from

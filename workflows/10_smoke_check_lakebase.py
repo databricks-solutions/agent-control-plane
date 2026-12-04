@@ -123,6 +123,7 @@ EXPECTED = [
     "billing_gateway_cost_daily",    # gateway-attributed MODEL_SERVING $ (ai_gateway.endpoint_id); empty without attributed billing
     "legacy_endpoint_traffic",       # v1 endpoint_usage traffic the gateway did not log (30d); empty when no legacy traffic
     "billing_ai_user_daily",           # AI-product spend per user per day (Cost Overview)
+    "legacy_traffic_daily",            # legacy requests per day (90d) — Migration Helper progress
     "legacy_endpoint_traffic_totals",  # exact KPIs for the migration-readiness panel
     "uag_token_efficiency",          # tokens / reasoning / cache by model x coding agent (30d)
     "uag_request_tag_coverage",      # request-tag coverage per service; empty until request_tags is populated
