@@ -426,6 +426,8 @@ def _execute_sql(sql):
         err = resp.get("status", {}).get("error", {})
         print(f"  SQL {status}: {err.get('message', '')[:300]}")
         return []
+    if resp.get("manifest", {}).get("truncated"):
+        print("  ⚠️ result TRUNCATED at the 25 MiB inline limit — narrow the query window")
     cols = [c["name"] for c in resp.get("manifest", {}).get("schema", {}).get("columns", [])]
     return [dict(zip(cols, row)) for row in _all_chunks(resp)]
 
@@ -446,21 +448,16 @@ KB_BILLING_SCHEMA = StructType([
 
 all_billing_rows = []
 
-# Query in two batches to avoid result size limits
-# Split into smaller chunks to avoid SQL Statements API result size limits
-for product_filter, label, days_back in [
-    ("'VECTOR_SEARCH'", "Vector Search (recent 30d)", 30),
-    ("'VECTOR_SEARCH'", "Vector Search (31-90d)", "31_90"),
-    ("'LAKEBASE'", "Lakebase (recent 30d)", 30),
-    ("'LAKEBASE'", "Lakebase (31-90d)", "31_90"),
-    ("'DATABASE'", "Database (recent 30d)", 30),
-    ("'DATABASE'", "Database (31-90d)", "31_90"),
-]:
-    if days_back == "31_90":
-        date_filter = "AND u.usage_date >= current_date() - INTERVAL 90 DAYS AND u.usage_date < current_date() - INTERVAL 30 DAYS"
-    else:
-        date_filter = f"AND u.usage_date >= current_date() - INTERVAL {days_back} DAYS"
-
+# INLINE results stop at 25 MiB (manifest.truncated) — a 60-day slice of all three
+# products overflowed and silently kept only its first ~2 weeks, leaving a hole in the
+# 90-day history. Query one week at a time (~80k rows, well under the cap).
+_KB_PRODUCTS = "'VECTOR_SEARCH', 'LAKEBASE', 'DATABASE'"
+for start_back in range(90, 0, -7):
+    end_back = max(start_back - 7, 0)
+    label = f"Vector Search / Lakebase (days -{start_back}..-{end_back})"
+    product_filter = _KB_PRODUCTS
+    date_filter = (f"AND u.usage_date >= current_date() - INTERVAL {start_back} DAYS "
+                   f"AND u.usage_date {'<=' if end_back == 0 else '<'} current_date() - INTERVAL {end_back} DAYS")
     print(f"▸ Querying system.billing.usage for {label} ...")
     rows = _execute_sql(f"""
         SELECT

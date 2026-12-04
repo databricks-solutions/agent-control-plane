@@ -110,3 +110,34 @@ export function bucketLabel(day: string, grain: Grain): string {
   if (grain === 'month') return d.toLocaleDateString(undefined, { month: 'short', year: '2-digit' })
   return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short' })
 }
+
+/** First day (YYYY-MM-DD) of the day / week (Monday) / month bucket a day falls in. */
+export function bucketStart(day: string, grain: Grain): string {
+  const s = day.slice(0, 10)
+  if (grain === 'day') return s
+  const d = parseDay(s)
+  if (grain === 'month') return isoDay(new Date(d.getFullYear(), d.getMonth(), 1))
+  return isoDay(addDays(d, -((d.getDay() + 6) % 7)))
+}
+
+/** "Daily" / "Weekly" / "Monthly" for chart titles. */
+export const grainAdjective = (grain: Grain) => (grain === 'month' ? 'Monthly' : grain === 'week' ? 'Weekly' : 'Daily')
+
+/**
+ * Roll daily rows ({ date, ...numbers }) up to the grain. Flows (cost, queries) are summed;
+ * pass `how = 'max'` for gauges (peak connections, database size) where adding days is wrong.
+ */
+export function rollupByGrain<T extends { date: string }>(rows: T[], grain: Grain, how: 'sum' | 'max' = 'sum'): T[] {
+  if (grain === 'day') return rows
+  const out: Record<string, Record<string, unknown>> = {}
+  for (const r of rows) {
+    const k = bucketStart(String(r.date), grain)
+    const acc = out[k] || (out[k] = { date: k })
+    for (const [key, v] of Object.entries(r)) {
+      if (key === 'date' || typeof v !== 'number') continue
+      const prev = acc[key] as number | undefined
+      acc[key] = prev === undefined ? v : how === 'max' ? Math.max(prev, v) : prev + v
+    }
+  }
+  return (Object.values(out) as unknown as T[]).sort((a, b) => String(a.date).localeCompare(String(b.date)))
+}

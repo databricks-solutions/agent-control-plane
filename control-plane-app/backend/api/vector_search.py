@@ -6,8 +6,17 @@ from backend.utils.auth import get_current_user, require_admin, UserInfo
 from backend.utils.access_scope import get_allowed_workspace_ids
 from backend.services import vector_search_service
 
+async def _date_window(
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD; with end_date overrides days"),
+    end_date: Optional[str] = Query(None, description="YYYY-MM-DD, defaults to today"),
+) -> None:
+    """Per-request date range for every cost / usage read on this router (async so the
+    context variable it sets is copied into the sync route's worker thread)."""
+    vector_search_service.set_window(start_date, end_date)
+
+
 router = APIRouter(prefix="/vector-search", tags=["vector-search"],
-                   dependencies=[Depends(get_current_user)])
+                   dependencies=[Depends(get_current_user), Depends(_date_window)])
 
 
 

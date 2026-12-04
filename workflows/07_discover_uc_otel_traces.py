@@ -37,10 +37,12 @@
 # COMMAND ----------
 
 import json
+import re
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from pyspark.sql import functions as F
 from pyspark.sql import SparkSession
 from pyspark.sql.types import (
     StructType, StructField, StringType, LongType, TimestampType, DoubleType,
@@ -273,7 +275,7 @@ for cat, sch, tbl in otel_tables:
               SELECT s.trace_id, s.span_id, s.parent_span_id, s.name,
                      s.start_time_unix_nano, s.end_time_unix_nano,
                      CAST(s.attributes AS STRING) AS attributes_json,
-                     CAST(s.status AS STRING)     AS status_json,
+                     to_json(s.status)            AS status_json,  -- CAST gave message-and-code text, not JSON
                      s.kind
               FROM {full} s
               JOIN recent_trace_ids r USING (trace_id)
@@ -324,15 +326,19 @@ for cat, sch, tbl in otel_tables:
             pass
         request_raw = json.dumps(root_attrs.get("mlflow.spanInputs")) if "mlflow.spanInputs" in root_attrs else ""
         response_raw = json.dumps(root_attrs.get("mlflow.spanOutputs")) if "mlflow.spanOutputs" in root_attrs else ""
-        state = "UNKNOWN"
+        # Trace state from the root span, as MLflow does: ERROR when the root span
+        # recorded an error, otherwise OK (OTel UNSET = no error recorded).
+        raw_status = row["root_status"] or ""
+        code = ""
         try:
-            status_obj = json.loads(row["root_status"]) if row["root_status"] else {}
-            code = status_obj.get("status_code") or status_obj.get("code") or ""
-            if code:
-                state = "OK" if str(code).upper() in ("OK","STATUS_CODE_OK","1") else \
-                        "ERROR" if str(code).upper() in ("ERROR","STATUS_CODE_ERROR","2") else str(code)
+            status_obj = json.loads(raw_status) if raw_status.startswith("{\"") else {}
+            code = str(status_obj.get("status_code") or status_obj.get("code") or "")
         except Exception:
-            pass
+            status_obj = {}
+        if not code:  # older "{message, STATUS_CODE_X}" text form
+            m = re.search(r"STATUS_CODE_[A-Z]+", raw_status)
+            code = m.group(0) if m else ""
+        state = "ERROR" if code.upper() in ("ERROR", "STATUS_CODE_ERROR", "2") else "OK"
         start_ms = int(row["root_start_ns"]) // 1_000_000 if row["root_start_ns"] else 0
         end_ms   = int(row["root_end_ns"]) // 1_000_000 if row["root_end_ns"] else 0
         duration_ms = max(0, end_ms - start_ms) if (start_ms and end_ms) else None
@@ -769,13 +775,88 @@ except Exception as exc:
         print(f"  ⚠️  AI audit query failed: {exc}")
 
 spark.createDataFrame(audit_summary_rows, AI_AUDIT_SUMMARY_SCHEMA).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(AI_AUDIT_SUMMARY_TABLE)
+
+# Daily AI audit activity, so Observability › AI Audit can chart and filter by date:
+#  - per day × workspace × service (the stacked chart; workspace-filterable)
+#  - per day × service × action (the activity table; account-wide)
+# Distinct actors are per day (a person active on two days counts on both).
+AI_AUDIT_DAILY_SERVICE_TABLE = f"{CATALOG}.{SCHEMA}.ai_audit_daily_service"
+AI_AUDIT_DAILY_ACTION_TABLE = f"{CATALOG}.{SCHEMA}.ai_audit_daily_action"
+audit_daily_counts = {}
+for _tbl, _sql in (
+    (AI_AUDIT_DAILY_SERVICE_TABLE, f"""
+        SELECT CAST(event_date AS STRING) AS usage_date, COALESCE(CAST(workspace_id AS STRING), '') AS workspace_id,
+               service_name, COUNT(*) AS events,
+               SUM(CASE WHEN response.status_code >= 400 THEN 1 ELSE 0 END) AS errors,
+               COUNT(DISTINCT user_identity.email) AS actors
+        FROM system.access.audit
+        WHERE event_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS AND service_name IN ({_audit_svc_list})
+        GROUP BY 1, 2, 3"""),
+    (AI_AUDIT_DAILY_ACTION_TABLE, f"""
+        SELECT CAST(event_date AS STRING) AS usage_date, service_name, COALESCE(action_name, '') AS action_name,
+               COUNT(*) AS events,
+               SUM(CASE WHEN response.status_code >= 400 THEN 1 ELSE 0 END) AS errors,
+               COUNT(DISTINCT user_identity.email) AS actors,
+               COUNT(DISTINCT workspace_id) AS workspaces
+        FROM system.access.audit
+        WHERE event_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS AND service_name IN ({_audit_svc_list})
+        GROUP BY 1, 2, 3"""),
+):
+    try:
+        spark.sql(_sql).withColumn("discovered_at", F.lit(NOW)) \
+            .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(_tbl)
+        audit_daily_counts[_tbl.split(".")[-1]] = spark.table(_tbl).count()
+        print(f"✅ Wrote {audit_daily_counts[_tbl.split('.')[-1]]} rows to {_tbl}")
+    except Exception as exc:
+        audit_daily_counts[_tbl.split(".")[-1]] = None
+        print(f"  ⚠️  {_tbl} unavailable (previous snapshot kept): {str(exc)[:200]}")
 spark.createDataFrame(audit_recent_rows, AI_AUDIT_RECENT_SCHEMA).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(AI_AUDIT_RECENT_TABLE)
 print(f"✅ Wrote {len(audit_summary_rows)} summary + {len(audit_recent_rows)} recent rows to AI audit tables")
 
 # COMMAND ----------
 
+# MAGIC %md
+# MAGIC ## Genie usage per space per day (audit) — Observability › Tool & Asset Usage
+
+# COMMAND ----------
+
+GENIE_USAGE_TABLE = f"{CATALOG}.{SCHEMA}.genie_usage_daily"
+GENIE_USAGE_DAYS = 30
+genie_rows = 0
+try:
+    spark.sql(f"""
+        SELECT CAST(event_date AS STRING)                                AS usage_date,
+               COALESCE(CAST(workspace_id AS STRING), '')                AS workspace_id,
+               request_params['space_id']                                AS space_id,
+               COUNT(*)                                                  AS messages,
+               COUNT(DISTINCT request_params['conversation_id'])         AS follow_up_conversations,
+               SUM(CASE WHEN action_name = 'genieStartConversationMessage' THEN 1 ELSE 0 END) AS new_conversations,
+               COUNT(DISTINCT user_identity.email)                       AS users,
+               SUM(CASE WHEN response.status_code >= 400 THEN 1 ELSE 0 END) AS errors
+        FROM system.access.audit
+        WHERE event_date >= current_date() - INTERVAL {GENIE_USAGE_DAYS} DAYS
+          AND service_name IN ('aibiGenie', 'genieChat')
+          AND action_name IN ('genieStartConversationMessage', 'genieCreateConversationMessage',
+                              'createConversationMessage')
+          AND request_params['space_id'] IS NOT NULL
+        GROUP BY 1, 2, 3
+    """).withColumn("discovered_at", F.lit(NOW)) \
+        .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(GENIE_USAGE_TABLE)
+    genie_rows = spark.table(GENIE_USAGE_TABLE).count()
+    print(f"✅ Wrote {genie_rows} rows to {GENIE_USAGE_TABLE}")
+except Exception as exc:
+    print(f"  ⚠️  Genie usage unavailable (previous snapshot kept): {str(exc)[:200]}")
+    if not spark.catalog.tableExists(GENIE_USAGE_TABLE):
+        spark.createDataFrame([], "usage_date STRING, workspace_id STRING, space_id STRING, messages BIGINT, "
+                              "follow_up_conversations BIGINT, new_conversations BIGINT, users BIGINT, errors BIGINT, "
+                              "discovered_at TIMESTAMP").write.mode("overwrite").saveAsTable(GENIE_USAGE_TABLE)
+
+# COMMAND ----------
+
 result = {
     "status": "success",
+    "genie_usage_rows": genie_rows,
+    "ai_audit_daily": audit_daily_counts,
     "otel_tables_found": len(otel_tables),
     "trace_log_tables_found": len(trace_log_tables),
     "tool_usage_rows": len(tool_usage_rows),

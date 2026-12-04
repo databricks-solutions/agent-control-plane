@@ -8,7 +8,9 @@ the host URL via workspace_registry and makes OBO calls against the remote
 workspace.  The fan-out for "all workspaces" uses ThreadPoolExecutor for
 parallel requests.
 """
+import json
 import json as _json
+import re
 import httpx
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Any, Optional
@@ -1571,6 +1573,48 @@ def get_cached_traces(
     )
 
 
+def get_traces_summary(
+    workspace_id: "Optional[str | List[str]]" = None,
+    window_days: Optional[int] = None,
+    allowed_workspace_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Exact totals for the traces list's scope and window — the list itself returns only
+    the newest rows, so KPIs computed from it undercount. Same filters as
+    get_cached_traces."""
+    empty = {"total": 0, "ok": 0, "errors": 0, "avg_duration_ms": None, "by_source": {}}
+    try:
+        ws_ids = resolve_ws_ids(workspace_id, allowed_workspace_ids)
+    except NoAccess:
+        return empty
+    import time as _time
+    where, params = [], []
+    if ws_ids is not None:
+        where.append("workspace_id = ANY(%s)")
+        params.append(ws_ids)
+    if window_days:
+        where.append("request_time ~ '^[0-9]+$' AND CAST(request_time AS BIGINT) >= %s")
+        params.append(int((_time.time() - window_days * 86400) * 1000))
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+    try:
+        rows = execute_query(
+            f"""SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN UPPER(state) = 'OK' THEN 1 ELSE 0 END) AS ok,
+                       SUM(CASE WHEN UPPER(state) IN ('ERROR', 'FAILED') THEN 1 ELSE 0 END) AS errors,
+                       AVG(NULLIF(execution_duration, 0)) AS avg_duration_ms
+                FROM observability_traces{where_sql}""", tuple(params))
+        src = execute_query(
+            f"SELECT COALESCE(data_source, '') AS data_source, COUNT(*) AS n FROM observability_traces{where_sql} "
+            "GROUP BY 1", tuple(params))
+    except Exception as exc:
+        logger.warning("trace summary unavailable: %s", exc)
+        return empty
+    r = rows[0] if rows else {}
+    avg = r.get("avg_duration_ms")
+    return {"total": int(r.get("total") or 0), "ok": int(r.get("ok") or 0), "errors": int(r.get("errors") or 0),
+            "avg_duration_ms": round(float(avg), 1) if avg is not None else None,
+            "by_source": {x["data_source"]: int(x["n"] or 0) for x in src}}
+
+
 def get_cached_models(
     limit: int = 1000,
     allowed_workspace_ids: Optional[List[str]] = None,
@@ -1727,3 +1771,164 @@ def get_observability_workspaces(allowed_workspace_ids: Optional[List[str]] = No
         return rows
     except Exception:
         return []
+
+
+
+_NUMERIC_ID = re.compile(r"^[0-9]{1,30}$")
+EXPERIMENT_RUNS_LIMIT = 1000
+
+
+def _parse_json_field(v, default):
+    if v is None:
+        return default
+    if isinstance(v, (dict, list)):
+        return v
+    try:
+        return json.loads(v)
+    except Exception:
+        return default
+
+
+def get_experiment_runs(
+    experiment_id: str,
+    allowed_workspace_ids: Optional[List[str]] = None,
+    limit: int = EXPERIMENT_RUNS_LIMIT,
+) -> List[Dict[str, Any]]:
+    """Every run of one experiment (newest first, up to ``limit``), read live from
+    system.mlflow.runs_latest — the Lakebase cache only keeps the account's newest runs,
+    so an experiment's own runs can be missing from it. Same row shape as the cache.
+    Scoped callers only see runs in their workspaces. Falls back to the cache (filtered
+    to this experiment) when the live query fails."""
+    exp = str(experiment_id or "").strip()
+    if not _NUMERIC_ID.match(exp):
+        return []
+    ws_clause = ""
+    if allowed_workspace_ids is not None:
+        ids = [w for w in allowed_workspace_ids if _NUMERIC_ID.match(str(w))]
+        if not ids:
+            return []
+        ws_clause = f" AND CAST(workspace_id AS STRING) IN ({', '.join(repr(str(w)) for w in ids)})"
+    sql = f"""
+        SELECT run_id, CAST(experiment_id AS STRING) AS experiment_id,
+               CAST(workspace_id AS STRING) AS workspace_id, status,
+               CAST(UNIX_TIMESTAMP(start_time) * 1000 AS BIGINT) AS start_time,
+               CAST(UNIX_TIMESTAMP(end_time) * 1000 AS BIGINT) AS end_time,
+               created_by AS user_id, run_name,
+               TO_JSON(tags) AS tags, TO_JSON(params) AS params, TO_JSON(aggregated_metrics) AS metrics
+        FROM system.mlflow.runs_latest
+        WHERE delete_time IS NULL AND CAST(experiment_id AS STRING) = '{exp}'{ws_clause}
+        ORDER BY start_time DESC
+        LIMIT {int(limit)}"""
+    try:
+        rows = _execute_system_sql(sql)
+    except Exception as exc:
+        logger.warning("live experiment runs failed: %s", exc)
+        rows = None
+    if rows:
+        out = []
+        for r in rows:
+            out.append({**r,
+                        "start_time": int(r.get("start_time") or 0),
+                        "end_time": int(r["end_time"]) if r.get("end_time") else None,
+                        "tags": _parse_json_field(r.get("tags"), {}),
+                        "params": _parse_json_field(r.get("params"), {}),
+                        "metrics": _parse_json_field(r.get("metrics"), []),
+                        "data_source": "system_table"})
+        return out
+    # Fallback: whatever the cache holds for this experiment.
+    try:
+        params: tuple = (exp, limit)
+        where = "experiment_id = %s"
+        if allowed_workspace_ids is not None:
+            where += " AND workspace_id = ANY(%s)"
+            params = (exp, list(allowed_workspace_ids), limit)
+        return execute_query(
+            f"SELECT * FROM observability_runs WHERE {where} ORDER BY start_time DESC LIMIT %s", params)
+    except Exception as exc:
+        logger.warning("cached experiment runs failed: %s", exc)
+        return []
+
+
+
+AI_AUDIT_DAYS = 90       # what the daily audit tables keep (trace_retention_days)
+_AUDIT_TOP_SERVICES = 8  # stacked chart segments; the rest are "Other services"
+
+
+def get_ai_audit_activity(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    grain: str = "day",
+    workspace_ids: Optional[List[str]] = None,
+    allowed_workspace_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """AI audit events per period stacked by service (ai_audit_daily_service,
+    workspace-scoped), KPIs, and per service × action totals for the same dates
+    (ai_audit_daily_action — account-wide, so only when no workspace filter or scope
+    applies; otherwise totals per service)."""
+    from backend.utils.time_window import bucket_sql, resolve_window
+    win = resolve_window(start_date, end_date, 30, grain, max_days=AI_AUDIT_DAYS)
+    selected = [w for w in (workspace_ids or []) if w and w != "all"]
+    if allowed_workspace_ids is not None:
+        allowed = set(allowed_workspace_ids)
+        scope: Optional[List[str]] = [w for w in selected if w in allowed] if selected else list(allowed_workspace_ids)
+    else:
+        scope = selected or None
+    out: Dict[str, Any] = {"window": win.as_dict(), "services": [], "trend": [], "actions": [], "kpis": {},
+                           "actions_by_workspace": scope is not None}
+    if scope is not None and not scope:
+        return out
+    params: List[Any] = [win.start, win.end]
+    ws = ""
+    if scope is not None:
+        ws = " AND workspace_id = ANY(%s)"
+        params.append(scope)
+    b = bucket_sql("usage_date", win.grain)
+    try:
+        rows = execute_query(
+            f"""SELECT ({b})::TEXT AS period, service_name, SUM(events) AS events, SUM(errors) AS errors
+                FROM ai_audit_daily_service WHERE usage_date BETWEEN %s AND %s{ws}
+                GROUP BY 1, 2 ORDER BY 1""", tuple(params))
+    except Exception as exc:
+        logger.warning("ai_audit_daily_service unavailable: %s", exc)
+        return out
+    totals: Dict[str, int] = {}
+    for r in rows:
+        totals[r["service_name"]] = totals.get(r["service_name"], 0) + int(r.get("events") or 0)
+    top = [k for k, _ in sorted(totals.items(), key=lambda kv: -kv[1])][:_AUDIT_TOP_SERVICES]
+    keep = set(top)
+    trend: Dict[str, Dict[str, Any]] = {}
+    errors = 0
+    for r in rows:
+        t = trend.setdefault(str(r["period"]), {"period": str(r["period"])})
+        key = r["service_name"] if r["service_name"] in keep else "__other"
+        t[key] = int(t.get(key, 0)) + int(r.get("events") or 0)
+        errors += int(r.get("errors") or 0)
+    has_other = any("__other" in t for t in trend.values())
+    out["services"] = top + (["__other"] if has_other else [])
+    out["trend"] = [trend[k] for k in sorted(trend)]
+    events = sum(totals.values())
+    out["kpis"] = {"events": events, "errors": errors, "services": len(totals),
+                   "error_rate": round(errors * 100.0 / events, 2) if events else None}
+
+    if scope is None:
+        try:
+            acts = execute_query(
+                """SELECT service_name, action_name, SUM(events) AS events, SUM(errors) AS errors,
+                          MAX(actors) AS peak_actors, MAX(workspaces) AS peak_workspaces
+                   FROM ai_audit_daily_action WHERE usage_date BETWEEN %s AND %s
+                   GROUP BY 1, 2 ORDER BY events DESC LIMIT 1000""", (win.start, win.end))
+        except Exception as exc:
+            logger.warning("ai_audit_daily_action unavailable: %s", exc)
+            acts = []
+        out["kpis"]["actions"] = len(acts)
+    else:
+        acts = execute_query(
+            f"""SELECT service_name, '' AS action_name, SUM(events) AS events, SUM(errors) AS errors,
+                       MAX(actors) AS peak_actors, COUNT(DISTINCT workspace_id) AS peak_workspaces
+                FROM ai_audit_daily_service WHERE usage_date BETWEEN %s AND %s{ws}
+                GROUP BY 1 ORDER BY events DESC""", tuple(params))
+    out["actions"] = [{"service_name": a["service_name"], "action_name": a.get("action_name") or None,
+                       "events": int(a.get("events") or 0), "errors": int(a.get("errors") or 0),
+                       "peak_daily_actors": int(a.get("peak_actors") or 0),
+                       "peak_daily_workspaces": int(a.get("peak_workspaces") or 0)} for a in acts]
+    return out

@@ -567,7 +567,6 @@ try:
         FROM system.mlflow.experiments_latest
         WHERE delete_time IS NULL
         ORDER BY COALESCE(update_time, create_time) DESC
-        LIMIT 5000
     """)
     for e in st_experiments:
         e["data_source"] = "system_table"
@@ -578,9 +577,12 @@ except Exception as exc:
 
 # COMMAND ----------
 
-print("▸ Querying system.mlflow.runs_latest via SQL Statements API ...")
+# The app reads one experiment's runs live (all of them); this cache of the account's
+# newest runs is only its fallback when the live read fails.
+OBS_RUNS_CACHE = 5000
+print(f"▸ Querying system.mlflow.runs_latest (newest {OBS_RUNS_CACHE}) via SQL Statements API ...")
 try:
-    st_runs = _execute_system_sql("""
+    st_runs = _execute_system_sql(f"""
         SELECT
             run_id,
             CAST(experiment_id AS STRING) AS experiment_id,
@@ -596,7 +598,7 @@ try:
         FROM system.mlflow.runs_latest
         WHERE delete_time IS NULL
         ORDER BY start_time DESC
-        LIMIT 5000
+        LIMIT {OBS_RUNS_CACHE}
     """)
     for r in st_runs:
         r["data_source"] = "system_table"
@@ -836,11 +838,22 @@ if all_experiments:
                    artifact_location = EXCLUDED.artifact_location,
                    tags = COALESCE(EXCLUDED.tags, observability_experiments.tags),
                    data_source = EXCLUDED.data_source, last_synced = EXCLUDED.last_synced""",
-            exp_values, page_size=100,
+            exp_values, page_size=1000,
         )
         obs_conn.commit()
         exp_count = len(exp_values)
 print(f"✅ Upserted {exp_count} experiments (system_table)")
+# Drop experiments this snapshot no longer has (deleted ones) so the cache doesn't grow
+# forever — only after a non-empty snapshot, never on a failed read.
+if exp_count:
+    try:
+        with obs_conn.cursor() as cur:
+            cur.execute("DELETE FROM observability_experiments WHERE data_source = 'system_table' AND last_synced < %s", (now,))
+            print(f"  🧹 {cur.rowcount} stale experiments removed")
+        obs_conn.commit()
+    except Exception as exc:
+        obs_conn.rollback()
+        print(f"  ⚠️  stale-experiment cleanup skipped: {exc}")
 
 # COMMAND ----------
 
@@ -895,11 +908,21 @@ if st_runs:
                    user_id = EXCLUDED.user_id, run_name = EXCLUDED.run_name,
                    tags = EXCLUDED.tags, params = EXCLUDED.params, metrics = EXCLUDED.metrics,
                    data_source = EXCLUDED.data_source, last_synced = EXCLUDED.last_synced""",
-            run_values, page_size=100,
+            run_values, page_size=1000,
         )
         obs_conn.commit()
         run_count = len(run_values)
 print(f"✅ Upserted {run_count} runs (system_table)")
+# Keep the cache to this snapshot (the newest runs): drop rows it no longer includes.
+if run_count:
+    try:
+        with obs_conn.cursor() as cur:
+            cur.execute("DELETE FROM observability_runs WHERE data_source = 'system_table' AND last_synced < %s", (now,))
+            print(f"  🧹 {cur.rowcount} older cached runs removed")
+        obs_conn.commit()
+    except Exception as exc:
+        obs_conn.rollback()
+        print(f"  ⚠️  stale-run cleanup skipped: {exc}")
 
 # COMMAND ----------
 
@@ -2511,6 +2534,14 @@ _PARITY = [
         judge_models TEXT, checked_requests BIGINT DEFAULT 0, {_TS},
         PRIMARY KEY (usage_date, workspace_id, service_name))""",
      ["usage_date", "workspace_id", "service_name", "judge_models", "checked_requests", "discovered_at"]),
+    # Genie messages per space per day (30d, audit) — Observability › Tool & Asset Usage.
+    ("genie_usage_daily", f"""CREATE TABLE IF NOT EXISTS genie_usage_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', space_id TEXT NOT NULL,
+        messages BIGINT DEFAULT 0, follow_up_conversations BIGINT DEFAULT 0, new_conversations BIGINT DEFAULT 0,
+        users BIGINT DEFAULT 0, errors BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, space_id))""",
+     ["usage_date", "workspace_id", "space_id", "messages", "follow_up_conversations", "new_conversations",
+      "users", "errors", "discovered_at"]),
     # Spend per user, 30d (Governance › By Gateway Service).
     ("uag_user_spend", f"""CREATE TABLE IF NOT EXISTS uag_user_spend (
         requester TEXT NOT NULL, workspace_id TEXT NOT NULL, requests BIGINT DEFAULT 0, mcp_requests BIGINT DEFAULT 0,
@@ -2591,6 +2622,29 @@ try:
     uag_conn.commit()
 except Exception:
     uag_conn.rollback()
+
+# Daily AI audit activity (90d) — Observability › AI Audit chart + table. Written by 07.
+ai_audit_daily_service_count = _mirror(
+    f"{CATALOG}.{SCHEMA}.ai_audit_daily_service", "ai_audit_daily_service",
+    """CREATE TABLE IF NOT EXISTS ai_audit_daily_service (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', service_name TEXT NOT NULL,
+        events BIGINT DEFAULT 0, errors BIGINT DEFAULT 0, actors BIGINT DEFAULT 0,
+        discovered_at TIMESTAMP WITH TIME ZONE, last_synced TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        PRIMARY KEY (usage_date, workspace_id, service_name));
+        CREATE INDEX IF NOT EXISTS ai_audit_daily_service_date_idx ON ai_audit_daily_service (usage_date)""",
+    ["usage_date", "workspace_id", "service_name", "events", "errors", "actors", "discovered_at"],
+    page_size=5000,
+)
+ai_audit_daily_action_count = _mirror(
+    f"{CATALOG}.{SCHEMA}.ai_audit_daily_action", "ai_audit_daily_action",
+    """CREATE TABLE IF NOT EXISTS ai_audit_daily_action (
+        usage_date DATE NOT NULL, service_name TEXT NOT NULL, action_name TEXT NOT NULL DEFAULT '',
+        events BIGINT DEFAULT 0, errors BIGINT DEFAULT 0, actors BIGINT DEFAULT 0, workspaces BIGINT DEFAULT 0,
+        discovered_at TIMESTAMP WITH TIME ZONE, last_synced TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        PRIMARY KEY (usage_date, service_name, action_name))""",
+    ["usage_date", "service_name", "action_name", "events", "errors", "actors", "workspaces", "discovered_at"],
+    page_size=5000,
+)
 
 # Daily legacy requests (90d) — Migration Helper progress trend. Written by 06.
 legacy_daily_count = _mirror(
