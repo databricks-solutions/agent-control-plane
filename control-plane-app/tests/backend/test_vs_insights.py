@@ -31,9 +31,12 @@ def test_reliability_splits_throttling_from_other_errors():
     assert out["by_workspace"][0]["workspace_id"] == "w1"
 
 
-def test_spend_vs_usage_cost_per_1k_uses_only_days_with_usage():
+def test_spend_vs_usage_judges_only_audited_workspaces():
     rows = [
-        ("FROM b LEFT JOIN u", [{"idle_cost": 40.0, "idle_workspaces": 2, "serving_cost": 100.0}]),
+        ("LEFT JOIN audited a", [{"idle_cost": 40.0, "idle_workspaces": 2, "audited_cost": 80.0,
+                                  "audited_workspaces": 3, "unaudited_cost": 20.0, "unaudited_workspaces": 5,
+                                  "serving_cost": 100.0}]),
+        ("COALESCE(SUM(request_count), 0) AS queries", [{"queries": 1600}]),
         ("kb_billing_daily", [
             {"usage_date": "2026-10-01", "cost": 500.0, "ab_cost": 300.0},   # before audit coverage
             {"usage_date": "2026-11-01", "cost": 100.0, "ab_cost": 50.0},
@@ -44,7 +47,8 @@ def test_spend_vs_usage_cost_per_1k_uses_only_days_with_usage():
         out = v.get_vs_spend_vs_usage(90)
     t = out["totals"]
     assert t["cost"] == 600.0 and abs(t["ab_share"] - 350 / 600) < 1e-9
-    assert t["cost_per_1k_queries"] == 50.0          # $100 / 2000 queries * 1000
+    assert t["cost_per_1k_queries"] == 50.0          # audited $80 / 1600 audited queries * 1000
+    assert (t["unaudited_cost"], t["unaudited_workspaces"]) == (20.0, 5)
     assert t["usage_days"] == 1 and t["usage_from"] == "2026-11-01"
     assert t["idle_cost"] == 40.0 and t["idle_workspaces"] == 2
     assert [d["queries"] for d in out["daily"]] == [0, 2000]

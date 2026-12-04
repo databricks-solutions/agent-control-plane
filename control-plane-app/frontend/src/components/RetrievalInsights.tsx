@@ -95,7 +95,7 @@ export function VsSpendVsUsageCard({ days, grain, wsIds }: { days: VsRange; grai
       <CardContent className="space-y-4">
         {isLoading ? <Loading what="spend vs usage" /> : (
           <>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
               <Stat
                 label="Agent Bricks share"
                 value={t.cost ? pct(t.ab_cost ?? 0, t.cost) : '—'}
@@ -104,13 +104,18 @@ export function VsSpendVsUsageCard({ days, grain, wsIds }: { days: VsRange; grai
               <Stat
                 label="Cost per 1k queries"
                 value={t.cost_per_1k_queries != null ? fmtUsd(t.cost_per_1k_queries) : '—'}
-                hint={t.usage_days ? `Over the ${t.usage_days} days with query data (from ${t.usage_from})` : 'No query data in this range'}
+                hint={t.usage_days ? `Serving spend of the ${t.audited_workspaces ?? 0} workspaces with query data, since ${t.usage_from}` : 'No query data in this range'}
               />
               <Stat
                 label="Spend without traffic"
                 value={fmtUsd(t.idle_cost ?? 0)}
                 tone={(t.idle_cost ?? 0) > 0 ? 'warn' : undefined}
-                hint={`${t.idle_workspaces ?? 0} workspaces paid for serving on days with no logged request (${pct(t.idle_cost ?? 0, t.serving_cost ?? 0)} of serving). Audit coverage is partial: a hint to check, not proof of waste.`}
+                hint={`Serving cost on days ${t.idle_workspaces ?? 0} of those workspaces logged no request (${pct(t.idle_cost ?? 0, t.audited_cost ?? 0)} of their serving spend)`}
+              />
+              <Stat
+                label="Not in audit log"
+                value={fmtUsd(t.unaudited_cost ?? 0)}
+                hint={`${(t.unaudited_workspaces ?? 0).toLocaleString()} workspaces billed for serving with no Vector Search audit events, so no usage to compare (${pct(t.unaudited_cost ?? 0, t.serving_cost ?? 0)} of serving)`}
               />
             </div>
             {rows.length === 0 ? (

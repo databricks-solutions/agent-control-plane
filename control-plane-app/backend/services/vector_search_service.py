@@ -1261,10 +1261,10 @@ def get_vs_spend_vs_usage(days: int = 30, allowed_workspace_ids: Optional[List[s
     """Vector Search spend next to query volume.
 
     * daily cost (and the Agent Bricks part of it) with daily queries;
-    * cost per 1k queries over the days the audit usage covers;
-    * "spend without traffic": serving cost on workspace-days that logged no
-      data-plane request. Audit coverage is incomplete (some billed workspaces log no
-      vectorSearch events at all), so this is a hint to look, not proof of waste.
+    * cost per 1k queries: serving spend of the workspaces that appear in the audit log
+      divided by their queries (the rest have no query data to divide by);
+    * "spend without traffic": serving cost on days an audited workspace logged no
+      request. Workspaces absent from the audit log are reported as not covered.
     """
     empty: Dict[str, Any] = {"daily": [], "totals": {}}
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
@@ -1288,6 +1288,9 @@ def get_vs_spend_vs_usage(days: int = 30, allowed_workspace_ids: Optional[List[s
             GROUP BY usage_date""",
         params, "vs_index_usage_daily (spend vs usage)",
     )
+    # Only workspaces that appear in the audit log at all can be judged: many billed
+    # workspaces log no vectorSearch events, and counting them as "idle" would call
+    # most spend idle. Their spend is reported separately as not covered by audit.
     idle = _safe_query(
         f"""WITH cov AS (SELECT MIN(usage_date) AS d0 FROM vs_index_usage_daily),
             b AS (
@@ -1298,16 +1301,30 @@ def get_vs_spend_vs_usage(days: int = 30, allowed_workspace_ids: Optional[List[s
                GROUP BY usage_date, workspace_id
             ),
             u AS (
-               SELECT usage_date, workspace_id, SUM(request_count) AS requests
+               SELECT usage_date, workspace_id, SUM(request_count) AS requests,
+                      SUM(CASE WHEN action = 'queryVectorIndex' THEN request_count ELSE 0 END) AS queries
                FROM vs_index_usage_daily
                {_where(["usage_date BETWEEN %(lo)s AND %(hi)s", ws_b])}
                GROUP BY usage_date, workspace_id
-            )
-            SELECT COALESCE(SUM(CASE WHEN COALESCE(u.requests, 0) = 0 THEN b.cost END), 0) AS idle_cost,
-                   COUNT(DISTINCT CASE WHEN COALESCE(u.requests, 0) = 0 THEN b.workspace_id END) AS idle_workspaces,
-                   COALESCE(SUM(b.cost), 0) AS serving_cost
-            FROM b LEFT JOIN u ON u.usage_date = b.usage_date AND u.workspace_id = b.workspace_id""",
+            ),
+            audited AS (SELECT DISTINCT workspace_id FROM u)
+            SELECT
+              COALESCE(SUM(CASE WHEN a.workspace_id IS NOT NULL AND COALESCE(u.requests, 0) = 0 THEN b.cost END), 0) AS idle_cost,
+              COUNT(DISTINCT CASE WHEN a.workspace_id IS NOT NULL AND COALESCE(u.requests, 0) = 0 THEN b.workspace_id END) AS idle_workspaces,
+              COALESCE(SUM(CASE WHEN a.workspace_id IS NOT NULL THEN b.cost END), 0) AS audited_cost,
+              COUNT(DISTINCT a.workspace_id) AS audited_workspaces,
+              COALESCE(SUM(CASE WHEN a.workspace_id IS NULL THEN b.cost END), 0) AS unaudited_cost,
+              COUNT(DISTINCT CASE WHEN a.workspace_id IS NULL THEN b.workspace_id END) AS unaudited_workspaces,
+              COALESCE(SUM(b.cost), 0) AS serving_cost
+            FROM b
+            LEFT JOIN audited a ON a.workspace_id = b.workspace_id
+            LEFT JOIN u ON u.usage_date = b.usage_date AND u.workspace_id = b.workspace_id""",
         params, "vs spend without traffic",
+    )
+    audited_q = _safe_query(
+        f"""SELECT COALESCE(SUM(request_count), 0) AS queries FROM vs_index_usage_daily
+            {_where(["usage_date BETWEEN %(lo)s AND %(hi)s", "action = 'queryVectorIndex'", ws_b])}""",
+        params, "vs audited queries",
     )
     q_by_day = {r["usage_date"]: _as_int(r.get("queries")) for r in usage}
     daily = [{
@@ -1317,9 +1334,10 @@ def get_vs_spend_vs_usage(days: int = 30, allowed_workspace_ids: Optional[List[s
         "queries": q_by_day.get(r["usage_date"], 0),
     } for r in cost]
     covered = [d for d in daily if d["usage_date"] in q_by_day]
-    cov_cost = sum(d["cost"] for d in covered)
     cov_queries = sum(d["queries"] for d in covered)
     i = idle[0] if idle else {}
+    audited_cost = _as_float(i.get("audited_cost"))
+    audited_queries = _as_int((audited_q[0] if audited_q else {}).get("queries"))
     total_cost = sum(d["cost"] for d in daily)
     ab_cost = sum(d["ab_cost"] for d in daily)
     return {
@@ -1331,9 +1349,14 @@ def get_vs_spend_vs_usage(days: int = 30, allowed_workspace_ids: Optional[List[s
             "queries": cov_queries,
             "usage_days": len(covered),
             "usage_from": covered[0]["usage_date"] if covered else None,
-            "cost_per_1k_queries": (cov_cost / cov_queries * 1000) if cov_queries else None,
+            # serving spend of audited workspaces / their queries (others have no query data)
+            "cost_per_1k_queries": (audited_cost / audited_queries * 1000) if audited_queries else None,
             "idle_cost": round(_as_float(i.get("idle_cost")), 2),
             "idle_workspaces": _as_int(i.get("idle_workspaces")),
+            "audited_cost": round(audited_cost, 2),
+            "audited_workspaces": _as_int(i.get("audited_workspaces")),
+            "unaudited_cost": round(_as_float(i.get("unaudited_cost")), 2),
+            "unaudited_workspaces": _as_int(i.get("unaudited_workspaces")),
             "serving_cost": round(_as_float(i.get("serving_cost")), 2),
         },
     }

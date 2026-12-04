@@ -2163,6 +2163,7 @@ export interface VsSpendVsUsage {
     cost?: number; ab_cost?: number; ab_share?: number; queries?: number; usage_days?: number
     usage_from?: string | null; cost_per_1k_queries?: number | null
     idle_cost?: number; idle_workspaces?: number; serving_cost?: number
+    audited_cost?: number; audited_workspaces?: number; unaudited_cost?: number; unaudited_workspaces?: number
   }
 }
 
