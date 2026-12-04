@@ -1393,3 +1393,194 @@ def get_vs_caller_mix(days: int = 30, allowed_workspace_ids: Optional[List[str]]
         "daily": [{"usage_date": r["usage_date"], "caller_class": r.get("caller_class") or "",
                    "requests": _as_int(r.get("requests"))} for r in daily],
     }
+
+
+# ── Lakebase insights: coverage & lifecycle, sessions, errors, top queries ─────
+
+# SQLSTATE classes (first two characters) → what an operator should read.
+LB_SQLSTATE_CLASS = {
+    "08": "Connection failure", "28": "Authentication failed", "53": "Out of resources",
+    "57": "Operator intervention (shutdown / cancel)", "40": "Transaction rollback / deadlock",
+    "42": "Syntax error or access rule", "23": "Constraint violation", "22": "Bad data",
+    "25": "Invalid transaction state", "55": "Object not in required state", "XX": "Internal error",
+    "P0": "PL/pgSQL raise", "0A": "Feature not supported", "3D": "Database does not exist",
+    "3F": "Schema does not exist", "54": "Program limit exceeded", "58": "System error",
+}
+
+
+def get_lakebase_coverage(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """How many billed Lakebase projects the health telemetry covers, and how active
+    billed projects are (from the 7 / 30 / 90-day project cost snapshots)."""
+    if allowed_workspace_ids is not None and not allowed_workspace_ids:
+        return {"billed_projects": 0, "telemetry_projects": 0, "covered_projects": 0, "lifecycle": []}
+    ws = _ws_pred(allowed_workspace_ids)
+    params = {"ws": allowed_workspace_ids}
+    life = _safe_query(
+        f"""WITH p AS (
+               SELECT project_id,
+                      SUM(CASE WHEN window_days = 7 THEN total_cost_usd ELSE 0 END)  AS c7,
+                      SUM(CASE WHEN window_days = 30 THEN total_cost_usd ELSE 0 END) AS c30,
+                      SUM(CASE WHEN window_days = 90 THEN total_cost_usd ELSE 0 END) AS c90
+               FROM lakebase_cost_by_project {_where([ws])}
+               GROUP BY project_id
+            )
+            SELECT CASE WHEN c7 > 0 THEN 'active' WHEN c30 > 0 THEN 'idle_7d' ELSE 'idle_30d' END AS state,
+                   COUNT(*) AS projects, SUM(c7) AS cost_7d, SUM(c30) AS cost_30d, SUM(c90) AS cost_90d
+            FROM p WHERE c90 > 0 GROUP BY 1""",
+        params, "lakebase_cost_by_project (lifecycle)",
+    )
+    cov = _safe_query(
+        f"""WITH billed AS (
+               SELECT DISTINCT project_id FROM lakebase_cost_by_project
+               {_where(["window_days = 30", "total_cost_usd > 0", ws])}
+            ),
+            tele AS (
+               SELECT DISTINCT project_id FROM lakebase_session_daily {_where(["project_id <> ''", ws])}
+               UNION
+               SELECT DISTINCT project_id FROM lakebase_health_daily {_where(["project_id <> ''", ws])}
+            )
+            SELECT (SELECT COUNT(*) FROM billed) AS billed_projects,
+                   (SELECT COUNT(*) FROM tele) AS telemetry_projects,
+                   (SELECT COUNT(*) FROM billed b JOIN tele t ON t.project_id = b.project_id) AS covered_projects""",
+        params, "lakebase telemetry coverage",
+    )
+    c = cov[0] if cov else {}
+    order = {"active": 0, "idle_7d": 1, "idle_30d": 2}
+    return {
+        "billed_projects": _as_int(c.get("billed_projects")),
+        "telemetry_projects": _as_int(c.get("telemetry_projects")),
+        "covered_projects": _as_int(c.get("covered_projects")),
+        "lifecycle": sorted([{
+            "state": r.get("state"),
+            "projects": _as_int(r.get("projects")),
+            "cost_7d": round(_as_float(r.get("cost_7d")), 2),
+            "cost_30d": round(_as_float(r.get("cost_30d")), 2),
+            "cost_90d": round(_as_float(r.get("cost_90d")), 2),
+        } for r in life], key=lambda r: order.get(r["state"], 9)),
+    }
+
+
+def get_lakebase_sessions(days: int = 14, allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Daily session / transaction health and CPU backpressure, plus the projects with
+    the most failures and the most backpressure."""
+    if allowed_workspace_ids is not None and not allowed_workspace_ids:
+        return {"daily": [], "projects": []}
+    params = {**_win(days), "ws": allowed_workspace_ids}
+    where = _where(["usage_date BETWEEN %(lo)s AND %(hi)s", _ws_pred(allowed_workspace_ids)])
+    daily = _safe_query(
+        f"""SELECT CAST(usage_date AS TEXT) AS usage_date,
+                   SUM(xact_commit) AS commits, SUM(xact_rollback) AS rollbacks, SUM(deadlocks) AS deadlocks,
+                   SUM(sessions_established) AS sessions, SUM(sessions_fatal) AS fatal,
+                   SUM(sessions_killed) AS killed, SUM(sessions_abandoned) AS abandoned,
+                   SUM(cpu_seconds) AS cpu_seconds, SUM(backpressure_seconds) AS backpressure_seconds
+            FROM lakebase_session_daily {where}
+            GROUP BY usage_date ORDER BY usage_date""",
+        params, "lakebase_session_daily",
+    )
+    projects = _safe_query(
+        f"""SELECT workspace_id, project_id, MAX(project_name) AS project_name,
+                   SUM(xact_commit) AS commits, SUM(xact_rollback) AS rollbacks, SUM(deadlocks) AS deadlocks,
+                   SUM(sessions_established) AS sessions,
+                   SUM(sessions_fatal + sessions_killed + sessions_abandoned) AS failed_sessions,
+                   SUM(cpu_seconds) AS cpu_seconds, SUM(backpressure_seconds) AS backpressure_seconds
+            FROM lakebase_session_daily {where}
+            GROUP BY workspace_id, project_id
+            HAVING SUM(deadlocks) > 0 OR SUM(sessions_fatal + sessions_killed + sessions_abandoned) > 0
+                OR SUM(backpressure_seconds) > 0
+            ORDER BY SUM(backpressure_seconds) DESC,
+                     SUM(deadlocks + sessions_fatal + sessions_killed + sessions_abandoned) DESC
+            LIMIT 25""",
+        params, "lakebase_session_daily (projects)",
+    )
+    keys = ("commits", "rollbacks", "deadlocks", "sessions", "fatal", "killed", "abandoned")
+    return {
+        "daily": [{"usage_date": r["usage_date"], **{k: _as_int(r.get(k)) for k in keys},
+                   "cpu_seconds": round(_as_float(r.get("cpu_seconds")), 1),
+                   "backpressure_seconds": round(_as_float(r.get("backpressure_seconds")), 1)} for r in daily],
+        "projects": [{
+            "workspace_id": r.get("workspace_id") or "",
+            "project_id": r.get("project_id") or "",
+            "project_name": r.get("project_name") or "",
+            "commits": _as_int(r.get("commits")), "rollbacks": _as_int(r.get("rollbacks")),
+            "deadlocks": _as_int(r.get("deadlocks")), "sessions": _as_int(r.get("sessions")),
+            "failed_sessions": _as_int(r.get("failed_sessions")),
+            "cpu_seconds": round(_as_float(r.get("cpu_seconds")), 1),
+            "backpressure_seconds": round(_as_float(r.get("backpressure_seconds")), 1),
+        } for r in projects],
+    }
+
+
+def get_lakebase_errors(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+    """Postgres ERROR / FATAL / PANIC lines over the last 7 days, grouped by SQLSTATE
+    class, with the noisiest projects and a sample message per class."""
+    if allowed_workspace_ids is not None and not allowed_workspace_ids:
+        return {"classes": [], "projects": [], "daily": []}
+    params = {"ws": allowed_workspace_ids}
+    where = _where([_ws_pred(allowed_workspace_ids)])
+    classes = _safe_query(
+        f"""SELECT SUBSTRING(sqlstate, 1, 2) AS cls, severity, SUM(error_count) AS errors,
+                   COUNT(DISTINCT project_id) AS projects, MAX(sample_message) AS sample_message
+            FROM lakebase_errors_daily {where}
+            GROUP BY 1, 2 ORDER BY SUM(error_count) DESC LIMIT 20""",
+        params, "lakebase_errors_daily",
+    )
+    projects = _safe_query(
+        f"""SELECT workspace_id, project_id, MAX(project_name) AS project_name,
+                   SUM(error_count) AS errors,
+                   SUM(CASE WHEN severity IN ('FATAL', 'PANIC') THEN error_count ELSE 0 END) AS fatal,
+                   MODE() WITHIN GROUP (ORDER BY SUBSTRING(sqlstate, 1, 2)) AS top_class
+            FROM lakebase_errors_daily {where}
+            GROUP BY workspace_id, project_id ORDER BY SUM(error_count) DESC LIMIT 15""",
+        params, "lakebase_errors_daily (projects)",
+    )
+    daily = _safe_query(
+        f"""SELECT CAST(usage_date AS TEXT) AS usage_date, severity, SUM(error_count) AS errors
+            FROM lakebase_errors_daily {where}
+            GROUP BY 1, 2 ORDER BY 1""",
+        params, "lakebase_errors_daily (daily)",
+    )
+    return {
+        "classes": [{
+            "sqlstate_class": r.get("cls") or "",
+            "label": LB_SQLSTATE_CLASS.get(r.get("cls") or "", "Other"),
+            "severity": r.get("severity") or "",
+            "errors": _as_int(r.get("errors")),
+            "projects": _as_int(r.get("projects")),
+            "sample_message": (r.get("sample_message") or "")[:300],
+        } for r in classes],
+        "projects": [{
+            "workspace_id": r.get("workspace_id") or "",
+            "project_id": r.get("project_id") or "",
+            "project_name": r.get("project_name") or "",
+            "errors": _as_int(r.get("errors")),
+            "fatal": _as_int(r.get("fatal")),
+            "top_class": LB_SQLSTATE_CLASS.get(r.get("top_class") or "", r.get("top_class") or ""),
+        } for r in projects],
+        "daily": [{"usage_date": r["usage_date"], "severity": r.get("severity") or "",
+                   "errors": _as_int(r.get("errors"))} for r in daily],
+    }
+
+
+def get_lakebase_top_queries(allowed_workspace_ids: Optional[List[str]] = None, limit: int = 25) -> List[Dict[str, Any]]:
+    """Heaviest statements by total execution time over the last 7 days."""
+    if allowed_workspace_ids is not None and not allowed_workspace_ids:
+        return []
+    rows = _safe_query(
+        f"""SELECT workspace_id, project_id, project_name, branch_name, queryid, query,
+                   calls, total_exec_ms, rows
+            FROM lakebase_top_queries {_where([_ws_pred(allowed_workspace_ids)])}
+            ORDER BY total_exec_ms DESC LIMIT %(lim)s""",
+        {"ws": allowed_workspace_ids, "lim": max(1, min(int(limit), 100))}, "lakebase_top_queries",
+    )
+    out = []
+    for r in rows:
+        calls = _as_int(r.get("calls"))
+        total = _as_float(r.get("total_exec_ms"))
+        out.append({
+            "workspace_id": r.get("workspace_id") or "", "project_id": r.get("project_id") or "",
+            "project_name": r.get("project_name") or "", "branch_name": r.get("branch_name") or "",
+            "queryid": r.get("queryid") or "", "query": r.get("query") or "",
+            "calls": calls, "total_exec_ms": round(total, 1),
+            "mean_ms": round(total / calls, 2) if calls else None, "rows": _as_int(r.get("rows")),
+        })
+    return out

@@ -71,3 +71,49 @@ def test_routes_respond(app_client):
         for path in ("reliability", "spend-vs-usage", "caller-mix"):
             r = app_client.get(f"/api/v1/vector-search/usage/{path}", params={"days": 30})
             assert r.status_code == 200, path
+
+
+def test_lakebase_coverage_and_lifecycle_order():
+    rows = [
+        ("billed_projects", [{"billed_projects": 100, "telemetry_projects": 30, "covered_projects": 25}]),
+        ("lifecycle", []),
+        ("THEN 'active'", [
+            {"state": "idle_30d", "projects": 5, "cost_7d": 0, "cost_30d": 0, "cost_90d": 9.0},
+            {"state": "active", "projects": 50, "cost_7d": 70.0, "cost_30d": 300.0, "cost_90d": 900.0},
+        ]),
+    ]
+    with patch.object(v, "execute_query", _fake(rows)):
+        out = v.get_lakebase_coverage()
+    assert (out["billed_projects"], out["covered_projects"]) == (100, 25)
+    assert [r["state"] for r in out["lifecycle"]] == ["active", "idle_30d"]
+
+
+def test_lakebase_errors_label_sqlstate_classes():
+    rows = [
+        ("GROUP BY 1, 2 ORDER BY SUM", [{"cls": "08", "severity": "ERROR", "errors": 7, "projects": 2, "sample_message": "x"}]),
+        ("GROUP BY workspace_id, project_id", [{"workspace_id": "w", "project_id": "p", "project_name": "n", "errors": 7, "fatal": 1, "top_class": "40"}]),
+    ]
+    with patch.object(v, "execute_query", _fake(rows)):
+        out = v.get_lakebase_errors()
+    assert out["classes"][0]["label"] == "Connection failure"
+    assert out["projects"][0]["top_class"] == "Transaction rollback / deadlock"
+
+
+def test_lakebase_top_queries_mean_and_limit_clamp():
+    seen = {}
+
+    def run(sql, params=None):
+        seen.update(params or {})
+        return [{"calls": 4, "total_exec_ms": 10.0, "query": "select 1"}, {"calls": 0, "total_exec_ms": 0}]
+    with patch.object(v, "execute_query", run):
+        out = v.get_lakebase_top_queries(limit=1000)
+    assert seen["lim"] == 100
+    assert out[0]["mean_ms"] == 2.5 and out[1]["mean_ms"] is None
+
+
+def test_lakebase_insight_routes_respond(app_client):
+    with patch.object(v, "execute_query", return_value=[]), \
+         patch("backend.api.vector_search.get_allowed_workspace_ids", return_value=None):
+        for path in ("coverage", "sessions", "errors", "top-queries"):
+            r = app_client.get(f"/api/v1/vector-search/lakebase/{path}")
+            assert r.status_code == 200, path

@@ -106,6 +106,9 @@ EXPECTED = [
     "lakebase_health_daily",         # Lakebase connections / DB size per project; empty if gauges unreadable
     "lakebase_wait_events",          # Lakebase wait events per workspace; empty if counters unreadable
     "lakebase_cost_by_project",      # Lakebase $ per project_id; empty when no project-tagged LAKEBASE usage
+    "lakebase_session_daily",        # Lakebase sessions / transactions per project; empty if counters unreadable
+    "lakebase_errors_daily",         # Postgres errors by SQLSTATE; empty if logs unreadable / no errors
+    "lakebase_top_queries",          # heaviest statements per workspace; empty if pg_stat_statements unreadable
     "uag_budget_status",             # account Budgets API config inventory; empty without account creds
     "serving_endpoints_inventory",   # account-wide served-entity inventory; empty if served_entities unreadable
     "model_services_inventory",      # v3 UC model services; empty if model-services API unreadable

@@ -2721,6 +2721,7 @@ uag_conn.close()
 rm_conn = get_lakebase_connection()
 rm_counts = {
     "vs_index_usage": 0, "vs_index_callers": 0, "vs_errors": 0, "vs_caller_class": 0, "lakebase_health": 0,
+    "lakebase_session": 0, "lakebase_errors": 0, "lakebase_top_queries": 0,
     "lakebase_wait_events": 0, "lakebase_cost_by_project": 0,
 }
 
@@ -2869,6 +2870,114 @@ if spark.catalog.tableExists(VS_CC_DELTA):
         lambda r: (str(r.usage_date), r.workspace_id, r.caller_class, int(r.request_count or 0),
                    int(r.error_count or 0), int(r.throttled_count or 0), int(r.distinct_callers or 0), now),
         "VS caller class",
+    )
+
+# COMMAND ----------
+
+# Lakebase session / transaction health + compute pressure per (day, project, branch).
+LB_SESSION_DELTA = f"{CATALOG}.{SCHEMA}.lakebase_session_daily"
+print(f"▸ Syncing {LB_SESSION_DELTA} → lakebase_session_daily ...")
+_ensure_ddl(rm_conn, [
+    """CREATE TABLE IF NOT EXISTS lakebase_session_daily (
+        usage_date           DATE NOT NULL,
+        workspace_id         TEXT NOT NULL,
+        project_id           TEXT DEFAULT '',
+        project_name         TEXT DEFAULT '',
+        branch_id            TEXT DEFAULT '',
+        branch_name          TEXT DEFAULT '',
+        xact_commit          BIGINT DEFAULT 0,
+        xact_rollback        BIGINT DEFAULT 0,
+        deadlocks            BIGINT DEFAULT 0,
+        sessions_established BIGINT DEFAULT 0,
+        sessions_fatal       BIGINT DEFAULT 0,
+        sessions_killed      BIGINT DEFAULT 0,
+        sessions_abandoned   BIGINT DEFAULT 0,
+        cpu_seconds          DOUBLE PRECISION DEFAULT 0,
+        backpressure_seconds DOUBLE PRECISION DEFAULT 0,
+        last_synced          TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_lbs_date ON lakebase_session_daily (usage_date DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_lbs_ws ON lakebase_session_daily (workspace_id)",
+])
+if spark.catalog.tableExists(LB_SESSION_DELTA):
+    rm_counts["lakebase_session"] = _mirror_full_refresh(
+        rm_conn, "lakebase_session_daily", LB_SESSION_DELTA,
+        """INSERT INTO lakebase_session_daily
+           (usage_date, workspace_id, project_id, project_name, branch_id, branch_name,
+            xact_commit, xact_rollback, deadlocks, sessions_established, sessions_fatal,
+            sessions_killed, sessions_abandoned, cpu_seconds, backpressure_seconds, last_synced)
+           VALUES %s""",
+        lambda r: (str(r.usage_date), r.workspace_id, r.project_id or "", r.project_name or "",
+                   r.branch_id or "", r.branch_name or "",
+                   int(r.xact_commit or 0), int(r.xact_rollback or 0), int(r.deadlocks or 0),
+                   int(r.sessions_established or 0), int(r.sessions_fatal or 0),
+                   int(r.sessions_killed or 0), int(r.sessions_abandoned or 0),
+                   float(r.cpu_seconds or 0), float(r.backpressure_seconds or 0), now),
+        "Lakebase session",
+    )
+
+# Postgres errors by SQLSTATE.
+LB_ERRORS_DELTA = f"{CATALOG}.{SCHEMA}.lakebase_errors_daily"
+print(f"▸ Syncing {LB_ERRORS_DELTA} → lakebase_errors_daily ...")
+_ensure_ddl(rm_conn, [
+    """CREATE TABLE IF NOT EXISTS lakebase_errors_daily (
+        usage_date     DATE NOT NULL,
+        workspace_id   TEXT NOT NULL,
+        project_id     TEXT DEFAULT '',
+        project_name   TEXT DEFAULT '',
+        branch_name    TEXT DEFAULT '',
+        severity       TEXT DEFAULT '',
+        sqlstate       TEXT DEFAULT '',
+        error_count    BIGINT DEFAULT 0,
+        sample_message TEXT DEFAULT '',
+        last_synced    TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_lbe_date ON lakebase_errors_daily (usage_date DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_lbe_ws ON lakebase_errors_daily (workspace_id)",
+])
+if spark.catalog.tableExists(LB_ERRORS_DELTA):
+    rm_counts["lakebase_errors"] = _mirror_full_refresh(
+        rm_conn, "lakebase_errors_daily", LB_ERRORS_DELTA,
+        """INSERT INTO lakebase_errors_daily
+           (usage_date, workspace_id, project_id, project_name, branch_name, severity, sqlstate,
+            error_count, sample_message, last_synced)
+           VALUES %s""",
+        lambda r: (str(r.usage_date), r.workspace_id, r.project_id or "", r.project_name or "",
+                   r.branch_name or "", r.severity or "", r.sqlstate or "", int(r.error_count or 0),
+                   r.sample_message or "", now),
+        "Lakebase error",
+    )
+
+# Heaviest statements per workspace (top N in the workflow).
+LB_TOPQ_DELTA = f"{CATALOG}.{SCHEMA}.lakebase_top_queries"
+print(f"▸ Syncing {LB_TOPQ_DELTA} → lakebase_top_queries ...")
+_ensure_ddl(rm_conn, [
+    """CREATE TABLE IF NOT EXISTS lakebase_top_queries (
+        workspace_id  TEXT NOT NULL,
+        project_id    TEXT DEFAULT '',
+        project_name  TEXT DEFAULT '',
+        branch_name   TEXT DEFAULT '',
+        dbid          TEXT DEFAULT '',
+        queryid       TEXT DEFAULT '',
+        query         TEXT DEFAULT '',
+        calls         BIGINT DEFAULT 0,
+        total_exec_ms DOUBLE PRECISION DEFAULT 0,
+        rows          BIGINT DEFAULT 0,
+        last_synced   TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_lbq_ws ON lakebase_top_queries (workspace_id)",
+])
+if spark.catalog.tableExists(LB_TOPQ_DELTA):
+    rm_counts["lakebase_top_queries"] = _mirror_full_refresh(
+        rm_conn, "lakebase_top_queries", LB_TOPQ_DELTA,
+        """INSERT INTO lakebase_top_queries
+           (workspace_id, project_id, project_name, branch_name, dbid, queryid, query, calls,
+            total_exec_ms, rows, last_synced)
+           VALUES %s""",
+        lambda r: (r.workspace_id, r.project_id or "", r.project_name or "", r.branch_name or "",
+                   r.dbid or "", r.queryid or "", r.query or "", int(r.calls or 0),
+                   float(r.total_exec_ms or 0), int(r.rows or 0), now),
+        "Lakebase top query",
     )
 
 # COMMAND ----------

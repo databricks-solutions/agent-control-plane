@@ -35,6 +35,9 @@ import {
 } from '@/api/hooks'
 import { TimeRangePicker } from '@/components/TimeRangePicker'
 import { ScopeBadge, VsSpendVsUsageCard, VsReliabilityCards, VsCallerMixCard } from '@/components/RetrievalInsights'
+import {
+  LakebaseCoverageBanner, LakebaseLifecycleCard, LakebaseSessionsCard, LakebaseErrorsCard, LakebaseTopQueriesCard,
+} from '@/components/LakebaseInsights'
 import { useTimeRange, rollupByGrain, bucketStart, bucketLabel, grainAdjective, type Grain } from '@/lib/timeRange'
 import { apiClient } from '@/api/client'
 import { RefreshButton } from '@/components/RefreshButton'
@@ -696,6 +699,7 @@ function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain
 function LakebaseHealthSection({ days, grain, wsIds }: { days: VsRange; grain: Grain; wsIds: string[] }) {
   const { data: healthRaw, isLoading: healthLoading } = useLakebaseHealth(days, wsIds)
   const { data: waitsRaw, isLoading: waitsLoading } = useLakebaseWaitEvents(25, wsIds)
+  const { data: wsDir } = useWorkspaceDirectory()
   const seesAccountWide = useSeesAccountWide()
 
   const health: LakebaseHealthRow[] = Array.isArray(healthRaw) ? healthRaw : []
@@ -749,8 +753,11 @@ function LakebaseHealthSection({ days, grain, wsIds }: { days: VsRange; grain: G
       <div className="flex items-center gap-3 pt-1">
         <Activity className="w-5 h-5 text-gray-400" />
         <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Operational Health</h3>
+        <ScopeBadge scope="account" />
         <div className="flex-1 border-t border-gray-200 dark:border-gray-700" />
       </div>
+
+      <LakebaseCoverageBanner wsIds={wsIds} />
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
         <KpiCard title="Projects Monitored" value={projectCount} format="number" />
@@ -849,6 +856,10 @@ function LakebaseHealthSection({ days, grain, wsIds }: { days: VsRange; grain: G
           )}
         </CardContent>
       </Card>
+
+      <LakebaseSessionsCard days={days} grain={grain} wsIds={wsIds} wsDir={wsDir} />
+      <LakebaseErrorsCard wsIds={wsIds} wsDir={wsDir} />
+      <LakebaseTopQueriesCard wsIds={wsIds} wsDir={wsDir} />
     </div>
   )
 }
@@ -1418,6 +1429,7 @@ function LakebaseTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
       <div className="flex items-center gap-3 pt-4">
         <Database className="w-5 h-5 text-gray-400" />
         <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Cost</h3>
+        <ScopeBadge scope="account" />
         <div className="flex-1 border-t border-gray-200 dark:border-gray-700" />
       </div>
 
@@ -1479,6 +1491,8 @@ function LakebaseTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
 
       {/* Per-project cost (LAKEBASE usage tagged with project_id) */}
       <LakebaseProjectCostCard days={days} wsIds={selectedWsIds} />
+
+      <LakebaseLifecycleCard wsIds={selectedWsIds} />
 
       {/* Cost by Workspace table */}
       <Card>
