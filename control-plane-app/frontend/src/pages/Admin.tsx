@@ -1,4 +1,5 @@
 import { useState, useMemo, Fragment } from 'react'
+import { fmtCount } from '@/lib/formatters'
 import { TimeRangePicker } from '@/components/TimeRangePicker'
 import { useTimeRange, rollupTimestamps } from '@/lib/timeRange'
 import { useQueryClient, useIsFetching } from '@tanstack/react-query'
@@ -983,10 +984,16 @@ export default function AdminPage() {
           </div>
           <Card>
             <CardHeader>
-              <CardTitle className="text-base">{grain === 'day' ? 'Daily Active Users' : `Active Users (peak day per ${grain}) and Requests`}</CardTitle>
-              {grain !== 'day' && <p className="text-[11px] text-gray-400 dark:text-gray-500">Distinct users can’t be added across days, so the users line is the busiest day; requests are summed.</p>}
+              <CardTitle className="text-base">{grain === 'day' ? 'Daily Active Users and Requests' : `Active Users (peak day per ${grain}) and Requests`}</CardTitle>
+              {grain !== 'day' && <p className="text-[11px] text-gray-400 dark:text-gray-500">Distinct users can’t be added across days, so the users chart shows the busiest day; requests are summed.</p>}
             </CardHeader>
-            <CardContent>{dauChartData.length > 0 ? <LineChart data={dauChartData} dataKey="value" name={grain === 'day' ? 'Active Users' : 'Active users (peak day)'} series={{ requests: 'Requests' }} color={DB_CHART.primary} height={260} grain={grain} /> : <div className="py-12 text-center text-gray-400">No trend data</div>}</CardContent>
+            {/* Users (hundreds) and requests (millions) get their own axes. */}
+            <CardContent>{dauChartData.length > 0 ? (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+                <LineChart data={dauChartData} dataKey="value" name={grain === 'day' ? 'Active users' : 'Active users (peak day)'} color={DB_CHART.primary} height={240} grain={grain} valueFormatter={(v) => fmtCount(Number(v))} />
+                <LineChart data={dauChartData.map((d) => ({ timestamp: d.timestamp, value: d.requests }))} name="Requests" color={DB_CHART.secondary} height={240} grain={grain} valueFormatter={(v) => fmtCount(Number(v))} />
+              </div>
+            ) : <div className="py-12 text-center text-gray-400">No trend data</div>}</CardContent>
           </Card>
           <Card>
             <CardHeader className="flex flex-row items-center justify-between space-y-0">

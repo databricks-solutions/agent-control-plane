@@ -381,6 +381,7 @@ function CreatorSpendCard({ workspaceIds, range }: { workspaceIds: string[]; ran
       totals={data.by_creator.totals}
       trend={data.by_creator.trend}
       defaultMetric="est_spend_usd"
+      grain={range.grain ?? 'day'}
     />
   )
 }

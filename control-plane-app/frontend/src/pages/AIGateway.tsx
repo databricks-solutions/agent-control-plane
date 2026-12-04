@@ -1099,7 +1099,7 @@ function UsageExplorerSection({ range, grain }: { range: GwRange; grain: Grain }
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 <div>
                   <div className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Requests and errors per {perGrain(grain)}</div>
-                  <LineChart data={trend} name="Requests" series={{ errors: 'Errors' }} color={DB_CHART.primary} height={220} grain={grain} />
+                  <LineChart data={trend} name="Requests" series={{ errors: 'Errors' }} color={DB_CHART.primary} height={220} grain={grain} valueFormatter={(v) => fmtCompact(Number(v))} />
                 </div>
                 <div>
                   <div className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Tokens per {perGrain(grain)}</div>
@@ -1208,7 +1208,7 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <Card><CardHeader><CardTitle className="text-sm">{grain === 'day' ? 'Sessions per Day' : `Session-days per ${perGrain(grain)}`}</CardTitle></CardHeader>
-          <CardContent><LineChart data={trendSessions} name={grain === 'day' ? 'Sessions' : 'Session-days'} color={DB_CHART.primary} height={220} grain={grain} /></CardContent></Card>
+          <CardContent><LineChart data={trendSessions} name={grain === 'day' ? 'Sessions' : 'Session-days'} color={DB_CHART.primary} height={220} grain={grain} valueFormatter={(v) => fmtCompact(Number(v))} /></CardContent></Card>
         <Card><CardHeader><CardTitle className="text-sm">Estimated Spend per {grain === 'day' ? 'Day' : grain === 'week' ? 'Week' : 'Month'}</CardTitle></CardHeader>
           <CardContent><LineChart data={trendCost} name="Est. $" color={DB_CHART.success} height={220} valueFormatter={(v) => fmtUsd(Number(v))} grain={grain} /></CardContent></Card>
       </div>
