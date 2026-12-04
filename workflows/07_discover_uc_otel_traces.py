@@ -37,6 +37,7 @@
 # COMMAND ----------
 
 import json
+import re
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -274,7 +275,7 @@ for cat, sch, tbl in otel_tables:
               SELECT s.trace_id, s.span_id, s.parent_span_id, s.name,
                      s.start_time_unix_nano, s.end_time_unix_nano,
                      CAST(s.attributes AS STRING) AS attributes_json,
-                     CAST(s.status AS STRING)     AS status_json,
+                     to_json(s.status)            AS status_json,  -- CAST gave "{msg, CODE}", not JSON
                      s.kind
               FROM {full} s
               JOIN recent_trace_ids r USING (trace_id)
@@ -325,15 +326,19 @@ for cat, sch, tbl in otel_tables:
             pass
         request_raw = json.dumps(root_attrs.get("mlflow.spanInputs")) if "mlflow.spanInputs" in root_attrs else ""
         response_raw = json.dumps(root_attrs.get("mlflow.spanOutputs")) if "mlflow.spanOutputs" in root_attrs else ""
-        state = "UNKNOWN"
+        # Trace state from the root span, as MLflow does: ERROR when the root span
+        # recorded an error, otherwise OK (OTel UNSET = no error recorded).
+        raw_status = row["root_status"] or ""
+        code = ""
         try:
-            status_obj = json.loads(row["root_status"]) if row["root_status"] else {}
-            code = status_obj.get("status_code") or status_obj.get("code") or ""
-            if code:
-                state = "OK" if str(code).upper() in ("OK","STATUS_CODE_OK","1") else \
-                        "ERROR" if str(code).upper() in ("ERROR","STATUS_CODE_ERROR","2") else str(code)
+            status_obj = json.loads(raw_status) if raw_status.startswith("{\"") else {}
+            code = str(status_obj.get("status_code") or status_obj.get("code") or "")
         except Exception:
-            pass
+            status_obj = {}
+        if not code:  # older "{message, STATUS_CODE_X}" text form
+            m = re.search(r"STATUS_CODE_[A-Z]+", raw_status)
+            code = m.group(0) if m else ""
+        state = "ERROR" if code.upper() in ("ERROR", "STATUS_CODE_ERROR", "2") else "OK"
         start_ms = int(row["root_start_ns"]) // 1_000_000 if row["root_start_ns"] else 0
         end_ms   = int(row["root_end_ns"]) // 1_000_000 if row["root_end_ns"] else 0
         duration_ms = max(0, end_ms - start_ms) if (start_ms and end_ms) else None

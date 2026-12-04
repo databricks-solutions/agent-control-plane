@@ -76,7 +76,7 @@ def get_tool_usage_overview(
         for r in _q(f"""SELECT service_name, tool_name, MAX(server_type) AS server_type,
                                SUM(request_count) AS calls, SUM(error_count) AS errors,
                                SUM(latency_ms_sum) AS lat, MAX(users) AS users, COUNT(DISTINCT workspace_id) AS ws
-                        FROM uag_mcp_tool_usage_daily WHERE {w}
+                        FROM uag_mcp_tool_usage_daily WHERE {w} AND tool_name <> ''
                         GROUP BY service_name, tool_name ORDER BY calls DESC LIMIT {_TOP}""", p, "mcp tool usage")
     ]
     mcp_tot = _q(f"""SELECT SUM(request_count) AS calls, SUM(error_count) AS errors,

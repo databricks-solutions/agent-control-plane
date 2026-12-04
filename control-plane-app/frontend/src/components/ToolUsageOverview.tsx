@@ -107,7 +107,7 @@ export function ToolUsageOverview({ workspaceId }: { workspaceId?: string }) {
             </CardContent>
           </Card>
 
-          <UsageTable title="MCP Tools" subtitle="Calls through Unity Gateway MCP services. Users = the most on any one day."
+          <UsageTable title="MCP Tools" subtitle="tools/call requests through Unity Gateway MCP services (list / initialize calls aren’t counted). Users = the most on any one day."
             rows={data?.mcp_tools ?? []} defaultSort="calls" rowKey={(r) => `${r.service_name}|${r.tool_name}`}
             cols={[
               { key: 'service_name', label: 'Service', render: (r) => <span className="font-mono text-xs truncate block max-w-[280px]" title={r.service_name}>{r.service_name}</span> },

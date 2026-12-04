@@ -57,7 +57,7 @@ async def ai_audit(user: UserInfo = Depends(get_current_user)):
 @router.get("/experiments")
 async def list_experiments(
     request: Request,
-    max_results: int = Query(10000, le=100000),
+    max_results: int = Query(25000, le=100000),
     workspace_id: Optional[str] = Query(None, description="Workspace ID, 'all' for all workspaces"),
     workspace_ids: Optional[str] = Query(None, description="Comma-separated workspace ids (multi-select); overrides workspace_id"),
     user: UserInfo = Depends(get_current_user),
