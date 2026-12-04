@@ -2139,6 +2139,60 @@ export function useVectorSearchUsageTrend(days: VsRange = 30, workspaceIds: stri
   })
 }
 
+export interface VsReliability {
+  daily: Array<{ usage_date: string; requests: number; queries: number; throttled: number; other_errors: number }>
+  by_workspace: Array<{ workspace_id: string; requests: number; throttled: number; errors: number }>
+  by_status: Array<{ status_code: number; action: string; error_count: number }>
+  totals: { requests: number; queries: number; throttled: number; errors: number }
+}
+
+/** Throttling (429) vs other Vector Search errors — daily, by workspace, by status. */
+export function useVsReliability(days: VsRange = 30, workspaceIds: string[] = []) {
+  return useQuery({
+    queryKey: ['vector-search', 'usage-reliability', days, workspaceIds.join(',')],
+    queryFn: async () => {
+      const { data } = await apiClient.get('/vector-search/usage/reliability', { params: { ...vsParams(days), ...wsParam(workspaceIds) } })
+      return data as VsReliability
+    },
+  })
+}
+
+export interface VsSpendVsUsage {
+  daily: Array<{ usage_date: string; cost: number; ab_cost: number; queries: number }>
+  totals: {
+    cost?: number; ab_cost?: number; ab_share?: number; queries?: number; usage_days?: number
+    usage_from?: string | null; cost_per_1k_queries?: number | null
+    idle_cost?: number; idle_workspaces?: number; serving_cost?: number
+  }
+}
+
+/** Vector Search spend next to query volume, Agent Bricks share and spend without traffic. */
+export function useVsSpendVsUsage(days: VsRange = 30, workspaceIds: string[] = []) {
+  return useQuery({
+    queryKey: ['vector-search', 'spend-vs-usage', days, workspaceIds.join(',')],
+    queryFn: async () => {
+      const { data } = await apiClient.get('/vector-search/usage/spend-vs-usage', { params: { ...vsParams(days), ...wsParam(workspaceIds) } })
+      return data as VsSpendVsUsage
+    },
+  })
+}
+
+export interface VsCallerMix {
+  classes: Array<{ caller_class: string; requests: number; errors: number; throttled: number; workspaces: number }>
+  daily: Array<{ usage_date: string; caller_class: string; requests: number }>
+}
+
+/** Vector Search requests by caller class (User / App / Genie / Service principal). */
+export function useVsCallerMix(days: VsRange = 30, workspaceIds: string[] = []) {
+  return useQuery({
+    queryKey: ['vector-search', 'caller-mix', days, workspaceIds.join(',')],
+    queryFn: async () => {
+      const { data } = await apiClient.get('/vector-search/usage/caller-mix', { params: { ...vsParams(days), ...wsParam(workspaceIds) } })
+      return data as VsCallerMix
+    },
+  })
+}
+
 export function useVectorSearchIndexUsage(days: VsRange = 30, workspaceIds: string[] = []) {
   return useQuery({
     queryKey: ['vector-search', 'usage-indexes', days, workspaceIds.join(',')],

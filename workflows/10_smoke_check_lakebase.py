@@ -101,6 +101,8 @@ EXPECTED = [
     "uag_fallback_routing_daily",    # smart-routing fallbacks per endpoint; empty when no fallbacks
     "vs_index_usage_daily",          # Vector Search index query/error usage from audit; empty when no VS traffic in window
     "vs_index_callers",              # top callers per VS index; empty when no VS traffic in window
+    "vs_errors_daily",               # VS errors by HTTP status; empty when no VS errors in window
+    "vs_caller_class_daily",         # VS requests by caller class; empty when no VS traffic in window
     "lakebase_health_daily",         # Lakebase connections / DB size per project; empty if gauges unreadable
     "lakebase_wait_events",          # Lakebase wait events per workspace; empty if counters unreadable
     "lakebase_cost_by_project",      # Lakebase $ per project_id; empty when no project-tagged LAKEBASE usage

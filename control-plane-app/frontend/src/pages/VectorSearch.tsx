@@ -7,7 +7,7 @@ import {
   useVectorSearchIndexDetails,
   useVectorSearchHealthHistory,
   useVectorSearchPageData,
-  useVectorSearchUsageTrend,
+  useVsReliability,
   useVectorSearchIndexUsage,
   useVectorSearchIndexCallers,
   useKnowledgeBasesOverview,
@@ -34,6 +34,7 @@ import {
   vsDays,
 } from '@/api/hooks'
 import { TimeRangePicker } from '@/components/TimeRangePicker'
+import { ScopeBadge, VsSpendVsUsageCard, VsReliabilityCards, VsCallerMixCard } from '@/components/RetrievalInsights'
 import { useTimeRange, rollupByGrain, bucketStart, bucketLabel, grainAdjective, type Grain } from '@/lib/timeRange'
 import { apiClient } from '@/api/client'
 import { RefreshButton } from '@/components/RefreshButton'
@@ -515,7 +516,8 @@ function indexUsageAccessor(r: IndexUsageRow, key: string): string | number | nu
 }
 
 function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain: Grain; wsIds: string[] }) {
-  const { data: trendRaw, isLoading: trendLoading } = useVectorSearchUsageTrend(days, wsIds)
+  const { data: reliability, isLoading: trendLoading } = useVsReliability(days, wsIds)
+  const { data: wsDir } = useWorkspaceDirectory()
   const { data: indexesRaw, isLoading: indexesLoading } = useVectorSearchIndexUsage(days, wsIds)
   const seesAccountWide = useSeesAccountWide()
 
@@ -528,17 +530,6 @@ function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain
     selected?.workspace_id ?? null,
   )
 
-  // Daily reads (queryVectorIndex) and errors (all actions) for the trend chart.
-  const trend = useMemo(() => {
-    const byDate: Record<string, { date: string; queries: number; errors: number }> = {}
-    for (const r of trendRaw ?? []) {
-      const d = r.usage_date
-      if (!byDate[d]) byDate[d] = { date: d, queries: 0, errors: 0 }
-      if (r.action === 'queryVectorIndex') byDate[d].queries += Number(r.request_count || 0)
-      byDate[d].errors += Number(r.error_count || 0)
-    }
-    return rollupByGrain(Object.values(byDate).sort((a, b) => a.date.localeCompare(b.date)), grain)
-  }, [trendRaw, grain])
 
   const indexRows: IndexUsageRow[] = useMemo(() => (indexesRaw ?? []).map((r) => {
     const total = Number(r.query_count || 0) + Number(r.scan_count || 0) + Number(r.write_count || 0)
@@ -553,11 +544,8 @@ function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain
   const sortedIdx = useMemo(() => sortRows(indexRows, sort, indexUsageAccessor), [indexRows, sort])
   const pagedIdx = sortedIdx.slice(page * pageSize, (page + 1) * pageSize)
 
-  const totalQueries = indexRows.reduce((s, r) => s + Number(r.query_count || 0), 0)
-  const totalAll = indexRows.reduce((s, r) => s + r.total, 0)
-  const totalErrors = indexRows.reduce((s, r) => s + Number(r.error_count || 0), 0)
+  const rt = reliability?.totals ?? { requests: 0, queries: 0, throttled: 0, errors: 0 }
   const activeIndexes = indexRows.filter((r) => r.total > 0).length
-  const agentBricksIndexes = indexRows.filter((r) => r.managed_by).length
 
   const callers: VsIndexCallerRow[] = Array.isArray(callersRaw) ? callersRaw : []
   const selectedName = selected ? shortIndexName(selected.index_name) : ''
@@ -574,45 +562,22 @@ function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain
     <div className="space-y-4">
       <div className="flex items-center gap-3 pt-1">
         <Activity className="w-5 h-5 text-gray-400" />
-        <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Index Usage</h3>
+        <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Usage &amp; Reliability</h3>
+        <ScopeBadge scope="account" />
         <div className="flex-1 border-t border-gray-200 dark:border-gray-700" />
       </div>
 
       <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-        <KpiCard title={`Queries (${Math.min(vsDays(days), 30)}d)`} value={totalQueries} format="number" />
-        <KpiCard
-          title="Error Rate"
-          value={totalAll > 0 ? (totalErrors / totalAll) * 100 : 0}
-          format="percentage"
-        />
+        {/* usage comes from audit, kept 30 days */}
+        <KpiCard title={`Queries (${Math.min(vsDays(days), 30)}d)`} value={rt.queries} format="number" />
+        <KpiCard title="Throttled (429)" value={rt.requests > 0 ? (rt.throttled / rt.requests) * 100 : 0} format="percentage" />
+        <KpiCard title="Other Error Rate" value={rt.requests > 0 ? ((rt.errors - rt.throttled) / rt.requests) * 100 : 0} format="percentage" />
         <KpiCard title="Indexes Queried" value={activeIndexes} format="number" />
-        <KpiCard title="Agent Bricks Indexes" value={agentBricksIndexes} format="number" />
       </div>
 
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">{grainAdjective(grain)} Queries &amp; Errors</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {trend.length === 0 ? (
-            <UsageEmpty seesAccountWide={seesAccountWide} days={days} what="Vector Search audit events" />
-          ) : (
-            <LazyChart height={260}>
-              <ResponsiveContainer width="100%" height={260}>
-                <LineChart data={trend}>
-                  <CartesianGrid strokeDasharray="3 3" stroke={DB_GRID} />
-                  <XAxis dataKey="date" tick={{ fontSize: 12, fill: DB_AXIS_TEXT }} tickFormatter={(v: string) => bucketLabel(String(v), grain)} />
-                  <YAxis tick={{ fontSize: 12, fill: DB_AXIS_TEXT }} tickFormatter={(v: number) => fmtNumber(v)} />
-                  <Tooltip formatter={(v: number, name: string) => [fmtNumber(v), name]} contentStyle={TOOLTIP_STYLE} />
-                  <Legend wrapperStyle={{ fontSize: 13 }} />
-                  <Line type="monotone" dataKey="queries" stroke="#FF3621" strokeWidth={2} dot={false} name="Queries" />
-                  <Line type="monotone" dataKey="errors" stroke="#FFAB00" strokeWidth={2} dot={false} name="Errors" />
-                </LineChart>
-              </ResponsiveContainer>
-            </LazyChart>
-          )}
-        </CardContent>
-      </Card>
+      <VsReliabilityCards data={reliability} grain={grain} wsDir={wsDir} />
+
+      <VsCallerMixCard days={days} grain={grain} wsIds={wsIds} />
 
       <Card>
         <CardHeader className="pb-3">
@@ -631,7 +596,6 @@ function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain
                       <SortableHeader label="Managed by" sortKey="managed" current={sort} onToggle={toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
                       <SortableHeader label="Queries" sortKey="query_count" current={sort} onToggle={toggle} align="right" className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
                       <SortableHeader label="Error Rate" sortKey="error_rate" current={sort} onToggle={toggle} align="right" className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                      <SortableHeader label="Peak Daily Callers" sortKey="peak_daily_callers" current={sort} onToggle={toggle} align="right" className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
                       <SortableHeader label="Last Active" sortKey="last_active_date" current={sort} onToggle={toggle} className="py-2 text-gray-500 dark:text-gray-400" />
                     </tr>
                   </thead>
@@ -655,7 +619,6 @@ function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain
                               {(r.error_rate * 100).toFixed(1)}%
                             </span>
                           </td>
-                          <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{r.peak_daily_callers}</td>
                           <td className="py-2 text-xs text-gray-500">{r.last_active_date || '—'}</td>
                         </tr>
                       )
@@ -1058,6 +1021,7 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
       <div className="flex items-center gap-3 pt-4">
         <Database className="w-5 h-5 text-gray-400" />
         <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Cost</h3>
+        <ScopeBadge scope="account" />
         <div className="flex-1 border-t border-gray-200 dark:border-gray-700" />
       </div>
 
@@ -1100,6 +1064,8 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
           )}
         </CardContent>
       </Card>
+
+      <VsSpendVsUsageCard days={days} grain={grain} wsIds={selectedWsIds} />
 
       {/* Daily Vector Search cost per workspace — pick which to plot (default: top 5) */}
       <WorkspaceTrendChart
@@ -1186,6 +1152,7 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
       <div className="flex items-center gap-3 pt-4">
         <Layers className="w-5 h-5 text-gray-400" />
         <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Index Inventory &amp; Health</h3>
+        <ScopeBadge scope="workspace" />
         <div className="flex-1 border-t border-gray-200 dark:border-gray-700" />
       </div>
 

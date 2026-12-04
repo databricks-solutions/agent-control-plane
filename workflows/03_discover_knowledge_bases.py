@@ -67,6 +67,8 @@ LAKEBASE_INSTANCES_TABLE = f"{CATALOG}.{SCHEMA}.lakebase_instances"
 KB_BILLING_TABLE = f"{CATALOG}.{SCHEMA}.kb_billing_daily"
 VS_USAGE_TABLE = f"{CATALOG}.{SCHEMA}.vs_index_usage_daily"
 VS_CALLERS_TABLE = f"{CATALOG}.{SCHEMA}.vs_index_callers"
+VS_ERRORS_TABLE = f"{CATALOG}.{SCHEMA}.vs_errors_daily"
+VS_CALLER_CLASS_TABLE = f"{CATALOG}.{SCHEMA}.vs_caller_class_daily"
 LB_HEALTH_TABLE = f"{CATALOG}.{SCHEMA}.lakebase_health_daily"
 LB_WAIT_TABLE = f"{CATALOG}.{SCHEMA}.lakebase_wait_events"
 LB_COST_PROJECT_TABLE = f"{CATALOG}.{SCHEMA}.lakebase_cost_by_project"
@@ -516,7 +518,7 @@ else:
 # MAGIC
 # MAGIC Read-only aggregates for the "Retrieval & Memory" page, all read with
 # MAGIC `spark.sql` (serverless) from system tables and bounded by a window.
-# MAGIC Tables written: `vs_index_usage_daily`, `vs_index_callers`,
+# MAGIC Tables written: `vs_index_usage_daily`, `vs_index_callers`, `vs_errors_daily`, `vs_caller_class_daily`,
 # MAGIC `lakebase_health_daily`, `lakebase_wait_events`, `lakebase_cost_by_project`.
 # MAGIC
 # MAGIC Failure contract (same as `11_discover_ai_gateway_usage`): a query that
@@ -533,6 +535,29 @@ VS_USAGE_SCHEMA = StructType([
     StructField("action", StringType(), False),
     StructField("request_count", LongType(), True),
     StructField("error_count", LongType(), True),
+    StructField("distinct_callers", LongType(), True),
+    StructField("discovered_at", TimestampType(), False),
+    StructField("throttled_count", LongType(), True),   # HTTP 429 (endpoint capacity)
+])
+
+# Vector Search errors per (day, workspace, action, HTTP status) — error classes.
+VS_ERRORS_SCHEMA = StructType([
+    StructField("usage_date", StringType(), False),
+    StructField("workspace_id", StringType(), False),
+    StructField("action", StringType(), False),
+    StructField("status_code", IntegerType(), False),
+    StructField("error_count", LongType(), True),
+    StructField("discovered_at", TimestampType(), False),
+])
+
+# Who calls Vector Search per (day, workspace, caller class): User / App / Genie / Service principal.
+VS_CALLER_CLASS_SCHEMA = StructType([
+    StructField("usage_date", StringType(), False),
+    StructField("workspace_id", StringType(), False),
+    StructField("caller_class", StringType(), False),
+    StructField("request_count", LongType(), True),
+    StructField("error_count", LongType(), True),
+    StructField("throttled_count", LongType(), True),
     StructField("distinct_callers", LongType(), True),
     StructField("discovered_at", TimestampType(), False),
 ])
@@ -650,6 +675,8 @@ vs_usage_raw = _spark_rows(f"""
            COUNT(*)                                                    AS request_count,
            SUM(CASE WHEN CAST(response.status_code AS INT) >= 400
                     THEN 1 ELSE 0 END)                                 AS error_count,
+           SUM(CASE WHEN CAST(response.status_code AS INT) = 429
+                    THEN 1 ELSE 0 END)                                 AS throttled_count,
            COUNT(DISTINCT user_identity.email)                         AS distinct_callers
     FROM system.access.audit
     WHERE service_name = 'vectorSearch'
@@ -661,6 +688,61 @@ vs_usage_raw = _spark_rows(f"""
 _n_vs_usage = _write_snapshot(vs_usage_raw, VS_USAGE_SCHEMA, VS_USAGE_TABLE, lambda r: (
     _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["index_name"]), _s(r["action"]),
     _n(r["request_count"]), _n(r["error_count"]), _n(r["distinct_callers"]), now,
+    _n(r["throttled_count"]),
+))
+
+# COMMAND ----------
+
+# Error classes: 429 (throttling — the endpoint is at capacity) dominates on prod and
+# must not be read as "the index is broken", so the page splits errors by status.
+print(f"▸ Querying system.access.audit vectorSearch errors by status (last {USAGE_DAYS}d) ...")
+vs_errors_raw = _spark_rows(f"""
+    SELECT CAST(event_date AS STRING)                  AS usage_date,
+           COALESCE(CAST(workspace_id AS STRING), '')  AS workspace_id,
+           action_name                                 AS action,
+           CAST(response.status_code AS INT)           AS status_code,
+           COUNT(*)                                    AS error_count
+    FROM system.access.audit
+    WHERE service_name = 'vectorSearch'
+      AND action_name IN {_VS_DATA_PLANE_ACTIONS}
+      AND event_date >= current_date() - INTERVAL {USAGE_DAYS} DAYS
+      AND CAST(response.status_code AS INT) >= 400
+    GROUP BY 1, 2, 3, 4
+""", "Vector Search errors by status")
+_n_vs_errors = _write_snapshot(vs_errors_raw, VS_ERRORS_SCHEMA, VS_ERRORS_TABLE, lambda r: (
+    _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["action"]), _n(r["status_code"]),
+    _n(r["error_count"]), now,
+))
+
+# COMMAND ----------
+
+# Caller classes. acting_resource_type names app / Genie service principals; when it is
+# empty an email identity is a user and anything else (a UUID) is a service principal.
+print(f"▸ Querying system.access.audit vectorSearch caller classes (last {USAGE_DAYS}d) ...")
+vs_cc_raw = _spark_rows(f"""
+    SELECT CAST(event_date AS STRING)                  AS usage_date,
+           COALESCE(CAST(workspace_id AS STRING), '')  AS workspace_id,
+           CASE
+             WHEN identity_metadata.acting_resource_type LIKE '%Genie%' THEN 'Genie'
+             WHEN identity_metadata.acting_resource_type LIKE '%Application%' THEN 'App'
+             WHEN COALESCE(identity_metadata.acting_resource_type, '') <> '' THEN 'Service principal'
+             WHEN user_identity.email LIKE '%@%' THEN 'User'
+             ELSE 'Service principal'
+           END                                         AS caller_class,
+           COUNT(*)                                    AS request_count,
+           SUM(CASE WHEN CAST(response.status_code AS INT) >= 400 THEN 1 ELSE 0 END) AS error_count,
+           SUM(CASE WHEN CAST(response.status_code AS INT) = 429 THEN 1 ELSE 0 END) AS throttled_count,
+           COUNT(DISTINCT user_identity.email)         AS distinct_callers
+    FROM system.access.audit
+    WHERE service_name = 'vectorSearch'
+      AND action_name IN {_VS_DATA_PLANE_ACTIONS}
+      AND event_date >= current_date() - INTERVAL {USAGE_DAYS} DAYS
+    GROUP BY 1, 2, 3
+""", "Vector Search caller classes")
+_n_vs_cc = _write_snapshot(vs_cc_raw, VS_CALLER_CLASS_SCHEMA, VS_CALLER_CLASS_TABLE, lambda r: (
+    _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["caller_class"]),
+    _n(r["request_count"]), _n(r["error_count"]), _n(r["throttled_count"]),
+    _n(r["distinct_callers"]), now,
 ))
 
 # COMMAND ----------
@@ -898,6 +980,8 @@ result = {
     "kb_billing_rows": len(all_billing_rows),
     "vs_index_usage_rows": _n_vs_usage,
     "vs_index_caller_rows": _n_vs_callers,
+    "vs_error_rows": _n_vs_errors,
+    "vs_caller_class_rows": _n_vs_cc,
     "lakebase_health_rows": _n_lb_health,
     "lakebase_wait_event_rows": _n_lb_wait,
     "lakebase_cost_by_project_rows": _n_lb_cost,

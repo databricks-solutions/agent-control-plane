@@ -2720,7 +2720,7 @@ uag_conn.close()
 
 rm_conn = get_lakebase_connection()
 rm_counts = {
-    "vs_index_usage": 0, "vs_index_callers": 0, "lakebase_health": 0,
+    "vs_index_usage": 0, "vs_index_callers": 0, "vs_errors": 0, "vs_caller_class": 0, "lakebase_health": 0,
     "lakebase_wait_events": 0, "lakebase_cost_by_project": 0,
 }
 
@@ -2773,14 +2773,17 @@ _ensure_ddl(rm_conn, [
     "CREATE INDEX IF NOT EXISTS idx_vsui_ws ON vs_index_usage_daily (workspace_id)",
     "CREATE INDEX IF NOT EXISTS idx_vsui_index ON vs_index_usage_daily (index_name)",
     "CREATE INDEX IF NOT EXISTS idx_vsui_date ON vs_index_usage_daily (usage_date DESC)",
+    "ALTER TABLE vs_index_usage_daily ADD COLUMN IF NOT EXISTS throttled_count BIGINT DEFAULT 0",
 ])
 rm_counts["vs_index_usage"] = _mirror_full_refresh(
     rm_conn, "vs_index_usage_daily", VS_USAGE_DELTA,
     """INSERT INTO vs_index_usage_daily
-       (usage_date, workspace_id, index_name, action, request_count, error_count, distinct_callers, last_synced)
+       (usage_date, workspace_id, index_name, action, request_count, error_count, distinct_callers,
+        throttled_count, last_synced)
        VALUES %s""",
     lambda r: (str(r.usage_date), r.workspace_id, r.index_name, r.action,
-               int(r.request_count or 0), int(r.error_count or 0), int(r.distinct_callers or 0), now),
+               int(r.request_count or 0), int(r.error_count or 0), int(r.distinct_callers or 0),
+               int((r.asDict().get("throttled_count")) or 0), now),
     "VS index usage",
 )
 
@@ -2811,6 +2814,62 @@ rm_counts["vs_index_callers"] = _mirror_full_refresh(
                int(r.error_count or 0), r.last_seen, now),
     "VS index caller",
 )
+
+# COMMAND ----------
+
+# Vector Search errors by HTTP status (429 throttling vs real failures).
+VS_ERRORS_DELTA = f"{CATALOG}.{SCHEMA}.vs_errors_daily"
+print(f"▸ Syncing {VS_ERRORS_DELTA} → vs_errors_daily ...")
+_ensure_ddl(rm_conn, [
+    """CREATE TABLE IF NOT EXISTS vs_errors_daily (
+        usage_date    DATE NOT NULL,
+        workspace_id  TEXT NOT NULL,
+        action        TEXT NOT NULL,
+        status_code   INT NOT NULL,
+        error_count   BIGINT DEFAULT 0,
+        last_synced   TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_vse_date ON vs_errors_daily (usage_date DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_vse_ws ON vs_errors_daily (workspace_id)",
+])
+if spark.catalog.tableExists(VS_ERRORS_DELTA):
+    rm_counts["vs_errors"] = _mirror_full_refresh(
+        rm_conn, "vs_errors_daily", VS_ERRORS_DELTA,
+        """INSERT INTO vs_errors_daily (usage_date, workspace_id, action, status_code, error_count, last_synced)
+           VALUES %s""",
+        lambda r: (str(r.usage_date), r.workspace_id, r.action, int(r.status_code or 0),
+                   int(r.error_count or 0), now),
+        "VS error",
+    )
+
+# Who calls Vector Search (User / App / Genie / Service principal) per day.
+VS_CC_DELTA = f"{CATALOG}.{SCHEMA}.vs_caller_class_daily"
+print(f"▸ Syncing {VS_CC_DELTA} → vs_caller_class_daily ...")
+_ensure_ddl(rm_conn, [
+    """CREATE TABLE IF NOT EXISTS vs_caller_class_daily (
+        usage_date       DATE NOT NULL,
+        workspace_id     TEXT NOT NULL,
+        caller_class     TEXT NOT NULL,
+        request_count    BIGINT DEFAULT 0,
+        error_count      BIGINT DEFAULT 0,
+        throttled_count  BIGINT DEFAULT 0,
+        distinct_callers BIGINT DEFAULT 0,
+        last_synced      TIMESTAMP WITH TIME ZONE DEFAULT NOW()
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_vscc_date ON vs_caller_class_daily (usage_date DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_vscc_ws ON vs_caller_class_daily (workspace_id)",
+])
+if spark.catalog.tableExists(VS_CC_DELTA):
+    rm_counts["vs_caller_class"] = _mirror_full_refresh(
+        rm_conn, "vs_caller_class_daily", VS_CC_DELTA,
+        """INSERT INTO vs_caller_class_daily
+           (usage_date, workspace_id, caller_class, request_count, error_count, throttled_count,
+            distinct_callers, last_synced)
+           VALUES %s""",
+        lambda r: (str(r.usage_date), r.workspace_id, r.caller_class, int(r.request_count or 0),
+                   int(r.error_count or 0), int(r.throttled_count or 0), int(r.distinct_callers or 0), now),
+        "VS caller class",
+    )
 
 # COMMAND ----------
 
