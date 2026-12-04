@@ -10,6 +10,7 @@ import {
 } from '@/api/hooks'
 import { BRAND, DB_AXIS_TEXT, DB_GRID } from '@/lib/brand'
 import { bucketLabel, grainAdjective, rollupByGrain, type Grain } from '@/lib/timeRange'
+import { fmtCost, fmtCount } from '@/lib/formatters'
 
 /* Lakebase insight cards: telemetry coverage, billing lifecycle, sessions, errors, top queries. */
 
@@ -20,10 +21,8 @@ const TOOLTIP_STYLE = {
   backgroundColor: 'var(--tooltip-bg, #fff)',
   color: 'var(--tooltip-text, #1B3139)',
 }
-const fmtNum = (v: number) =>
-  v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}K` : String(Math.round(v))
-const fmtUsd = (v: number) =>
-  v >= 1e6 ? `$${(v / 1e6).toFixed(2)}M` : v >= 1e3 ? `$${(v / 1e3).toFixed(1)}k` : `$${v.toFixed(2)}`
+const fmtNum = fmtCount
+const fmtUsd = fmtCost
 const fmtMs = (ms: number) =>
   ms >= 3_600_000 ? `${(ms / 3_600_000).toFixed(1)} h` : ms >= 60_000 ? `${(ms / 60_000).toFixed(1)} min`
     : ms >= 1000 ? `${(ms / 1000).toFixed(1)} s` : `${ms.toFixed(ms < 10 ? 2 : 0)} ms`

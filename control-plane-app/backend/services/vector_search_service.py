@@ -827,13 +827,18 @@ def get_lakebase_cost_summary(days: int = 30, allowed_workspace_ids: Optional[Li
 
 
 def get_lakebase_cost_trend(days: int = 30, allowed_workspace_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
-    """Daily Lakebase cost trend (from cache)."""
+    """Daily Lakebase cost trend (from cache), with the split by what it pays for:
+    database compute, storage, and synced-table pipelines (the JOBS_SERVERLESS SKU,
+    billed per dlt_pipeline_id when Delta tables are synced into Lakebase)."""
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
         return []
     ws = _kb_ws_clause(allowed_workspace_ids)
     return execute_query(
         f"""SELECT CAST(usage_date AS TEXT) AS usage_date,
-                  SUM(total_dbus) AS total_dbus, SUM(total_cost_usd) AS total_cost_usd
+                  SUM(total_dbus) AS total_dbus, SUM(total_cost_usd) AS total_cost_usd,
+                  SUM(CASE WHEN workload_type = 'storage' THEN total_cost_usd ELSE 0 END) AS storage_cost,
+                  SUM(CASE WHEN workload_type = 'jobs' THEN total_cost_usd ELSE 0 END) AS synced_cost,
+                  SUM(CASE WHEN workload_type NOT IN ('storage', 'jobs') THEN total_cost_usd ELSE 0 END) AS compute_cost
            FROM kb_billing_daily WHERE product IN ('LAKEBASE', 'DATABASE')
              AND usage_date BETWEEN %(lo)s AND %(hi)s {ws}
            GROUP BY usage_date ORDER BY usage_date""",
@@ -857,7 +862,7 @@ def get_lakebase_cost_by_workspace(days: int = 30, allowed_workspace_ids: Option
 
 
 def get_lakebase_cost_by_type(days: int = 30, allowed_workspace_ids: Optional[List[str]] = None) -> List[Dict[str, Any]]:
-    """Lakebase cost split: compute vs storage (from cache)."""
+    """Lakebase cost split by workload_type: compute, storage, jobs (synced-table pipelines)."""
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
         return []
     ws = _kb_ws_clause(allowed_workspace_ids)
@@ -881,7 +886,7 @@ def get_combined_overview(days: int = 30, allowed_workspace_ids: Optional[List[s
 
 
 def get_combined_top_workspaces(
-    days: int = 30, limit: int = 200, allowed_workspace_ids: Optional[List[str]] = None,
+    days: int = 30, limit: int = 20000, allowed_workspace_ids: Optional[List[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Top workspaces by combined VS + Lakebase spend."""
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
@@ -1188,10 +1193,6 @@ def get_lakebase_cost_by_project(days: int = 30, allowed_workspace_ids: Optional
 
 
 # ── Retrieval insights: reliability, spend vs usage, caller mix ─────────────
-# Agent Bricks endpoints: Knowledge Assistant (ka-*) and multi-agent supervisor (mas-*).
-_AB_ENDPOINT_SQL = "(endpoint_name LIKE 'ka-%%' OR endpoint_name LIKE 'mas-%%')"
-
-
 def get_vs_reliability(days: int = 30, allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
     """Throttling (HTTP 429 — endpoint at capacity) kept apart from real failures:
     a daily series, the most-throttled workspaces and errors by status code."""
@@ -1260,7 +1261,7 @@ def get_vs_reliability(days: int = 30, allowed_workspace_ids: Optional[List[str]
 def get_vs_spend_vs_usage(days: int = 30, allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
     """Vector Search spend next to query volume.
 
-    * daily cost (and the Agent Bricks part of it) with daily queries;
+    * daily cost with daily queries;
     * cost per 1k queries: serving spend of the workspaces that appear in the audit log
       divided by their queries (the rest have no query data to divide by);
     * "spend without traffic": serving cost on days an audited workspace logged no
@@ -1273,8 +1274,7 @@ def get_vs_spend_vs_usage(days: int = 30, allowed_workspace_ids: Optional[List[s
     ws_b = _ws_pred(allowed_workspace_ids)
     cost = _safe_query(
         f"""SELECT CAST(usage_date AS TEXT) AS usage_date,
-                   SUM(total_cost_usd) AS cost,
-                   SUM(CASE WHEN {_AB_ENDPOINT_SQL} THEN total_cost_usd ELSE 0 END) AS ab_cost
+                   SUM(total_cost_usd) AS cost
             FROM kb_billing_daily
             {_where(["product = 'VECTOR_SEARCH'", "usage_date BETWEEN %(lo)s AND %(hi)s", ws_b])}
             GROUP BY usage_date ORDER BY usage_date""",
@@ -1330,7 +1330,6 @@ def get_vs_spend_vs_usage(days: int = 30, allowed_workspace_ids: Optional[List[s
     daily = [{
         "usage_date": r["usage_date"],
         "cost": round(_as_float(r.get("cost")), 2),
-        "ab_cost": round(_as_float(r.get("ab_cost")), 2),
         "queries": q_by_day.get(r["usage_date"], 0),
     } for r in cost]
     covered = [d for d in daily if d["usage_date"] in q_by_day]
@@ -1339,13 +1338,10 @@ def get_vs_spend_vs_usage(days: int = 30, allowed_workspace_ids: Optional[List[s
     audited_cost = _as_float(i.get("audited_cost"))
     audited_queries = _as_int((audited_q[0] if audited_q else {}).get("queries"))
     total_cost = sum(d["cost"] for d in daily)
-    ab_cost = sum(d["ab_cost"] for d in daily)
     return {
         "daily": daily,
         "totals": {
             "cost": round(total_cost, 2),
-            "ab_cost": round(ab_cost, 2),
-            "ab_share": (ab_cost / total_cost) if total_cost else 0.0,
             "queries": cov_queries,
             "usage_days": len(covered),
             "usage_from": covered[0]["usage_date"] if covered else None,

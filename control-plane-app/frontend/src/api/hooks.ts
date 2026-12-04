@@ -2158,16 +2158,16 @@ export function useVsReliability(days: VsRange = 30, workspaceIds: string[] = []
 }
 
 export interface VsSpendVsUsage {
-  daily: Array<{ usage_date: string; cost: number; ab_cost: number; queries: number }>
+  daily: Array<{ usage_date: string; cost: number; queries: number }>
   totals: {
-    cost?: number; ab_cost?: number; ab_share?: number; queries?: number; usage_days?: number
+    cost?: number; queries?: number; usage_days?: number
     usage_from?: string | null; cost_per_1k_queries?: number | null
     idle_cost?: number; idle_workspaces?: number; serving_cost?: number
     audited_cost?: number; audited_workspaces?: number; unaudited_cost?: number; unaudited_workspaces?: number
   }
 }
 
-/** Vector Search spend next to query volume, Agent Bricks share and spend without traffic. */
+/** Vector Search spend next to query volume, cost per 1k queries and spend without traffic. */
 export function useVsSpendVsUsage(days: VsRange = 30, workspaceIds: string[] = []) {
   return useQuery({
     queryKey: ['vector-search', 'spend-vs-usage', days, workspaceIds.join(',')],

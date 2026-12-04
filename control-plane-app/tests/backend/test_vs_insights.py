@@ -38,24 +38,20 @@ def test_spend_vs_usage_judges_only_audited_workspaces():
                                   "serving_cost": 100.0}]),
         ("COALESCE(SUM(request_count), 0) AS queries", [{"queries": 1600}]),
         ("kb_billing_daily", [
-            {"usage_date": "2026-10-01", "cost": 500.0, "ab_cost": 300.0},   # before audit coverage
-            {"usage_date": "2026-11-01", "cost": 100.0, "ab_cost": 50.0},
+            {"usage_date": "2026-10-01", "cost": 500.0},   # before audit coverage
+            {"usage_date": "2026-11-01", "cost": 100.0},
         ]),
         ("vs_index_usage_daily", [{"usage_date": "2026-11-01", "queries": 2000}]),
     ]
     with patch.object(v, "execute_query", _fake(rows)):
         out = v.get_vs_spend_vs_usage(90)
     t = out["totals"]
-    assert t["cost"] == 600.0 and abs(t["ab_share"] - 350 / 600) < 1e-9
+    assert t["cost"] == 600.0 and "ab_share" not in t
     assert t["cost_per_1k_queries"] == 50.0          # audited $80 / 1600 audited queries * 1000
     assert (t["unaudited_cost"], t["unaudited_workspaces"]) == (20.0, 5)
     assert t["usage_days"] == 1 and t["usage_from"] == "2026-11-01"
     assert t["idle_cost"] == 40.0 and t["idle_workspaces"] == 2
     assert [d["queries"] for d in out["daily"]] == [0, 2000]
-
-
-def test_agent_bricks_filter_escapes_percent_for_psycopg():
-    assert "'ka-%%'" in v._AB_ENDPOINT_SQL and "'mas-%%'" in v._AB_ENDPOINT_SQL
 
 
 def test_empty_scope_returns_empty_without_querying():
