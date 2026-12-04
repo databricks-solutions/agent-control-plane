@@ -1088,7 +1088,7 @@ def get_user_spend_detail(
 
 # ── Migration Helper (legacy serving endpoints → Unity Gateway) ──────────────
 
-_MIGRATION_TOP_CALLERS = 50
+_MIGRATION_TOP_CALLERS = 1000
 
 # What it takes to move an endpoint's callers onto Unity Gateway.
 MIGRATION_STATUS = {

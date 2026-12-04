@@ -60,6 +60,8 @@ export function MigrationHelper() {
   const [pageSize, setPageSize] = useState(15)
   const { sort, toggle } = useSort<string>('request_count', 'desc')
   const callerSort = useSort<string>('requests', 'desc')
+  const [callerPage, setCallerPage] = useState(0)
+  const [callerPageSize, setCallerPageSize] = useState(15)
 
   const plan = data?.plan ?? []
   const rows = useMemo(() => sortRows(plan.filter((p) => !status || p.status === status), sort,
@@ -230,7 +232,7 @@ export function MigrationHelper() {
         <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0">
           <div>
             <CardTitle className="text-sm">Callers to Contact</CardTitle>
-            <p className="text-[11px] text-gray-400 dark:text-gray-500">People and service principals still calling legacy endpoints, biggest first (top 50).</p>
+            <p className="text-[11px] text-gray-400 dark:text-gray-500">People and service principals still calling legacy endpoints (top {callers.length.toLocaleString()} by requests).</p>
           </div>
           {emails.length > 0 && <CopyButton text={emails.join(', ')} label={`Copy ${emails.length} emails`} />}
         </CardHeader>
@@ -247,7 +249,7 @@ export function MigrationHelper() {
                 </tr>
               </thead>
               <tbody>
-                {callers.slice(0, 50).map((c) => (
+                {callers.slice(callerPage * callerPageSize, (callerPage + 1) * callerPageSize).map((c) => (
                   <tr key={c.requester} className="border-b border-gray-100 dark:border-gray-700/50">
                     <td className="py-1.5 px-2 truncate max-w-[300px]" title={c.requester}>{c.requester}</td>
                     <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(c.requests)}</td>
@@ -259,6 +261,8 @@ export function MigrationHelper() {
               </tbody>
             </table>
           </div>
+          <TablePagination page={callerPage} totalItems={callers.length} pageSize={callerPageSize}
+                           onPageChange={setCallerPage} onPageSizeChange={setCallerPageSize} />
         </CardContent>
       </Card>
     </div>
