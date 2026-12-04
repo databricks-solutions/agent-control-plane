@@ -41,6 +41,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from pyspark.sql import functions as F
 from pyspark.sql import SparkSession
 from pyspark.sql.types import (
     StructType, StructField, StringType, LongType, TimestampType, DoubleType,
@@ -774,8 +775,47 @@ print(f"✅ Wrote {len(audit_summary_rows)} summary + {len(audit_recent_rows)} r
 
 # COMMAND ----------
 
+# MAGIC %md
+# MAGIC ## Genie usage per space per day (audit) — Observability › Tool & Asset Usage
+
+# COMMAND ----------
+
+GENIE_USAGE_TABLE = f"{CATALOG}.{SCHEMA}.genie_usage_daily"
+GENIE_USAGE_DAYS = 30
+genie_rows = 0
+try:
+    spark.sql(f"""
+        SELECT CAST(event_date AS STRING)                                AS usage_date,
+               COALESCE(CAST(workspace_id AS STRING), '')                AS workspace_id,
+               request_params['space_id']                                AS space_id,
+               COUNT(*)                                                  AS messages,
+               COUNT(DISTINCT request_params['conversation_id'])         AS follow_up_conversations,
+               SUM(CASE WHEN action_name = 'genieStartConversationMessage' THEN 1 ELSE 0 END) AS new_conversations,
+               COUNT(DISTINCT user_identity.email)                       AS users,
+               SUM(CASE WHEN response.status_code >= 400 THEN 1 ELSE 0 END) AS errors
+        FROM system.access.audit
+        WHERE event_date >= current_date() - INTERVAL {GENIE_USAGE_DAYS} DAYS
+          AND service_name IN ('aibiGenie', 'genieChat')
+          AND action_name IN ('genieStartConversationMessage', 'genieCreateConversationMessage',
+                              'createConversationMessage')
+          AND request_params['space_id'] IS NOT NULL
+        GROUP BY 1, 2, 3
+    """).withColumn("discovered_at", F.lit(NOW)) \
+        .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(GENIE_USAGE_TABLE)
+    genie_rows = spark.table(GENIE_USAGE_TABLE).count()
+    print(f"✅ Wrote {genie_rows} rows to {GENIE_USAGE_TABLE}")
+except Exception as exc:
+    print(f"  ⚠️  Genie usage unavailable (previous snapshot kept): {str(exc)[:200]}")
+    if not spark.catalog.tableExists(GENIE_USAGE_TABLE):
+        spark.createDataFrame([], "usage_date STRING, workspace_id STRING, space_id STRING, messages BIGINT, "
+                              "follow_up_conversations BIGINT, new_conversations BIGINT, users BIGINT, errors BIGINT, "
+                              "discovered_at TIMESTAMP").write.mode("overwrite").saveAsTable(GENIE_USAGE_TABLE)
+
+# COMMAND ----------
+
 result = {
     "status": "success",
+    "genie_usage_rows": genie_rows,
     "otel_tables_found": len(otel_tables),
     "trace_log_tables_found": len(trace_log_tables),
     "tool_usage_rows": len(tool_usage_rows),

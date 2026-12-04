@@ -36,3 +36,23 @@ def test_route_uses_live_read_for_one_experiment(app_client):
     with patch("backend.services.mlflow_service.get_experiment_runs", return_value=[{"run_id": "r1"}]) as fn:
         r = app_client.get("/api/v1/mlflow/runs", params={"experiment_ids": "42", "workspace_id": "all"})
     assert r.status_code == 200 and r.json() == [{"run_id": "r1"}] and fn.call_args.args[0] == "42"
+
+
+def test_traces_summary_counts_and_scope():
+    from backend.services import mlflow_service as m
+    calls = []
+    def fake(sql, params=None):
+        calls.append((" ".join(sql.split()), params))
+        if "COUNT(*) AS total" in sql:
+            return [{"total": 41078, "ok": 40000, "errors": 78, "avg_duration_ms": 1234.56}]
+        return [{"data_source": "uc_otel", "n": 41078}]
+    with patch(f"{SVC}.execute_query", fake):
+        out = m.get_traces_summary(None, 30, allowed_workspace_ids=["1"])
+    assert out == {"total": 41078, "ok": 40000, "errors": 78, "avg_duration_ms": 1234.6, "by_source": {"uc_otel": 41078}}
+    assert all("workspace_id = ANY(%s)" in c[0] and c[1][0] == ["1"] for c in calls)
+
+
+def test_traces_summary_route(app_client):
+    with patch("backend.services.mlflow_service.get_traces_summary", return_value={"total": 1}) as fn:
+        r = app_client.get("/api/v1/mlflow/traces-summary", params={"workspace_id": "all", "window_days": 7})
+    assert r.status_code == 200 and fn.call_args.args[1] == 7

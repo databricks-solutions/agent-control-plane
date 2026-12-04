@@ -2534,6 +2534,14 @@ _PARITY = [
         judge_models TEXT, checked_requests BIGINT DEFAULT 0, {_TS},
         PRIMARY KEY (usage_date, workspace_id, service_name))""",
      ["usage_date", "workspace_id", "service_name", "judge_models", "checked_requests", "discovered_at"]),
+    # Genie messages per space per day (30d, audit) — Observability › Tool & Asset Usage.
+    ("genie_usage_daily", f"""CREATE TABLE IF NOT EXISTS genie_usage_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', space_id TEXT NOT NULL,
+        messages BIGINT DEFAULT 0, follow_up_conversations BIGINT DEFAULT 0, new_conversations BIGINT DEFAULT 0,
+        users BIGINT DEFAULT 0, errors BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, space_id))""",
+     ["usage_date", "workspace_id", "space_id", "messages", "follow_up_conversations", "new_conversations",
+      "users", "errors", "discovered_at"]),
     # Spend per user, 30d (Governance › By Gateway Service).
     ("uag_user_spend", f"""CREATE TABLE IF NOT EXISTS uag_user_spend (
         requester TEXT NOT NULL, workspace_id TEXT NOT NULL, requests BIGINT DEFAULT 0, mcp_requests BIGINT DEFAULT 0,

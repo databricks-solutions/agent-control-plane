@@ -193,6 +193,34 @@ async def list_traces(
         raise HTTPException(status_code=502, detail=f"MLflow API error: {e}")
 
 
+@router.get("/tool-usage")
+async def tool_usage(
+    start_date: Optional[str] = Query(None), end_date: Optional[str] = Query(None),
+    grain: str = Query("day", pattern="^(day|week|month)$"),
+    workspace_ids: Optional[str] = Query(None),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Tool & asset usage: MCP tool calls (Unity Gateway), Vector Search index queries
+    and Genie conversations per period, plus span-level tool calls from traces."""
+    from backend.services.tool_usage_service import get_tool_usage_overview
+    ids = [w for w in (workspace_ids or "").split(",") if w]
+    return get_tool_usage_overview(start_date, end_date, grain, ids, allowed_workspace_ids=resolve_scope(user, None))
+
+
+@router.get("/traces-summary")
+async def traces_summary(
+    workspace_id: Optional[str] = Query(None),
+    workspace_ids: Optional[str] = Query(None),
+    window_days: Optional[int] = Query(None, ge=1, le=365),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Exact trace totals (count, OK, errors, average duration) for the same scope and
+    window as /traces — that list returns only the newest rows."""
+    ids = [w for w in (workspace_ids.split(",") if workspace_ids else []) if w]
+    ws = None if (workspace_id == "all" or not workspace_id) else workspace_id
+    return mlflow_service.get_traces_summary(ids or ws, window_days, allowed_workspace_ids=resolve_scope(user, None))
+
+
 @router.get("/traces/{request_id:path}")
 async def get_trace_detail(
     request_id: str,

@@ -134,6 +134,7 @@ EXPECTED = [
     "uag_usage_dims_daily",          # status codes / MCP methods / routing outcomes per day (30d)
     "uag_mcp_tool_usage_daily",      # MCP tool calls per day × workspace × service × tool (30d)
     "uag_guardrail_usage_daily",     # guardrail-checked requests per day × service (30d)
+    "genie_usage_daily",             # Genie messages per space per day (30d, audit)
     "uag_user_spend",                # est. spend, cache hit, active days, long-context per user (30d)
     "uag_user_mix",                  # per-user model / service mix (30d)
     "billing_cache_meta",

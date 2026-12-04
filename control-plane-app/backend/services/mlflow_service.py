@@ -1573,6 +1573,48 @@ def get_cached_traces(
     )
 
 
+def get_traces_summary(
+    workspace_id: "Optional[str | List[str]]" = None,
+    window_days: Optional[int] = None,
+    allowed_workspace_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """Exact totals for the traces list's scope and window — the list itself returns only
+    the newest rows, so KPIs computed from it undercount. Same filters as
+    get_cached_traces."""
+    empty = {"total": 0, "ok": 0, "errors": 0, "avg_duration_ms": None, "by_source": {}}
+    try:
+        ws_ids = resolve_ws_ids(workspace_id, allowed_workspace_ids)
+    except NoAccess:
+        return empty
+    import time as _time
+    where, params = [], []
+    if ws_ids is not None:
+        where.append("workspace_id = ANY(%s)")
+        params.append(ws_ids)
+    if window_days:
+        where.append("request_time ~ '^[0-9]+$' AND CAST(request_time AS BIGINT) >= %s")
+        params.append(int((_time.time() - window_days * 86400) * 1000))
+    where_sql = (" WHERE " + " AND ".join(where)) if where else ""
+    try:
+        rows = execute_query(
+            f"""SELECT COUNT(*) AS total,
+                       SUM(CASE WHEN UPPER(state) = 'OK' THEN 1 ELSE 0 END) AS ok,
+                       SUM(CASE WHEN UPPER(state) IN ('ERROR', 'FAILED') THEN 1 ELSE 0 END) AS errors,
+                       AVG(NULLIF(execution_duration, 0)) AS avg_duration_ms
+                FROM observability_traces{where_sql}""", tuple(params))
+        src = execute_query(
+            f"SELECT COALESCE(data_source, '') AS data_source, COUNT(*) AS n FROM observability_traces{where_sql} "
+            "GROUP BY 1", tuple(params))
+    except Exception as exc:
+        logger.warning("trace summary unavailable: %s", exc)
+        return empty
+    r = rows[0] if rows else {}
+    avg = r.get("avg_duration_ms")
+    return {"total": int(r.get("total") or 0), "ok": int(r.get("ok") or 0), "errors": int(r.get("errors") or 0),
+            "avg_duration_ms": round(float(avg), 1) if avg is not None else None,
+            "by_source": {x["data_source"]: int(x["n"] or 0) for x in src}}
+
+
 def get_cached_models(
     limit: int = 1000,
     allowed_workspace_ids: Optional[List[str]] = None,

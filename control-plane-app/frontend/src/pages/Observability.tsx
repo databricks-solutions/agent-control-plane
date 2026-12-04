@@ -3,6 +3,7 @@ import { useQueryClient, useIsFetching } from '@tanstack/react-query'
 import {
   useAppConfig,
   useMlflowTraces,
+  useMlflowTracesSummary,
   useMlflowTraceDetail,
   useMlflowExperiments,
   useMlflowRuns,
@@ -11,9 +12,9 @@ import {
   useMlflowObservabilityWorkspaces,
   useWorkspaceHosts,
   useWorkspaceDirectory,
-  useAgentToolUsage,
   useAiAudit,
 } from '@/api/hooks'
+import { ToolUsageOverview } from '@/components/ToolUsageOverview'
 import { usePersistedWorkspaceFilter } from '@/lib/usePersistedWorkspaceFilter'
 import { RefreshButton } from '@/components/RefreshButton'
 import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
@@ -49,7 +50,6 @@ import {
   Zap,
   Hash,
   Timer,
-  DollarSign,
   Layers,
   User,
   FileText,
@@ -267,7 +267,7 @@ export default function ObservabilityPage() {
       {activeTab === 'traces' && <TracesPanel workspaceUrl={workspaceUrl} workspaceId={wsParam} workspaceHosts={workspaceHosts} />}
       {activeTab === 'experiments' && <ExperimentsPanel workspaceUrl={workspaceUrl} workspaceId={wsParam} workspaceHosts={workspaceHosts} />}
       {activeTab === 'runs' && <RunsPanel workspaceUrl={workspaceUrl} workspaceId={wsParam} workspaceHosts={workspaceHosts} />}
-      {activeTab === 'tool-usage' && <ToolUsagePanel />}
+      {activeTab === 'tool-usage' && <ToolUsageOverview workspaceId={wsParam} />}
       {activeTab === 'ai-audit' && <AiAuditPanel />}
       {activeTab === 'models' && <ModelsPanel workspaceUrl={workspaceUrl} workspaceId={wsParam} workspaceHosts={workspaceHosts} />}
     </div>
@@ -278,88 +278,6 @@ export default function ObservabilityPage() {
    TOOL / RETRIEVER spans rolled up per experiment (from agent_tool_usage):
    which UC functions and vector indexes an agent's traces touch. Grain is
    experiment — the app has no experiment→discovered-agent mapping yet. */
-function ToolUsagePanel() {
-  const { data, isLoading } = useAgentToolUsage()
-  const sort = useSort('call_count', 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(15)
-  const rows = data?.rows || []
-  const sorted = useMemo(() => sortRows(rows, sort.sort, (r: any, k) => {
-    if (k === 'call_count' || k === 'trace_count') return Number(r[k] || 0)
-    return (r[k] || '').toString().toLowerCase()
-  }), [rows, sort.sort])
-  const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize))
-  const safePage = Math.min(page, totalPages - 1)
-  const paged = sorted.slice(safePage * pageSize, (safePage + 1) * pageSize)
-
-  if (isLoading) return <div className="flex items-center justify-center h-32 text-gray-400 dark:text-gray-500">Loading…</div>
-  if (rows.length === 0) {
-    return (
-      <Card><CardContent className="py-12 text-center text-gray-400 dark:text-gray-500">
-        No tool/asset usage yet — agents need MLflow tracing enabled (TOOL/RETRIEVER spans) and the discovery workflow must have synced their traces.
-        Currently sourced from Databricks-native <code>trace_logs</code> tables; OpenTelemetry-shaped traces (<code>*_otel_spans</code>) aren't covered yet.
-      </CardContent></Card>
-    )
-  }
-  const t = data!.totals
-  return (
-    <div className="space-y-4">
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <KpiCard title="Experiments" value={t.experiments ?? 0} format="number" />
-        <KpiCard title="Tools (UC functions)" value={t.tools ?? 0} format="number" />
-        <KpiCard title="Retrieved Assets" value={t.retrievers ?? 0} format="number" />
-        <KpiCard title="Total Calls" value={t.calls ?? 0} format="number" />
-      </div>
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Tool & Asset Usage</CardTitle>
-          <p className="text-[11px] text-gray-400 dark:text-gray-500">
-            UC functions (TOOL) and vector indexes (RETRIEVER) touched by agent traces.
-            Grain is <strong>experiment</strong>, not per-agent — traces live under MLflow experiments.
-            RETRIEVER assets are the span name (usually the index; some frameworks name the component instead).
-          </p>
-        </CardHeader>
-        <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="text-left text-gray-500 dark:text-gray-400 border-b border-gray-100 dark:border-gray-700">
-                  <SortableHeader label="Asset" sortKey="asset" current={sort.sort} onToggle={sort.toggle} />
-                  <SortableHeader label="Type" sortKey="span_type" current={sort.sort} onToggle={sort.toggle} />
-                  <SortableHeader label="Experiment" sortKey="experiment_name" current={sort.sort} onToggle={sort.toggle} />
-                  <SortableHeader label="Calls" sortKey="call_count" current={sort.sort} onToggle={sort.toggle} align="right" />
-                  <SortableHeader label="Traces" sortKey="trace_count" current={sort.sort} onToggle={sort.toggle} align="right" />
-                  <SortableHeader label="Last Seen" sortKey="last_seen" current={sort.sort} onToggle={sort.toggle} align="right" />
-                </tr>
-              </thead>
-              <tbody>
-                {paged.map((r: any, i: number) => (
-                  <tr key={`${r.experiment_id}-${r.asset}-${r.span_type}-${i}`} className="border-b border-gray-50 dark:border-gray-800 last:border-0">
-                    <td className="py-1.5 font-mono text-xs truncate max-w-[320px]" title={r.asset}>{r.asset}</td>
-                    <td className="py-1.5">
-                      <Badge variant={r.span_type === 'RETRIEVER' ? 'info' : 'default'} className="text-xs">
-                        {r.span_type === 'RETRIEVER' ? 'Retriever' : 'Tool'}
-                      </Badge>
-                    </td>
-                    <td className="py-1.5 text-gray-600 dark:text-gray-400 truncate max-w-[220px]" title={r.experiment_name || r.experiment_id}>{r.experiment_name || r.experiment_id || '—'}</td>
-                    <td className="py-1.5 text-right tabular-nums">{r.call_count.toLocaleString()}</td>
-                    <td className="py-1.5 text-right tabular-nums">{r.trace_count.toLocaleString()}</td>
-                    <td className="py-1.5 text-right text-xs text-gray-500 dark:text-gray-400 tabular-nums">{r.last_seen ? r.last_seen.slice(0, 10) : '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <TablePagination page={safePage} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-        </CardContent>
-      </Card>
-    </div>
-  )
-}
-
-/* ── AI Audit Panel (#8) ─────────────────────────────────────────
-   Governed AI activity from system.access.audit (AI services only): a
-   per-(service, action) summary rollup + a recent-event feed. Account-wide. */
 function AiAuditPanel() {
   const { data, isLoading } = useAiAudit()
   const sort = useSort('event_count', 'desc')
@@ -479,6 +397,7 @@ type TraceWindow = (typeof TRACE_WINDOW_OPTIONS)[number]
 function TracesPanel({ workspaceUrl, workspaceId, workspaceHosts }: { workspaceUrl: string; workspaceId?: string; workspaceHosts?: Record<string,string> }) {
   const [windowDays, setWindowDays] = useState<TraceWindow>(30)
   const { data: traces, isLoading } = useMlflowTraces(workspaceId, windowDays)
+  const { data: summary } = useMlflowTracesSummary(workspaceId, windowDays)
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null)
   const [selectedTraceWs, setSelectedTraceWs] = useState<string | undefined>(undefined)
   const [tracePage, setTracePage] = useState(0)
@@ -517,16 +436,27 @@ function TracesPanel({ workspaceUrl, workspaceId, workspaceHosts }: { workspaceU
     <div className="space-y-4">
       {/* KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
-        <KpiCard title="Total Traces" value={traceList.length} format="number" />
-        <KpiCard title="Successful" value={okCount} format="number" />
-        <KpiCard title="Errors" value={errCount} format="number" />
-        <KpiCard title="Avg Duration" value={avgDur} format="duration" />
+        <KpiCard title="Total Traces" value={summary?.total ?? traceList.length} format="number" />
+        <KpiCard title="Successful" value={summary?.ok ?? okCount} format="number" />
+        <KpiCard title="Errors" value={summary?.errors ?? errCount} format="number" />
+        <KpiCard title="Avg Duration" value={summary?.avg_duration_ms ?? avgDur} format="duration" />
       </div>
 
       {/* Trace table */}
       <Card>
         <CardHeader className="pb-3 flex flex-row items-center justify-between gap-3">
-          <CardTitle className="text-base">Agent Traces</CardTitle>
+          <div>
+            <CardTitle className="text-base">Agent Traces</CardTitle>
+            {summary && summary.total > traceList.length && (
+              <p className="text-[11px] text-gray-400 dark:text-gray-500 mt-0.5">
+                Showing the newest {traceList.length.toLocaleString()} of {summary.total.toLocaleString()} traces; the totals above count all of them.
+              </p>
+            )}
+            <p className="text-[11px] text-gray-400 dark:text-gray-500 mt-0.5">
+              Traces stored in Unity Catalog are collected up to the newest 1,000 per source table each run
+              (<code>max_traces_per_table</code> in the discovery job).
+            </p>
+          </div>
           <div className="inline-flex items-center gap-1 text-xs">
             <span className="text-gray-500 dark:text-gray-400 mr-1">Window:</span>
             {TRACE_WINDOW_OPTIONS.map((d) => (

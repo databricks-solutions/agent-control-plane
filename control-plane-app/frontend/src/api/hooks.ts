@@ -215,6 +215,21 @@ export function useMlflowRuns(experimentIds?: string, workspaceId?: string | nul
   })
 }
 
+export interface TracesSummary { total: number; ok: number; errors: number; avg_duration_ms: number | null; by_source: Record<string, number> }
+
+/** Exact trace totals for the same scope / window as useMlflowTraces (which returns only the newest rows). */
+export function useMlflowTracesSummary(workspaceId?: string | null, windowDays?: number | null) {
+  return useQuery({
+    queryKey: ['mlflow', 'traces-summary', workspaceId, windowDays],
+    queryFn: async () => {
+      const params: Record<string, string | number> =
+        workspaceId && workspaceId !== 'all' ? { workspace_ids: workspaceId } : { workspace_id: 'all' }
+      if (windowDays) params.window_days = windowDays
+      return (await apiClient.get('/mlflow/traces-summary', { params })).data as TracesSummary
+    },
+  })
+}
+
 export function useMlflowTraces(workspaceId?: string | null, windowDays?: number | null) {
   return useQuery({
     queryKey: ['mlflow', 'traces', workspaceId, windowDays],
@@ -2572,5 +2587,28 @@ export function useWorkspaceProductTrend(range: RangeParams, workspaceIds: strin
     queryKey: ['workspaces', 'product-trend', params],
     placeholderData: (prev) => prev,
     queryFn: async () => (await apiClient.get('/workspaces/product-trend', { params })).data as ProductTrend,
+  })
+}
+
+export interface ToolUsageOverview {
+  window: WindowInfo; scoped: boolean
+  kpis: { mcp_calls: number; mcp_errors: number; mcp_tools: number; mcp_services: number; index_queries: number
+          index_errors: number; indexes: number; genie_messages: number; genie_errors: number; genie_spaces: number }
+  trend: Array<{ period: string; mcp_calls: number; index_queries: number; genie_messages: number }>
+  mcp_tools: Array<{ service_name: string; tool_name: string | null; server_type: string | null; calls: number; errors: number
+                     avg_latency_ms: number | null; peak_daily_users: number; workspaces: number }>
+  indexes: Array<{ index_name: string; queries: number; errors: number; peak_daily_callers: number; workspaces: number }>
+  genie_spaces: Array<{ space_id: string; name: string | null; messages: number; new_conversations: number; errors: number
+                        peak_daily_users: number; workspace_id: string | null }>
+  traced_tools: Array<Record<string, any>>
+}
+
+/** MCP tool calls, Vector Search index queries and Genie messages per period (30 days kept). */
+export function useToolUsageOverview(range: RangeParams, workspaceIds: string[]) {
+  const params = rangeParams(range, workspaceIds)
+  return useQuery({
+    queryKey: ['mlflow', 'tool-usage', params],
+    placeholderData: (prev) => prev,
+    queryFn: async () => (await apiClient.get('/mlflow/tool-usage', { params })).data as ToolUsageOverview,
   })
 }
