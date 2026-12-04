@@ -236,25 +236,36 @@ def get_usage_explorer(
     return out
 
 
-def get_daily_activity(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+def get_daily_activity(allowed_workspace_ids: Optional[List[str]] = None,
+                       start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
     """Daily active / MCP / coding-agent users (distinct counts; account-wide)."""
     if allowed_workspace_ids is not None:
         return {"restricted": True, "days": []}
+    from backend.utils.time_window import resolve_window
+    w = resolve_window(start_date, end_date, 30, max_days=30)
     rows = _q("""SELECT usage_date, active_users, mcp_requests, mcp_users, coding_sessions, coding_users
-                 FROM uag_daily_activity ORDER BY usage_date""", {}, "daily activity")
+                 FROM uag_daily_activity WHERE usage_date BETWEEN %(lo)s AND %(hi)s
+                 ORDER BY usage_date""", {"lo": w.start, "hi": w.end}, "daily activity")
     return {"restricted": False, "days": [{**r, "usage_date": str(r["usage_date"])} for r in rows]}
 
 
 # ── Coding agents ────────────────────────────────────────────────────────────
 
-def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None,
+                        start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
     """Coding-agent sessions (session_metadata): daily trend, harness × surface mix,
-    and the top sessions by estimated spend."""
+    and the top sessions by estimated spend, within [start_date, end_date] (the
+    cache holds the last 30 days)."""
     if allowed_workspace_ids is not None:
         return {"restricted": True, "totals": {}, "trend": [], "by_harness": [], "top_sessions": []}
+    from backend.utils.time_window import resolve_window
+    w = resolve_window(start_date, end_date, 30, max_days=30)
+    # first_seen / last_seen are ISO text: compare their date prefix (empty never fails)
+    win = {"lo": w.start, "hi": w.end, "lo_s": str(w.start), "hi_s": str(w.end)}
     daily = _q("""SELECT usage_date, coding_agent, surface, sessions, users, subagents, requests,
                          input_tokens, output_tokens, reasoning_tokens, est_cost_usd
-                  FROM uag_coding_sessions_daily""", {}, "coding sessions daily")
+                  FROM uag_coding_sessions_daily
+                  WHERE usage_date BETWEEN %(lo)s AND %(hi)s""", win, "coding sessions daily")
     trend: Dict[str, Dict[str, Any]] = {}
     harness: Dict[tuple, Dict[str, Any]] = {}
     for r in daily:
@@ -277,8 +288,11 @@ def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None) -> Di
     top = _q("""SELECT session_id, requester, coding_agent, surface, agent_version, reasoning_effort, models,
                        first_seen, last_seen, requests, subagents, input_tokens, output_tokens,
                        reasoning_tokens, est_cost_usd
-                FROM uag_coding_sessions_top ORDER BY est_cost_usd DESC, requests DESC LIMIT 200""",
-             {}, "top coding sessions")
+                FROM uag_coding_sessions_top
+                WHERE LEFT(COALESCE(last_seen, ''), 10) >= %(lo_s)s
+                  AND LEFT(COALESCE(first_seen, ''), 10) <= %(hi_s)s
+                ORDER BY est_cost_usd DESC, requests DESC LIMIT 200""",
+             win, "top coding sessions")
     by_harness = sorted(harness.values(), key=lambda h: -h["requests"])
     for h in by_harness:
         h["est_cost_usd"] = round(h["est_cost_usd"], 2)
@@ -295,6 +309,7 @@ def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None) -> Di
             "harnesses": len({h["coding_agent"] for h in by_harness}),
         },
         "trend": trend_rows,
+        "window": {"start": str(w.start), "end": str(w.end), "days": w.days},
         "by_harness": by_harness,
         "top_sessions": [{**r, "est_cost_usd": round(_num(r.get("est_cost_usd")), 4)} for r in top],
     }
@@ -770,7 +785,7 @@ def get_smart_routing(
     agent = (coding_agent or "").strip() or None
     empty: Dict[str, Any] = {
         "window_days": window, "coding_agent": agent, "scoped": allowed_workspace_ids is not None,
-        "available": False, "kpis": {}, "agents": [], "weekly": [], "daily": [],
+        "available": False, "kpis": {}, "agents": [], "weekly": [], "cost_daily": [], "daily": [],
         "model_mix": {"routed": [], "not_routed": []}, "top_routed_models": [], "routers": [],
         "options": {"workspaces": [], "agents": []}, "opt_out_reported": False,
     }
@@ -852,6 +867,7 @@ def get_smart_routing(
 
     # Weekly savings (Monday weeks), agents with a baseline only.
     weekly: Dict[str, Dict[str, float]] = {}
+    cost_daily: List[Dict[str, Any]] = []   # same rows per day, so the page can roll up by any grain
     for r in _q(f"""SELECT usage_date, SUM(est_spend_usd) AS routed_spend, SUM(baseline_spend_usd) AS baseline_spend
                     FROM uag_smart_routing_daily
                     WHERE {w} AND {priced} AND COALESCE(baseline_model, '') <> ''
@@ -859,6 +875,9 @@ def get_smart_routing(
         d = _parse_date(r.get("usage_date"))
         if not d:
             continue
+        cost_daily.append({"usage_date": d.isoformat(),
+                           "routed_spend_usd": round(_num(r.get("routed_spend")), 2),
+                           "baseline_spend_usd": round(_num(r.get("baseline_spend")), 2)})
         wk = (d - timedelta(days=d.weekday())).isoformat()
         b = weekly.setdefault(wk, {"week": wk, "routed_spend_usd": 0.0, "baseline_spend_usd": 0.0})
         b["routed_spend_usd"] += _num(r.get("routed_spend"))
@@ -931,6 +950,7 @@ def get_smart_routing(
         # agents that were ever routed first, then by traffic
         "agents": sorted(agents, key=lambda a: (a["routed_requests"] == 0, -a["requests"])),
         "weekly": weekly_rows,
+        "cost_daily": cost_daily,
         "daily": daily,
         "model_mix": {k: sorted(v.values(), key=lambda c: -c["requests"]) for k, v in mix.items()},
         "top_routed_models": sorted(models, key=lambda m: -m["requests"])[:15],

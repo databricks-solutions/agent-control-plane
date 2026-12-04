@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { rollupTimestamps, type Grain } from '@/lib/timeRange'
 import { Info } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { KpiCard } from '@/components/KpiCard'
@@ -42,7 +43,7 @@ function Hint({ children }: { children: React.ReactNode }) {
  * Unity Gateway › Smart Routing: what the smart router saved coding agents against each
  * agent's baseline model, how much traffic it routes, and which models it picks.
  */
-export function SmartRoutingTab() {
+export function SmartRoutingTab({ grain = 'day' }: { grain?: Grain }) {
   const [days, setDays] = useState<number>(30)
   const [wsIds, setWsIds] = useState<string[]>([])
   const [agent, setAgent] = useState('')
@@ -51,12 +52,20 @@ export function SmartRoutingTab() {
   const cc = useChartColor()
   const k = data?.kpis ?? {}
 
-  const weekly = useMemo(() => (data?.weekly ?? []).map((w) => ({
-    timestamp: w.week, value: w.routed_spend_usd, baseline: w.baseline_spend_usd,
-  })), [data])
-  const daily = useMemo(() => (data?.daily ?? []).map((d) => ({
+  // Cost per period from the daily rows (falls back to the weekly series from older backends).
+  const cost = useMemo(() => {
+    if (data?.cost_daily?.length) {
+      return rollupTimestamps(data.cost_daily.map((d) => ({
+        timestamp: d.usage_date, value: d.routed_spend_usd, baseline: d.baseline_spend_usd,
+      })), grain)
+    }
+    return (data?.weekly ?? []).map((w) => ({ timestamp: w.week, value: w.routed_spend_usd, baseline: w.baseline_spend_usd }))
+  }, [data, grain])
+  // Routed sessions / users are distinct per day: weeks and months show the peak day.
+  const daily = useMemo(() => rollupTimestamps((data?.daily ?? []).map((d) => ({
     timestamp: d.usage_date, value: d.routed_sessions, routed_users: d.routed_users,
-  })), [data])
+  })), grain, 'max'), [data, grain])
+  const unit = grain === 'month' ? 'Month' : grain === 'week' ? 'Week' : 'Day'
 
   // Model mix: share of requests by creator, routed vs not.
   const { mix, creators } = useMemo(() => {
@@ -144,23 +153,25 @@ export function SmartRoutingTab() {
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <Card>
           <CardHeader>
-            <CardTitle className="text-sm">Weekly Cost: Routed vs Baseline</CardTitle>
+            <CardTitle className="text-sm">{grain === 'day' ? 'Daily' : grain === 'week' ? 'Weekly' : 'Monthly'} Cost: Routed vs Baseline</CardTitle>
             <p className="text-[11px] text-gray-400 dark:text-gray-500">Routed requests, priced on the model used and on the baseline model. The gap is the saving.</p>
           </CardHeader>
           <CardContent>
-            {weekly.length ? (
-              <LineChart data={weekly} name="Actual (routed)" color={DB_CHART.primary} series={{ baseline: 'Baseline' }}
-                height={240} valueFormatter={(v) => fmtUsd(Number(v))} />
+            {cost.length ? (
+              <LineChart data={cost} name="Actual (routed)" color={DB_CHART.primary} series={{ baseline: 'Baseline' }}
+                height={240} valueFormatter={(v) => fmtUsd(Number(v))} grain={data?.cost_daily?.length ? grain : 'week'} />
             ) : <div className="py-10 text-center text-xs text-gray-400">No priced routed traffic in this window.</div>}
           </CardContent>
         </Card>
         <Card>
           <CardHeader>
-            <CardTitle className="text-sm">Routed Sessions and Users per Day</CardTitle>
-            <p className="text-[11px] text-gray-400 dark:text-gray-500">Sessions and users with at least one routed request that day.</p>
+            <CardTitle className="text-sm">{grain === 'day' ? 'Routed Sessions and Users per Day' : `Routed Sessions and Users (peak day per ${unit.toLowerCase()})`}</CardTitle>
+            <p className="text-[11px] text-gray-400 dark:text-gray-500">
+              Sessions and users with at least one routed request that day.{grain !== 'day' && ' They can’t be added across days, so each point is the busiest day.'}
+            </p>
           </CardHeader>
           <CardContent>
-            <LineChart data={daily} name="Routed sessions" color={DB_CHART.primary} series={{ routed_users: 'Routed users' }} height={240} />
+            <LineChart data={daily} name="Routed sessions" color={DB_CHART.primary} series={{ routed_users: 'Routed users' }} height={240} grain={grain} />
           </CardContent>
         </Card>
       </div>

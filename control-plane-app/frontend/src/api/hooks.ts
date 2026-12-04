@@ -944,10 +944,16 @@ export interface DailyActivityRow {
   coding_sessions: number; coding_users: number
 }
 
-export function useDailyActivity() {
+/** Optional date range (YYYY-MM-DD) for gateway reads backed by the 30-day caches. */
+export type DateRangeParams = { start?: string; end?: string }
+const rangeQuery = (r?: DateRangeParams) => ({
+  ...(r?.start ? { start_date: r.start } : {}), ...(r?.end ? { end_date: r.end } : {}),
+})
+
+export function useDailyActivity(range?: DateRangeParams) {
   return useQuery({
-    queryKey: ['gateway', 'daily-activity'],
-    queryFn: async () => (await apiClient.get('/gateway/daily-activity')).data as { restricted: boolean; days: DailyActivityRow[] },
+    queryKey: ['gateway', 'daily-activity', range?.start ?? '', range?.end ?? ''],
+    queryFn: async () => (await apiClient.get('/gateway/daily-activity', { params: rangeQuery(range) })).data as { restricted: boolean; days: DailyActivityRow[] },
     staleTime: GW_STALE,
   })
 }
@@ -970,10 +976,10 @@ export interface CodingSessions {
   top_sessions: CodingSessionRow[]
 }
 
-export function useCodingSessions() {
+export function useCodingSessions(range?: DateRangeParams) {
   return useQuery({
-    queryKey: ['gateway', 'coding-sessions'],
-    queryFn: async () => (await apiClient.get('/gateway/coding-sessions')).data as CodingSessions,
+    queryKey: ['gateway', 'coding-sessions', range?.start ?? '', range?.end ?? ''],
+    queryFn: async () => (await apiClient.get('/gateway/coding-sessions', { params: rangeQuery(range) })).data as CodingSessions,
     staleTime: GW_STALE,
   })
 }
@@ -1675,11 +1681,11 @@ export interface UserAnalyticsPageData {
   }>
 }
 
-export function useUserAnalyticsPageData(days = 30) {
+export function useUserAnalyticsPageData(days = 30, range?: DateRangeParams) {
   return useQuery({
-    queryKey: ['user-analytics', 'page-data', days],
+    queryKey: ['user-analytics', 'page-data', days, range?.start ?? '', range?.end ?? ''],
     queryFn: async () => {
-      const { data } = await apiClient.get('/user-analytics/page-data', { params: { days } })
+      const { data } = await apiClient.get('/user-analytics/page-data', { params: { days, ...rangeQuery(range) } })
       return data as UserAnalyticsPageData
     },
   })
@@ -2636,6 +2642,8 @@ export interface SmartRouting {
   kpis: Partial<SmartRoutingKpis>
   agents: SmartRoutingAgent[]
   weekly: Array<{ week: string; routed_spend_usd: number; baseline_spend_usd: number; est_savings_usd: number }>
+  /** the same spend per day (rolled up by grain on the page) */
+  cost_daily?: Array<{ usage_date: string; routed_spend_usd: number; baseline_spend_usd: number }>
   daily: Array<{ usage_date: string; sessions: number; routed_sessions: number; users: number; routed_users: number }>
   model_mix: { routed: Array<{ creator: string; requests: number; tokens: number }>; not_routed: Array<{ creator: string; requests: number; tokens: number }> }
   top_routed_models: Array<{ destination_model: string; creator: string; requests: number; tokens: number; est_spend_usd: number }>

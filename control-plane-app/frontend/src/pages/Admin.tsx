@@ -1,4 +1,6 @@
 import { useState, useMemo, Fragment } from 'react'
+import { TimeRangePicker } from '@/components/TimeRangePicker'
+import { useTimeRange, rollupTimestamps } from '@/lib/timeRange'
 import { useQueryClient, useIsFetching } from '@tanstack/react-query'
 import {
   useAgentsFull,
@@ -79,7 +81,10 @@ function textColor(value: number, max: number): string {
 
 export default function AdminPage() {
   const [tab, setTab] = useState<TabKey>('identity')
-  const [analyticsDays, setAnalyticsDays] = useState(30)
+  // User analytics keep 90 days (user_analytics_daily); principals' activity uses the same window.
+  const time = useTimeRange('admin', { preset: 'last28', grain: 'day' }, 90)
+  const analyticsDays = time.range.days
+  const grain = time.range.grain
   const queryClient = useQueryClient()
   const fetchingAdmin = useIsFetching({ queryKey: ['admin'] })
   const fetchingAgents = useIsFetching({ queryKey: ['agents'] })
@@ -104,7 +109,7 @@ export default function AdminPage() {
 
 
   /* ── user analytics hook ────────────────────────────────────── */
-  const { data: analyticsData } = useUserAnalyticsPageData(analyticsDays)
+  const { data: analyticsData } = useUserAnalyticsPageData(analyticsDays, { start: time.range.start, end: time.range.end })
   const uaKpis = analyticsData?.kpis
   const topUsers = analyticsData?.top_users || []
   const heatmap = analyticsData?.heatmap || []
@@ -359,7 +364,9 @@ export default function AdminPage() {
     name: u.user_id.length > 18 ? u.user_id.slice(0, 16) + '…' : u.user_id,
     requests: u.request_count,
   }))
-  const dauChartData = dauTrend.map((d) => ({ timestamp: d.day, value: d.active_users, requests: d.requests }))
+  // Active users are distinct per day (peak day per week / month); requests add up.
+  const dauChartData = rollupTimestamps(dauTrend.map((d) => ({ timestamp: d.day, value: d.active_users, requests: d.requests })),
+    grain, { value: 'max', requests: 'sum' })
   const distBarData = distribution.map((d) => ({ name: d.bucket + ' reqs', value: d.user_count }))
 
   const handleGrant = () => {
@@ -408,16 +415,8 @@ export default function AdminPage() {
             lastSynced={discoveryStatus?.last_synced ?? null}
             title="Refresh admin data"
           />
-          <select
-            value={analyticsDays}
-            onChange={(e) => setAnalyticsDays(Number(e.target.value))}
-            className="border rounded-lg px-3 py-2 text-sm dark:bg-gray-700 dark:border-gray-600 dark:text-gray-200"
-          >
-            <option value={7}>Last 7 days</option>
-            <option value={14}>Last 14 days</option>
-            <option value={30}>Last 30 days</option>
-            <option value={90}>Last 90 days</option>
-          </select>
+          <TimeRangePicker state={time.state} onChange={time.setState} range={time.range} maxDays={90}
+            historyNote="User analytics are kept for 90 days." />
         </div>
       </div>
 
@@ -983,8 +982,11 @@ export default function AdminPage() {
             </Card>
           </div>
           <Card>
-            <CardHeader><CardTitle className="text-base">Daily Active Users</CardTitle></CardHeader>
-            <CardContent>{dauChartData.length > 0 ? <LineChart data={dauChartData} dataKey="value" name="Active Users" series={{ requests: 'Requests' }} color={DB_CHART.primary} height={260} /> : <div className="py-12 text-center text-gray-400">No trend data</div>}</CardContent>
+            <CardHeader>
+              <CardTitle className="text-base">{grain === 'day' ? 'Daily Active Users' : `Active Users (peak day per ${grain}) and Requests`}</CardTitle>
+              {grain !== 'day' && <p className="text-[11px] text-gray-400 dark:text-gray-500">Distinct users can’t be added across days, so the users line is the busiest day; requests are summed.</p>}
+            </CardHeader>
+            <CardContent>{dauChartData.length > 0 ? <LineChart data={dauChartData} dataKey="value" name={grain === 'day' ? 'Active Users' : 'Active users (peak day)'} series={{ requests: 'Requests' }} color={DB_CHART.primary} height={260} grain={grain} /> : <div className="py-12 text-center text-gray-400">No trend data</div>}</CardContent>
           </Card>
           <Card>
             <CardHeader className="flex flex-row items-center justify-between space-y-0">
