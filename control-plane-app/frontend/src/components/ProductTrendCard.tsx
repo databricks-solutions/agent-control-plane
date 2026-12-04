@@ -31,7 +31,9 @@ export function ProductTrendCard({
   wsDir?: Record<string, WorkspaceDirMeta>
   title: string
 }) {
-  const { data, isFetching } = useWorkspaceProductTrend({ ...range, grain }, selected)
+  // Every workspace ticked = no filter (and no URL with thousands of ids).
+  const filter = selected.length >= candidates.length ? [] : selected
+  const { data, isFetching } = useWorkspaceProductTrend({ ...range, grain }, filter)
   const { rows, series, colors, labels } = useMemo(() => {
     const byDay: Record<string, Record<string, number | string>> = {}
     for (const r of data?.rows ?? []) {
@@ -63,7 +65,7 @@ export function ProductTrendCard({
             {isFetching && <span className="text-[10px] font-normal text-gray-400">updating…</span>}
           </CardTitle>
           <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">
-            {selected.length ? `${selected.length} workspace${selected.length === 1 ? '' : 's'}` : 'All workspaces'}
+            {filter.length ? `${filter.length} workspace${filter.length === 1 ? '' : 's'}` : 'All workspaces'}
             {' · list-price $ from system.billing.usage, every product'}
             {data ? ` · ${fmtMoney(data.total_cost)} total` : ''}
           </p>

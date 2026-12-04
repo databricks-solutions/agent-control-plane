@@ -74,7 +74,12 @@ export function WorkspaceTrendChart({
       .map((c) => workspaceOption(c.workspace_id, wsDir, fmtMoney(c.total))),
     [candidates, wsDir],
   )
-  const subtitle = selected.length ? `${selected.length} selected` : `Top ${defaultCount} by cost`
+  const segments = series.filter((x) => x !== OTHER).length
+  const subtitle = selected.length
+    ? selected.length > segments && segments > 0
+      ? `${selected.length} selected · the ${segments} biggest shown, the rest in “All other workspaces”`
+      : `${selected.length} selected`
+    : `Top ${defaultCount} by cost`
   // The default top N start out ticked, so picking another workspace adds to them
   // rather than replacing them. Choosing the "Top N" row (an empty list) restores the default.
   const shown = selected.length ? selected : series.filter((s) => s !== OTHER)

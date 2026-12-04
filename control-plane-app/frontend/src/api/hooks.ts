@@ -2009,7 +2009,7 @@ export function useKBTopWorkspacesDaily(days = 30, workspaceIds: string[] = []) 
     queryKey: ['vector-search', 'combined-top-ws-daily', days, workspaceIds.join(',')],
     queryFn: async () => {
       const params: Record<string, string | number> = { days }
-      if (workspaceIds.length) params.workspace_ids = workspaceIds.join(',')
+      if (workspaceIds.length) params.workspace_ids = workspaceIds.slice(0, MAX_PLOTTED_WORKSPACES).join(',')
       const { data } = await apiClient.get('/vector-search/combined/top-workspaces-daily', { params })
       return Array.isArray(data) ? data : []
     },
@@ -2022,7 +2022,7 @@ export function useVSTopWorkspacesDaily(days = 30, workspaceIds: string[] = []) 
     queryKey: ['vector-search', 'vs-top-ws-daily', days, workspaceIds.join(',')],
     queryFn: async () => {
       const params: Record<string, string | number> = { days }
-      if (workspaceIds.length) params.workspace_ids = workspaceIds.join(',')
+      if (workspaceIds.length) params.workspace_ids = workspaceIds.slice(0, MAX_PLOTTED_WORKSPACES).join(',')
       const { data } = await apiClient.get('/vector-search/cost/top-workspaces-daily', { params })
       return Array.isArray(data) ? data : []
     },
@@ -2035,7 +2035,7 @@ export function useLBTopWorkspacesDaily(days = 30, workspaceIds: string[] = []) 
     queryKey: ['vector-search', 'lb-top-ws-daily', days, workspaceIds.join(',')],
     queryFn: async () => {
       const params: Record<string, string | number> = { days }
-      if (workspaceIds.length) params.workspace_ids = workspaceIds.join(',')
+      if (workspaceIds.length) params.workspace_ids = workspaceIds.slice(0, MAX_PLOTTED_WORKSPACES).join(',')
       const { data } = await apiClient.get('/vector-search/lakebase/cost/top-workspaces-daily', { params })
       return Array.isArray(data) ? data : []
     },
@@ -2467,8 +2467,12 @@ export function useRequestTagCoverage() {
 }
 
 /** Daily model spend via Unity Gateway for workspaces the user picked (Workspaces page). */
+/** Charts that stack workspaces plot at most this many (the backend caps them too); the
+ *  rest go into "All other workspaces". Also keeps "Select all" from building huge URLs. */
+export const MAX_PLOTTED_WORKSPACES = 20
+
 export function useWorkspaceCostTrend(range: RangeParams, workspaceIds: string[] = []) {
-  const params = rangeParams(range, workspaceIds)
+  const params = rangeParams(range, workspaceIds.slice(0, MAX_PLOTTED_WORKSPACES))
   return useQuery({
     queryKey: ['workspaces', 'cost-trend', params],
     enabled: workspaceIds.length > 0,
