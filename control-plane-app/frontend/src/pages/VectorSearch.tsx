@@ -1061,10 +1061,7 @@ function VectorSearchTab({ days, setDays, selectedWsIds }: { days: number; setDa
         </select>
       </div>
 
-      {/* Usage leads: query volume, errors, callers, Agent Bricks ownership */}
-      <VectorSearchUsageSection days={days} wsIds={selectedWsIds} />
-
-      {/* Section divider — cost & inventory follow usage */}
+      {/* Cost first, then usage & reliability, then index inventory & health */}
       <div className="flex items-center gap-3 pt-4">
         <Database className="w-5 h-5 text-gray-400" />
         <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Cost</h3>
@@ -1186,6 +1183,16 @@ function VectorSearchTab({ days, setDays, selectedWsIds }: { days: number; setDa
           )}
         </CardContent>
       </Card>
+
+      <div className="flex items-center gap-3 pt-4">
+        <Activity className="w-5 h-5 text-gray-400" />
+        <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Usage &amp; Reliability</h3>
+        <div className="flex-1 border-t border-gray-200 dark:border-gray-700" />
+      </div>
+
+      {/* Usage leads: query volume, errors, callers, Agent Bricks ownership */}
+      <VectorSearchUsageSection days={days} wsIds={selectedWsIds} />
+
 
       {/* Section divider */}
       <div className="flex items-center gap-3 pt-4">
@@ -1466,6 +1473,12 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
         </select>
       </div>
 
+      <div className="flex items-center gap-3 pt-4">
+        <Database className="w-5 h-5 text-gray-400" />
+        <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Cost</h3>
+        <div className="flex-1 border-t border-gray-200 dark:border-gray-700" />
+      </div>
+
       {/* KPIs */}
       <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
         <KpiCard title="Total Lakebase Cost" value={costSummary?.total_cost_usd ?? 0} format="currency" />
@@ -1473,9 +1486,6 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
         <KpiCard title="Instances" value={safeInstances.length} format="number" />
         <KpiCard title="Workspaces" value={costSummary?.workspace_count ?? 0} format="number" />
       </div>
-
-      {/* Operational health: connections, DB size, wait events */}
-      <LakebaseHealthSection days={days} wsIds={selectedWsIds} />
 
       {/* Cost Type Summary — compute vs storage */}
       {safeCostByType.length > 0 && (
@@ -1526,6 +1536,72 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
 
       {/* Per-project cost (LAKEBASE usage tagged with project_id) */}
       <LakebaseProjectCostCard days={days} wsIds={selectedWsIds} />
+
+      {/* Cost by Workspace table */}
+      <Card>
+        <CardHeader className="pb-3">
+          <CardTitle className="text-base">Cost by Workspace</CardTitle>
+        </CardHeader>
+        <CardContent>
+          {filteredLbWorkspaces.length === 0 ? (
+            <div className="text-center py-8 text-gray-400 dark:text-gray-500">No workspace cost data.</div>
+          ) : (
+            <>
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                  <thead>
+                    <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
+                      <th
+                        className="pb-2 pr-4 font-medium cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
+                        onClick={() => handleSort('workspace_id')}
+                      >
+                        Workspace <SortIcon sortCol={sortCol} sortDir={sortDir} col="workspace_id" />
+                      </th>
+                      <th
+                        className="pb-2 pr-4 font-medium text-right cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
+                        onClick={() => handleSort('total_dbus')}
+                      >
+                        Total DBUs <SortIcon sortCol={sortCol} sortDir={sortDir} col="total_dbus" />
+                      </th>
+                      <th
+                        className="pb-2 font-medium text-right cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
+                        onClick={() => handleSort('total_cost_usd')}
+                      >
+                        Total Cost (USD) <SortIcon sortCol={sortCol} sortDir={sortDir} col="total_cost_usd" />
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
+                    {pagedLbWorkspaces.map((row: any, i: number) => (
+                      <tr key={row.workspace_id || i} className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
+                        <td className="py-2 pr-4 font-medium text-gray-900 dark:text-gray-100" title={row.workspace_id}>{row.workspace_id ? workspaceOption(row.workspace_id, wsDir).label : '\u2014'}</td>
+                        <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtNumber(row.total_dbus)}</td>
+                        <td className="py-2 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCost(row.total_cost_usd)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+              <TablePagination
+                page={wsPageSafe}
+                totalItems={filteredLbWorkspaces.length}
+                pageSize={wsPageSize}
+                onPageChange={setWsPage}
+                onPageSizeChange={setWsPageSize}
+              />
+            </>
+          )}
+        </CardContent>
+      </Card>
+
+      {/* Operational health: connections, DB size, wait events */}
+      <LakebaseHealthSection days={days} wsIds={selectedWsIds} />
+
+      <div className="flex items-center gap-3 pt-4">
+        <Layers className="w-5 h-5 text-gray-400" />
+        <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100">Inventory</h3>
+        <div className="flex-1 border-t border-gray-200 dark:border-gray-700" />
+      </div>
 
       {/* Instances table: this workspace's Lakebase + UC-registered databases elsewhere */}
       <Card>
@@ -1634,62 +1710,7 @@ function LakebaseTab({ days, setDays, selectedWsIds }: { days: number; setDays: 
         </CardContent>
       </Card>
 
-      {/* Cost by Workspace table */}
-      <Card>
-        <CardHeader className="pb-3">
-          <CardTitle className="text-base">Cost by Workspace</CardTitle>
-        </CardHeader>
-        <CardContent>
-          {filteredLbWorkspaces.length === 0 ? (
-            <div className="text-center py-8 text-gray-400 dark:text-gray-500">No workspace cost data.</div>
-          ) : (
-            <>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                      <th
-                        className="pb-2 pr-4 font-medium cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
-                        onClick={() => handleSort('workspace_id')}
-                      >
-                        Workspace <SortIcon sortCol={sortCol} sortDir={sortDir} col="workspace_id" />
-                      </th>
-                      <th
-                        className="pb-2 pr-4 font-medium text-right cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
-                        onClick={() => handleSort('total_dbus')}
-                      >
-                        Total DBUs <SortIcon sortCol={sortCol} sortDir={sortDir} col="total_dbus" />
-                      </th>
-                      <th
-                        className="pb-2 font-medium text-right cursor-pointer select-none hover:text-gray-700 dark:hover:text-gray-200"
-                        onClick={() => handleSort('total_cost_usd')}
-                      >
-                        Total Cost (USD) <SortIcon sortCol={sortCol} sortDir={sortDir} col="total_cost_usd" />
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                    {pagedLbWorkspaces.map((row: any, i: number) => (
-                      <tr key={row.workspace_id || i} className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                        <td className="py-2 pr-4 font-medium text-gray-900 dark:text-gray-100" title={row.workspace_id}>{row.workspace_id ? workspaceOption(row.workspace_id, wsDir).label : '\u2014'}</td>
-                        <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtNumber(row.total_dbus)}</td>
-                        <td className="py-2 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCost(row.total_cost_usd)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <TablePagination
-                page={wsPageSafe}
-                totalItems={filteredLbWorkspaces.length}
-                pageSize={wsPageSize}
-                onPageChange={setWsPage}
-                onPageSizeChange={setWsPageSize}
-              />
-            </>
-          )}
-        </CardContent>
-      </Card>
+
     </div>
   )
 }
