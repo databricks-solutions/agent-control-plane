@@ -33,20 +33,6 @@ import { LayoutDashboard, Layers, Users, Boxes } from 'lucide-react'
 
 /* ── helpers ──────────────────────────────────────────────────── */
 
-/** Prettify a SKU name for display. */
-function prettySku(sku: string): string {
-  return sku
-    .replace(/^ENTERPRISE_/, '')
-    .replace(/^PREMIUM_/, '')
-    .replace(/_US_EAST_N_VIRGINIA$/, '')
-    .replace(/_US_WEST_OREGON$/, '')
-    .replace(/_US_EAST_OHIO$/, '')
-    .replace(/_/g, ' ')
-    .replace(/\b\w/g, (c) => c.toUpperCase())
-    .replace('Model Serving', 'Serving')
-    .replace('Serverless Real Time Inference', 'Serverless RT')
-}
-
 function fmtCost(v: number): string {
   if (!v) return '$0'
   if (v >= 1_000_000) return `$${(v / 1_000_000).toFixed(2)}M`
@@ -480,7 +466,6 @@ function ServiceCostTab({ data, workspaceIds, range }: { data?: BillingPageData;
           <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
         </CardContent>
       </Card>
-      <SkuCostCard skus={data?.by_sku || []} />
       <UnitEconomicsCard range={range} workspaceIds={workspaceIds} />
       <TagSpendCard range={range} workspaceIds={workspaceIds} />
     </div>
@@ -537,25 +522,6 @@ function UserServiceStackCard({ rows }: { rows: UserServiceCostRow[] }) {
 }
 
 /* ── Model spend via Unity Gateway by SKU (moved from the Overview tab) ── */
-
-function SkuCostCard({ skus }: { skus: any[] }) {
-  const data = useMemo(() => {
-    const by: Record<string, number> = {}
-    for (const s of skus) {
-      const name = prettySku(s.sku_name)
-      by[name] = (by[name] || 0) + Number(s.total_cost_usd || 0)
-    }
-    return Object.entries(by).map(([name, value]) => ({ name, value: Math.round(value * 100) / 100 }))
-      .sort((a, b) => b.value - a.value).slice(0, 8)
-  }, [skus])
-  if (!data.length) return null
-  return (
-    <Card>
-      <CardHeader><CardTitle className="text-base">Model Spend by SKU</CardTitle></CardHeader>
-      <CardContent><BarChart data={data} dataKey="value" nameKey="name" multiColor height={260} /></CardContent>
-    </Card>
-  )
-}
 
 function UnitEconomicsCard({ range, workspaceIds }: { range: RangeParams; workspaceIds: string[] }) {
   const { data, isLoading } = useUnitEconomics(range, workspaceIds)

@@ -96,6 +96,7 @@ export function ModelCreatorCard({
                 <th className="py-2 pr-2">Creator</th>
                 <th className="py-2 px-2 text-right">Request share</th>
                 <th className="py-2 px-2 text-right">Token share</th>
+                <th className="py-2 px-2 text-right">Spend share</th>
                 <th className="py-2 pl-2 text-right">Est. spend</th>
               </tr>
             </thead>
@@ -112,7 +113,8 @@ export function ModelCreatorCard({
                     </td>
                     <td className="py-1.5 px-2 text-right tabular-nums" title={fmt('requests', t.requests)}>{share(t, 'requests')}</td>
                     <td className="py-1.5 px-2 text-right tabular-nums" title={fmt('tokens', t.tokens)}>{share(t, 'tokens')}</td>
-                    <td className="py-1.5 pl-2 text-right tabular-nums" title={share(t, 'est_spend_usd')}>{fmt('est_spend_usd', t.est_spend_usd)}</td>
+                    <td className="py-1.5 px-2 text-right tabular-nums">{share(t, 'est_spend_usd')}</td>
+                    <td className="py-1.5 pl-2 text-right tabular-nums">{fmt('est_spend_usd', t.est_spend_usd)}</td>
                   </tr>
                 )
               })}
