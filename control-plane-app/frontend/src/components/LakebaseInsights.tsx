@@ -136,7 +136,7 @@ export function LakebaseSessionsCard({ days, grain, wsIds, wsDir }: { days: VsRa
         {isLoading ? <Loading what="session health" /> : (
           <>
             <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-              <Stat label="Rollback rate" value={pct(t.rollbacks, t.commits + t.rollbacks)} hint={`${fmtNum(t.rollbacks)} rollbacks, ${fmtNum(t.commits)} commits`} />
+              <Stat label="Rollback rate" value={pct(t.rollbacks, t.commits + t.rollbacks)} hint={`${fmtNum(t.rollbacks)} rollbacks, ${fmtNum(t.commits)} commits. Includes the ROLLBACK connection pools send when a connection is returned, so a high rate alone is not an error`} />
               <Stat label="Deadlocks" value={fmtNum(t.deadlocks)} tone={t.deadlocks > 0 ? 'warn' : undefined} />
               <Stat label="Failed sessions" value={fmtNum(t.failed)} tone={t.failed > 0 ? 'warn' : undefined} hint={`${pct(t.failed, t.sessions)} of ${fmtNum(t.sessions)} sessions`} />
               <Stat label="Write backpressure" value={fmtMs(t.bp * 1000)} tone={t.bp > 0 ? 'warn' : undefined} hint={`${pct(t.bp, t.cpu)} of ${fmtMs(t.cpu * 1000)} CPU time`} />
@@ -154,9 +154,9 @@ export function LakebaseSessionsCard({ days, grain, wsIds, wsDir }: { days: VsRa
                     <Tooltip contentStyle={TOOLTIP_STYLE} labelFormatter={(v: string) => bucketLabel(String(v), grain)} formatter={(v: number, n: string) => [fmtNum(v), n]} />
                     <Legend wrapperStyle={{ fontSize: 13 }} />
                     <Line yAxisId="c" type="monotone" dataKey="commits" stroke={BRAND.navy800} strokeWidth={2} dot={false} name={`${grainAdjective(grain)} commits (left)`} />
-                    <Line yAxisId="p" type="monotone" dataKey="rollbacks" stroke={BRAND.yellow600} strokeWidth={2} dot={false} name="Rollbacks (right)" />
+                    <Line yAxisId="c" type="monotone" dataKey="rollbacks" stroke={BRAND.navy400} strokeWidth={2} strokeDasharray="4 3" dot={false} name="Rollbacks (left)" />
                     <Line yAxisId="p" type="monotone" dataKey="failed_sessions" stroke={BRAND.lava600} strokeWidth={2} dot={false} name="Failed sessions (right)" />
-                    <Line yAxisId="p" type="monotone" dataKey="deadlocks" stroke={BRAND.maroon600} strokeWidth={2} dot={false} name="Deadlocks (right)" />
+                    <Line yAxisId="p" type="monotone" dataKey="deadlocks" stroke={BRAND.yellow600} strokeWidth={2} dot={false} name="Deadlocks (right)" />
                   </LineChart>
                 </ResponsiveContainer>
               </LazyChart>

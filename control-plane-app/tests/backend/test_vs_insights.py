@@ -91,7 +91,7 @@ def test_lakebase_coverage_and_lifecycle_order():
 def test_lakebase_errors_label_sqlstate_classes():
     rows = [
         ("GROUP BY 1, 2 ORDER BY SUM", [{"cls": "08", "severity": "ERROR", "errors": 7, "projects": 2, "sample_message": "x"}]),
-        ("GROUP BY workspace_id, project_id", [{"workspace_id": "w", "project_id": "p", "project_name": "n", "errors": 7, "fatal": 1, "top_class": "40"}]),
+        ("DISTINCT ON (workspace_id, project_id)", [{"workspace_id": "w", "project_id": "p", "project_name": "n", "errors": 7, "fatal": 1, "top_class": "40"}]),
     ]
     with patch.object(v, "execute_query", _fake(rows)):
         out = v.get_lakebase_errors()

@@ -1525,12 +1525,25 @@ def get_lakebase_errors(allowed_workspace_ids: Optional[List[str]] = None) -> Di
         params, "lakebase_errors_daily",
     )
     projects = _safe_query(
-        f"""SELECT workspace_id, project_id, MAX(project_name) AS project_name,
-                   SUM(error_count) AS errors,
-                   SUM(CASE WHEN severity IN ('FATAL', 'PANIC') THEN error_count ELSE 0 END) AS fatal,
-                   MODE() WITHIN GROUP (ORDER BY SUBSTRING(sqlstate, 1, 2)) AS top_class
-            FROM lakebase_errors_daily {where}
-            GROUP BY workspace_id, project_id ORDER BY SUM(error_count) DESC LIMIT 15""",
+        # top_class = the class with the most errors (not the most rows) per project
+        f"""WITH c AS (
+               SELECT workspace_id, project_id, SUBSTRING(sqlstate, 1, 2) AS cls,
+                      SUM(error_count) AS n
+               FROM lakebase_errors_daily {where}
+               GROUP BY 1, 2, 3
+            ),
+            top AS (
+               SELECT DISTINCT ON (workspace_id, project_id) workspace_id, project_id, cls
+               FROM c ORDER BY workspace_id, project_id, n DESC
+            )
+            SELECT e.workspace_id, e.project_id, MAX(e.project_name) AS project_name,
+                   SUM(e.error_count) AS errors,
+                   SUM(CASE WHEN e.severity IN ('FATAL', 'PANIC') THEN e.error_count ELSE 0 END) AS fatal,
+                   MAX(top.cls) AS top_class
+            FROM lakebase_errors_daily e
+            JOIN top ON top.workspace_id = e.workspace_id AND top.project_id = e.project_id
+            {_where([_ws_pred(allowed_workspace_ids, alias="e")])}
+            GROUP BY e.workspace_id, e.project_id ORDER BY SUM(e.error_count) DESC LIMIT 15""",
         params, "lakebase_errors_daily (projects)",
     )
     daily = _safe_query(
