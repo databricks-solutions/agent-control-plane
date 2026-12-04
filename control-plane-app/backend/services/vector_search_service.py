@@ -16,6 +16,26 @@ _SQL_POLL_MAX = 20
 
 # ── Lakebase DDL ──────────────────────────────────────────────
 
+
+# ── Date window for the Retrieval & Memory page ──────────────────────────────
+# Routes accept start_date / end_date; they set this per-request window and every
+# usage_date filter below reads it (falling back to "the last `days` days").
+import contextvars as _contextvars
+
+_WINDOW: "_contextvars.ContextVar[Optional[tuple]]" = _contextvars.ContextVar("vs_window", default=None)
+
+
+def set_window(start_date: Optional[str], end_date: Optional[str]) -> None:
+    """Called by the API layer for each request (None, None = no explicit range)."""
+    _WINDOW.set((start_date, end_date) if (start_date or end_date) else None)
+
+
+def _win(days: int) -> Dict[str, Any]:
+    from backend.utils.time_window import resolve_window
+    start, end = _WINDOW.get() or (None, None)
+    w = resolve_window(start, end, days)
+    return {"days": w.days, "lo": w.start, "hi": w.end}
+
 def ensure_vector_search_tables():
     """Create vector search cache tables in Lakebase."""
     ddl_statements = [
@@ -342,7 +362,7 @@ def get_health_history(days: int = 7, allowed_workspace_ids: Optional[List[str]]
            {ws_join}
            WHERE h.recorded_at >= NOW() - INTERVAL '1 day' * %(days)s
            ORDER BY h.recorded_at DESC""",
-        {"days": days, "ws": allowed_workspace_ids},
+        {**_win(days), "ws": allowed_workspace_ids},
     )
 
 
@@ -474,8 +494,8 @@ def get_cost_summary(days: int = 30, allowed_workspace_ids: Optional[List[str]] 
                   COUNT(DISTINCT workspace_id) AS workspace_count
            FROM kb_billing_daily
            WHERE product = 'VECTOR_SEARCH'
-             AND usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}""",
-        {"days": days, "ws": allowed_workspace_ids},
+             AND usage_date BETWEEN %(lo)s AND %(hi)s {ws}""",
+        {**_win(days), "ws": allowed_workspace_ids},
     )
     if rows:
         r = rows[0]
@@ -498,9 +518,9 @@ def get_cost_trend(days: int = 30, allowed_workspace_ids: Optional[List[str]] = 
         f"""SELECT CAST(usage_date AS TEXT) AS usage_date,
                   SUM(total_dbus) AS total_dbus, SUM(total_cost_usd) AS total_cost_usd
            FROM kb_billing_daily WHERE product = 'VECTOR_SEARCH'
-             AND usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
+             AND usage_date BETWEEN %(lo)s AND %(hi)s {ws}
            GROUP BY usage_date ORDER BY usage_date""",
-        {"days": days, "ws": allowed_workspace_ids},
+        {**_win(days), "ws": allowed_workspace_ids},
     )
 
 
@@ -513,10 +533,10 @@ def get_cost_by_endpoint(days: int = 30, allowed_workspace_ids: Optional[List[st
         f"""SELECT endpoint_name, workspace_id,
                   SUM(total_dbus) AS total_dbus, SUM(total_cost_usd) AS total_cost_usd
            FROM kb_billing_daily WHERE product = 'VECTOR_SEARCH'
-             AND usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
+             AND usage_date BETWEEN %(lo)s AND %(hi)s {ws}
              AND endpoint_name != ''
            GROUP BY endpoint_name, workspace_id ORDER BY total_cost_usd DESC""",
-        {"days": days, "ws": allowed_workspace_ids},
+        {**_win(days), "ws": allowed_workspace_ids},
     )
 
 
@@ -530,9 +550,9 @@ def get_cost_by_workspace(days: int = 30, allowed_workspace_ids: Optional[List[s
                   SUM(total_cost_usd) AS total_cost_usd,
                   COUNT(DISTINCT NULLIF(endpoint_name, '')) AS endpoint_count
            FROM kb_billing_daily WHERE product = 'VECTOR_SEARCH'
-             AND usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
+             AND usage_date BETWEEN %(lo)s AND %(hi)s {ws}
            GROUP BY workspace_id ORDER BY total_cost_usd DESC""",
-        {"days": days, "ws": allowed_workspace_ids},
+        {**_win(days), "ws": allowed_workspace_ids},
     )
 
 
@@ -545,9 +565,9 @@ def get_cost_trend_by_workload(days: int = 30, allowed_workspace_ids: Optional[L
         f"""SELECT CAST(usage_date AS TEXT) AS usage_date, workload_type,
                   SUM(total_dbus) AS total_units, SUM(total_cost_usd) AS total_cost_usd
            FROM kb_billing_daily WHERE product = 'VECTOR_SEARCH'
-             AND usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
+             AND usage_date BETWEEN %(lo)s AND %(hi)s {ws}
            GROUP BY usage_date, workload_type ORDER BY usage_date, workload_type""",
-        {"days": days, "ws": allowed_workspace_ids},
+        {**_win(days), "ws": allowed_workspace_ids},
     )
 
 
@@ -563,7 +583,7 @@ def _workspaces_daily(
     (kept to their access scope), or the top ``limit`` by cost when none are given."""
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
         return []
-    params: Dict[str, Any] = {"days": days}
+    params: Dict[str, Any] = {**_win(days)}
     if workspace_ids:
         chosen = [w for w in dict.fromkeys(str(x) for x in workspace_ids if x)
                   if allowed_workspace_ids is None or w in allowed_workspace_ids][:_MAX_PLOTTED_WORKSPACES]
@@ -574,7 +594,7 @@ def _workspaces_daily(
             f"""SELECT CAST(usage_date AS TEXT) AS usage_date, workspace_id,
                        SUM(total_cost_usd) AS total_cost_usd
                 FROM kb_billing_daily
-                WHERE {product_sql} usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s
+                WHERE {product_sql} usage_date BETWEEN %(lo)s AND %(hi)s
                   AND workspace_id = ANY(%(ws)s)
                 GROUP BY usage_date, workspace_id ORDER BY usage_date""",
             params,
@@ -586,13 +606,13 @@ def _workspaces_daily(
     return execute_query(
         f"""WITH top_ws AS (
               SELECT workspace_id FROM kb_billing_daily
-              WHERE {product_sql} usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
+              WHERE {product_sql} usage_date BETWEEN %(lo)s AND %(hi)s {ws}
               GROUP BY workspace_id ORDER BY SUM(total_cost_usd) DESC LIMIT %(limit)s
            )
            SELECT CAST(b.usage_date AS TEXT) AS usage_date, b.workspace_id,
                   SUM(b.total_cost_usd) AS total_cost_usd
            FROM kb_billing_daily b JOIN top_ws ON b.workspace_id = top_ws.workspace_id
-           WHERE {b_product} b.usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws_b}
+           WHERE {b_product} b.usage_date BETWEEN %(lo)s AND %(hi)s {ws_b}
            GROUP BY b.usage_date, b.workspace_id ORDER BY b.usage_date""",
         params,
     )
@@ -631,9 +651,9 @@ def get_cost_by_workload_type(days: int = 30, allowed_workspace_ids: Optional[Li
         f"""SELECT workload_type, SUM(total_dbus) AS total_units,
                   SUM(total_cost_usd) AS total_cost_usd
            FROM kb_billing_daily WHERE product = 'VECTOR_SEARCH'
-             AND usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
+             AND usage_date BETWEEN %(lo)s AND %(hi)s {ws}
            GROUP BY workload_type ORDER BY total_cost_usd DESC""",
-        {"days": days, "ws": allowed_workspace_ids},
+        {**_win(days), "ws": allowed_workspace_ids},
     )
 
 
@@ -792,8 +812,8 @@ def get_lakebase_cost_summary(days: int = 30, allowed_workspace_ids: Optional[Li
                   COUNT(DISTINCT workspace_id) AS workspace_count
            FROM kb_billing_daily
            WHERE product IN ('LAKEBASE', 'DATABASE')
-             AND usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}""",
-        {"days": days, "ws": allowed_workspace_ids},
+             AND usage_date BETWEEN %(lo)s AND %(hi)s {ws}""",
+        {**_win(days), "ws": allowed_workspace_ids},
     )
     if rows:
         r = rows[0]
@@ -815,9 +835,9 @@ def get_lakebase_cost_trend(days: int = 30, allowed_workspace_ids: Optional[List
         f"""SELECT CAST(usage_date AS TEXT) AS usage_date,
                   SUM(total_dbus) AS total_dbus, SUM(total_cost_usd) AS total_cost_usd
            FROM kb_billing_daily WHERE product IN ('LAKEBASE', 'DATABASE')
-             AND usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
+             AND usage_date BETWEEN %(lo)s AND %(hi)s {ws}
            GROUP BY usage_date ORDER BY usage_date""",
-        {"days": days, "ws": allowed_workspace_ids},
+        {**_win(days), "ws": allowed_workspace_ids},
     )
 
 
@@ -830,9 +850,9 @@ def get_lakebase_cost_by_workspace(days: int = 30, allowed_workspace_ids: Option
         f"""SELECT workspace_id, SUM(total_dbus) AS total_dbus,
                   SUM(total_cost_usd) AS total_cost_usd
            FROM kb_billing_daily WHERE product IN ('LAKEBASE', 'DATABASE')
-             AND usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
+             AND usage_date BETWEEN %(lo)s AND %(hi)s {ws}
            GROUP BY workspace_id ORDER BY total_cost_usd DESC""",
-        {"days": days, "ws": allowed_workspace_ids},
+        {**_win(days), "ws": allowed_workspace_ids},
     )
 
 
@@ -845,9 +865,9 @@ def get_lakebase_cost_by_type(days: int = 30, allowed_workspace_ids: Optional[Li
         f"""SELECT workload_type AS cost_type, SUM(total_dbus) AS total_units,
                   SUM(total_cost_usd) AS total_cost_usd
            FROM kb_billing_daily WHERE product IN ('LAKEBASE', 'DATABASE')
-             AND usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
+             AND usage_date BETWEEN %(lo)s AND %(hi)s {ws}
            GROUP BY workload_type ORDER BY total_cost_usd DESC""",
-        {"days": days, "ws": allowed_workspace_ids},
+        {**_win(days), "ws": allowed_workspace_ids},
     )
 
 
@@ -873,9 +893,9 @@ def get_combined_top_workspaces(
                   SUM(CASE WHEN product IN ('LAKEBASE', 'DATABASE') THEN total_cost_usd ELSE 0 END) AS lb_cost,
                   SUM(total_cost_usd) AS total_cost
            FROM kb_billing_daily
-           WHERE usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
+           WHERE usage_date BETWEEN %(lo)s AND %(hi)s {ws}
            GROUP BY workspace_id ORDER BY total_cost DESC LIMIT %(limit)s""",
-        {"days": days, "limit": limit, "ws": allowed_workspace_ids},
+        {**_win(days), "limit": limit, "ws": allowed_workspace_ids},
     )
 
 
@@ -888,9 +908,9 @@ def get_combined_cost_trend(days: int = 30, allowed_workspace_ids: Optional[List
         f"""SELECT CAST(usage_date AS TEXT) AS usage_date, product,
                   SUM(total_cost_usd) AS total_cost_usd
            FROM kb_billing_daily
-           WHERE usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s {ws}
+           WHERE usage_date BETWEEN %(lo)s AND %(hi)s {ws}
            GROUP BY usage_date, product ORDER BY usage_date""",
-        {"days": days, "ws": allowed_workspace_ids},
+        {**_win(days), "ws": allowed_workspace_ids},
     )
 
 
@@ -965,7 +985,7 @@ def get_vs_usage_trend(days: int = 30, allowed_workspace_ids: Optional[List[str]
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
         return []
     where = _where([
-        "usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s",
+        "usage_date BETWEEN %(lo)s AND %(hi)s",
         _ws_pred(allowed_workspace_ids),
     ])
     rows = _safe_query(
@@ -973,7 +993,7 @@ def get_vs_usage_trend(days: int = 30, allowed_workspace_ids: Optional[List[str]
                    SUM(request_count) AS request_count, SUM(error_count) AS error_count
             FROM vs_index_usage_daily {where}
             GROUP BY usage_date, action ORDER BY usage_date, action""",
-        {"days": days, "ws": allowed_workspace_ids},
+        {**_win(days), "ws": allowed_workspace_ids},
         "vs_index_usage_daily",
     )
     return [
@@ -993,7 +1013,7 @@ def get_vs_index_usage(days: int = 30, allowed_workspace_ids: Optional[List[str]
     """
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
         return []
-    where = _where(["usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s",
+    where = _where(["usage_date BETWEEN %(lo)s AND %(hi)s",
                     _ws_pred(allowed_workspace_ids)])
     rows = _safe_query(
         f"""WITH u AS (
@@ -1015,7 +1035,7 @@ def get_vs_index_usage(days: int = 30, allowed_workspace_ids: Optional[List[str]
             SELECT u.*, ep.endpoint_name
             FROM u LEFT JOIN ep ON ep.index_name = u.index_name
             ORDER BY u.query_count DESC, u.index_name""",
-        {"days": days, "ws": allowed_workspace_ids},
+        {**_win(days), "ws": allowed_workspace_ids},
         "vs_index_usage_daily",
     )
     out = []
@@ -1075,7 +1095,7 @@ def get_lakebase_health(days: int = 14, allowed_workspace_ids: Optional[List[str
     """Daily Lakebase connections and database size per project/branch."""
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
         return []
-    where = _where(["usage_date >= CURRENT_DATE - INTERVAL '1 day' * %(days)s",
+    where = _where(["usage_date BETWEEN %(lo)s AND %(hi)s",
                     _ws_pred(allowed_workspace_ids)])
     rows = _safe_query(
         f"""SELECT CAST(usage_date AS TEXT) AS usage_date, project_id, branch_id,
@@ -1086,7 +1106,7 @@ def get_lakebase_health(days: int = 14, allowed_workspace_ids: Optional[List[str
             FROM lakebase_health_daily {where}
             GROUP BY usage_date, project_id, branch_id
             ORDER BY usage_date, project_name""",
-        {"days": days, "ws": allowed_workspace_ids},
+        {**_win(days), "ws": allowed_workspace_ids},
         "lakebase_health_daily",
     )
     return [

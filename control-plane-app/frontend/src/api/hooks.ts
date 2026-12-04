@@ -1877,6 +1877,12 @@ export function useRefreshMlflowCache() {
 }
 
 // ── Vector Search ──────────────────────────────────────────────
+/** Retrieval & Memory hooks take a day count or the page's date range. */
+export type VsRange = number | { days: number; start?: string; end?: string }
+export const vsDays = (r: VsRange) => (typeof r === 'number' ? r : r.days)
+const vsParams = (r: VsRange): Record<string, string | number> =>
+  typeof r === 'number' ? { days: r }
+    : { days: r.days, ...(r.start ? { start_date: r.start } : {}), ...(r.end ? { end_date: r.end } : {}) }
 export function useVectorSearchOverview() {
   return useQuery({
     queryKey: ['vector-search', 'overview'],
@@ -1909,13 +1915,13 @@ export function useVectorSearchIndexes(endpointName?: string) {
   })
 }
 
-export function useVectorSearchPageData(days = 30) {
+export function useVectorSearchPageData(days: VsRange = 30) {
   return useQuery({
     queryKey: ['vector-search', 'page-data', days],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/page-data', { params: { days } })
+      const { data } = await apiClient.get('/vector-search/page-data', { params: vsParams(days) })
       return {
-        cost_summary: { total_dbus: 0, total_cost_usd: 0, endpoint_count: 0, workspace_count: 0, days },
+        cost_summary: { total_dbus: 0, total_cost_usd: 0, endpoint_count: 0, workspace_count: 0, days: vsDays(days) },
         cost_trend_by_workload: [],
         cost_by_workspace: [],
         cost_by_endpoint: [],
@@ -1937,32 +1943,32 @@ export function useVectorSearchIndexDetails() {
   })
 }
 
-export function useVectorSearchHealthHistory(days = 7) {
+export function useVectorSearchHealthHistory(days: VsRange = 7) {
   return useQuery({
     queryKey: ['vector-search', 'health-history', days],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/health/history', { params: { days } })
+      const { data } = await apiClient.get('/vector-search/health/history', { params: vsParams(days) })
       return Array.isArray(data) ? data : []
     },
   })
 }
 
-export function useKnowledgeBasesOverview(days = 30) {
+export function useKnowledgeBasesOverview(days: VsRange = 30) {
   return useQuery({
     queryKey: ['vector-search', 'combined-overview', days],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/combined/overview', { params: { days } })
+      const { data } = await apiClient.get('/vector-search/combined/overview', { params: vsParams(days) })
       return { vector_search: { total_dbus: 0, total_cost_usd: 0, endpoint_count: 0, workspace_count: 0 },
                lakebase: { total_dbus: 0, total_cost_usd: 0, workspace_count: 0 }, ...data }
     },
   })
 }
 
-export function useKnowledgeBasesCostTrend(days = 30) {
+export function useKnowledgeBasesCostTrend(days: VsRange = 30) {
   return useQuery({
     queryKey: ['vector-search', 'combined-cost-trend', days],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/combined/cost-trend', { params: { days } })
+      const { data } = await apiClient.get('/vector-search/combined/cost-trend', { params: vsParams(days) })
       return Array.isArray(data) ? data : []
     },
   })
@@ -1978,52 +1984,52 @@ export function useLakebaseInstances() {
   })
 }
 
-export function useLakebaseCostSummary(days = 30) {
+export function useLakebaseCostSummary(days: VsRange = 30) {
   return useQuery({
     queryKey: ['vector-search', 'lakebase-cost-summary', days],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/lakebase/cost/summary', { params: { days } })
+      const { data } = await apiClient.get('/vector-search/lakebase/cost/summary', { params: vsParams(days) })
       return { total_dbus: 0, total_cost_usd: 0, workspace_count: 0, days, ...data }
     },
   })
 }
 
-export function useLakebaseCostTrend(days = 30) {
+export function useLakebaseCostTrend(days: VsRange = 30) {
   return useQuery({
     queryKey: ['vector-search', 'lakebase-cost-trend', days],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/lakebase/cost/trend', { params: { days } })
+      const { data } = await apiClient.get('/vector-search/lakebase/cost/trend', { params: vsParams(days) })
       return Array.isArray(data) ? data : []
     },
   })
 }
 
-export function useLakebaseCostByWorkspace(days = 30) {
+export function useLakebaseCostByWorkspace(days: VsRange = 30) {
   return useQuery({
     queryKey: ['vector-search', 'lakebase-cost-by-workspace', days],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/lakebase/cost/by-workspace', { params: { days } })
+      const { data } = await apiClient.get('/vector-search/lakebase/cost/by-workspace', { params: vsParams(days) })
       return Array.isArray(data) ? data : []
     },
   })
 }
 
-export function useLakebaseCostByType(days = 30) {
+export function useLakebaseCostByType(days: VsRange = 30) {
   return useQuery({
     queryKey: ['vector-search', 'lakebase-cost-by-type', days],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/lakebase/cost/by-type', { params: { days } })
+      const { data } = await apiClient.get('/vector-search/lakebase/cost/by-type', { params: vsParams(days) })
       return Array.isArray(data) ? data : []
     },
   })
 }
 
 /** Daily cost per workspace for the chosen workspaces ([] = top 5 by cost). */
-export function useKBTopWorkspacesDaily(days = 30, workspaceIds: string[] = []) {
+export function useKBTopWorkspacesDaily(days: VsRange = 30, workspaceIds: string[] = []) {
   return useQuery({
     queryKey: ['vector-search', 'combined-top-ws-daily', days, workspaceIds.join(',')],
     queryFn: async () => {
-      const params: Record<string, string | number> = { days }
+      const params: Record<string, string | number> = { ...vsParams(days) }
       if (workspaceIds.length) params.workspace_ids = workspaceIds.slice(0, MAX_PLOTTED_WORKSPACES).join(',')
       const { data } = await apiClient.get('/vector-search/combined/top-workspaces-daily', { params })
       return Array.isArray(data) ? data : []
@@ -2032,11 +2038,11 @@ export function useKBTopWorkspacesDaily(days = 30, workspaceIds: string[] = []) 
 }
 
 /** Daily cost per workspace for the chosen workspaces ([] = top 5 by cost). */
-export function useVSTopWorkspacesDaily(days = 30, workspaceIds: string[] = []) {
+export function useVSTopWorkspacesDaily(days: VsRange = 30, workspaceIds: string[] = []) {
   return useQuery({
     queryKey: ['vector-search', 'vs-top-ws-daily', days, workspaceIds.join(',')],
     queryFn: async () => {
-      const params: Record<string, string | number> = { days }
+      const params: Record<string, string | number> = { ...vsParams(days) }
       if (workspaceIds.length) params.workspace_ids = workspaceIds.slice(0, MAX_PLOTTED_WORKSPACES).join(',')
       const { data } = await apiClient.get('/vector-search/cost/top-workspaces-daily', { params })
       return Array.isArray(data) ? data : []
@@ -2045,11 +2051,11 @@ export function useVSTopWorkspacesDaily(days = 30, workspaceIds: string[] = []) 
 }
 
 /** Daily cost per workspace for the chosen workspaces ([] = top 5 by cost). */
-export function useLBTopWorkspacesDaily(days = 30, workspaceIds: string[] = []) {
+export function useLBTopWorkspacesDaily(days: VsRange = 30, workspaceIds: string[] = []) {
   return useQuery({
     queryKey: ['vector-search', 'lb-top-ws-daily', days, workspaceIds.join(',')],
     queryFn: async () => {
-      const params: Record<string, string | number> = { days }
+      const params: Record<string, string | number> = { ...vsParams(days) }
       if (workspaceIds.length) params.workspace_ids = workspaceIds.slice(0, MAX_PLOTTED_WORKSPACES).join(',')
       const { data } = await apiClient.get('/vector-search/lakebase/cost/top-workspaces-daily', { params })
       return Array.isArray(data) ? data : []
@@ -2123,21 +2129,21 @@ function wsParam(ids: string[]): { workspace_ids?: string } {
   return ids.length ? { workspace_ids: ids.join(',') } : {}
 }
 
-export function useVectorSearchUsageTrend(days = 30, workspaceIds: string[] = []) {
+export function useVectorSearchUsageTrend(days: VsRange = 30, workspaceIds: string[] = []) {
   return useQuery({
     queryKey: ['vector-search', 'usage-trend', days, workspaceIds.join(',')],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/usage/trend', { params: { days, ...wsParam(workspaceIds) } })
+      const { data } = await apiClient.get('/vector-search/usage/trend', { params: { ...vsParams(days), ...wsParam(workspaceIds) } })
       return (Array.isArray(data) ? data : []) as VsUsageTrendRow[]
     },
   })
 }
 
-export function useVectorSearchIndexUsage(days = 30, workspaceIds: string[] = []) {
+export function useVectorSearchIndexUsage(days: VsRange = 30, workspaceIds: string[] = []) {
   return useQuery({
     queryKey: ['vector-search', 'usage-indexes', days, workspaceIds.join(',')],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/usage/indexes', { params: { days, ...wsParam(workspaceIds) } })
+      const { data } = await apiClient.get('/vector-search/usage/indexes', { params: { ...vsParams(days), ...wsParam(workspaceIds) } })
       return (Array.isArray(data) ? data : []) as VsIndexUsageRow[]
     },
   })
@@ -2157,11 +2163,11 @@ export function useVectorSearchIndexCallers(indexName: string | null, workspaceI
   })
 }
 
-export function useLakebaseHealth(days = 14, workspaceIds: string[] = []) {
+export function useLakebaseHealth(days: VsRange = 14, workspaceIds: string[] = []) {
   return useQuery({
     queryKey: ['vector-search', 'lakebase-health', days, workspaceIds.join(',')],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/lakebase/health', { params: { days, ...wsParam(workspaceIds) } })
+      const { data } = await apiClient.get('/vector-search/lakebase/health', { params: { ...vsParams(days), ...wsParam(workspaceIds) } })
       return (Array.isArray(data) ? data : []) as LakebaseHealthRow[]
     },
   })
@@ -2177,11 +2183,11 @@ export function useLakebaseWaitEvents(limit = 25, workspaceIds: string[] = []) {
   })
 }
 
-export function useLakebaseCostByProject(days = 30, workspaceIds: string[] = []) {
+export function useLakebaseCostByProject(days: VsRange = 30, workspaceIds: string[] = []) {
   return useQuery({
     queryKey: ['vector-search', 'lakebase-cost-by-project', days, workspaceIds.join(',')],
     queryFn: async () => {
-      const { data } = await apiClient.get('/vector-search/lakebase/cost/by-project', { params: { days, ...wsParam(workspaceIds) } })
+      const { data } = await apiClient.get('/vector-search/lakebase/cost/by-project', { params: { ...vsParams(days), ...wsParam(workspaceIds) } })
       return (Array.isArray(data) ? data : []) as LakebaseProjectCostRow[]
     },
   })
