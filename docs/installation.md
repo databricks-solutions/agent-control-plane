@@ -212,7 +212,7 @@ The discovery workflows run as the **workflow run-as identity** (see Step 7); th
 grants below must target *that* principal. Cross-workspace observability
 additionally needs the **app's service principal** to read `system.mlflow`.
 
-### Billing & serving (required for Governance / Unity Gateway cost)
+### Billing & serving (required for Overview / Unity Gateway cost)
 
 The billing discovery (`09_discover_billing.py`) joins `system.billing.list_prices`
 to compute cost in USD. A run-as identity with `SELECT` on `system.billing.usage`
@@ -272,7 +272,7 @@ Tier 2a/2b are the cross-workspace path — UC governance is the only auth bound
 
 1. Open your app URL (shown in the deploy output)
 2. **Agents page**: Should show discovered agents across the workspace
-3. **Governance page**: Should show billing/cost data (after the first workflow run)
+3. **Overview page**: Should show billing/cost data (after the first workflow run)
 4. **Observability page**: Should show MLflow experiments and runs from all workspaces
 
 ## Step 10: Budgets — live view & management (optional)

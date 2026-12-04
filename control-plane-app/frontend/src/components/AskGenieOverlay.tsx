@@ -128,7 +128,7 @@ const ROUTE_SUGGESTIONS: Array<{ match: (p: string) => boolean; questions: strin
       'Show data freshness across all caches',
     ],
   },
-  // Governance (root) — cost and spend focus
+  // Overview (root) — cost and spend focus
   {
     match: p => p === '/' || p.startsWith('/governance'),
     questions: [

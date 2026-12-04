@@ -1,4 +1,4 @@
-/** AI products on Governance › Cost Overview (billing_origin_product values), with a
+/** AI products on Overview › Cost Overview (billing_origin_product values), with a
  *  readable label and one colour each so every chart agrees. Order = display order. */
 export const AI_PRODUCT_META: Array<{ key: string; label: string; color: string }> = [
   { key: 'MODEL_SERVING', label: 'Model Serving', color: '#FF3621' },
