@@ -262,23 +262,153 @@ def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None) -> Di
 
 # ── Spend: unit economics + service-tag attribution ──────────────────────────
 
-def get_unit_economics(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    """$ per 1M tokens and per 1k requests per service (30d, attributed billing)."""
-    if allowed_workspace_ids is not None:
-        return {"restricted": True, "services": []}
-    rows = _q("""SELECT service_name, service_type, cost_usd, requests, input_tokens, output_tokens,
-                        usd_per_1m_tokens, usd_per_1k_requests
-                 FROM uag_service_unit_cost ORDER BY cost_usd DESC LIMIT 200""", {}, "unit economics")
-    return {"restricted": False, "services": rows}
+def _billed_where(win, scope: Optional[List[str]], params: Dict[str, Any], alias: str = "u") -> str:
+    """Date range + workspace scope on billing_gateway_cost_daily."""
+    params["lo"], params["hi"] = win.start, win.end
+    w = f"{alias}.usage_date BETWEEN %(lo)s AND %(hi)s"
+    if scope is not None:
+        params["ws"] = scope
+        w += f" AND {alias}.workspace_id = ANY(%(ws)s)"
+    return w
 
 
-def get_cost_by_service_tag(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Attributed spend rolled up by service tag key/value (30d)."""
-    if allowed_workspace_ids is not None:
-        return {"restricted": True, "tags": []}
-    rows = _q("""SELECT tag_key, tag_value, cost_usd, services, requests
-                 FROM uag_cost_by_service_tag ORDER BY cost_usd DESC LIMIT 500""", {}, "tag spend")
-    return {"restricted": False, "tags": rows}
+def get_unit_economics(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    workspace_ids: Optional[List[str]] = None,
+    allowed_workspace_ids: Optional[List[str]] = None,
+    days: int = 30,
+) -> Dict[str, Any]:
+    """$ per 1M tokens and per 1k requests per service over any date range: billed cost
+    (billing_gateway_cost_daily → service via uag_endpoint_service_map) ÷ the service's
+    tokens and requests (uag_usage_daily_fact), both for the same days and workspaces.
+
+    The usage fact may hold fewer days than billing; the ratio then uses only the days
+    both cover, and ``coverage`` says which."""
+    from backend.utils.time_window import resolve_window
+    win = resolve_window(start_date, end_date, days)
+    scope = _scope(workspace_ids or [], allowed_workspace_ids)
+    out: Dict[str, Any] = {"restricted": False, "window": win.as_dict(), "coverage": None, "services": []}
+    if scope is not None and not scope:
+        return out
+    cov = _q("SELECT MIN(usage_date) AS lo, MAX(usage_date) AS hi FROM uag_usage_daily_fact", {}, "fact coverage")
+    fact_lo = _parse_date(cov[0].get("lo")) if cov else None
+    if fact_lo is None:
+        return out
+    from backend.utils.time_window import TimeWindow
+    eff = TimeWindow(max(win.start, fact_lo), win.end, win.grain)
+    if eff.start > eff.end:
+        return out
+    out["coverage"] = {"start_date": eff.start.isoformat(), "end_date": eff.end.isoformat(),
+                       "partial": eff.start > win.start}
+    cp: Dict[str, Any] = {}
+    cw = _billed_where(eff, scope, cp)
+    cost = {r["service_name"]: r for r in _q(f"""
+        SELECT m.service_name, MAX(m.service_type) AS service_type, SUM(u.total_cost_usd) AS cost_usd
+        FROM billing_gateway_cost_daily u JOIN uag_endpoint_service_map m ON m.endpoint_id = u.endpoint_id
+        WHERE {cw} GROUP BY m.service_name""", cp, "unit economics cost")}
+    up: Dict[str, Any] = {}
+    uw = _billed_where(eff, scope, up, alias="f")
+    usage = {r["service_name"]: r for r in _q(f"""
+        SELECT f.service_name, SUM(f.request_count) AS requests, SUM(f.input_tokens) AS input_tokens,
+               SUM(f.output_tokens) AS output_tokens
+        FROM uag_usage_daily_fact f WHERE {uw} AND f.service_name <> ''
+        GROUP BY f.service_name""", up, "unit economics usage")}
+    rows = []
+    for name, c in cost.items():
+        c_usd = _num(c.get("cost_usd"))
+        if c_usd <= 0:
+            continue
+        u = usage.get(name, {})
+        req, inp, outp = _int(u.get("requests")), _int(u.get("input_tokens")), _int(u.get("output_tokens"))
+        rows.append({"service_name": name, "service_type": c.get("service_type"), "cost_usd": round(c_usd, 4),
+                     "requests": req, "input_tokens": inp, "output_tokens": outp,
+                     "usd_per_1m_tokens": round(c_usd * 1e6 / (inp + outp), 4) if inp + outp else None,
+                     "usd_per_1k_requests": round(c_usd * 1e3 / req, 4) if req else None})
+    out["services"] = sorted(rows, key=lambda r: -r["cost_usd"])[:200]
+    return out
+
+
+def get_tag_spend(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    grain: str = "day",
+    workspace_ids: Optional[List[str]] = None,
+    tag_key: Optional[str] = None,
+    tag_value: Optional[str] = None,
+    allowed_workspace_ids: Optional[List[str]] = None,
+    days: int = 30,
+) -> Dict[str, Any]:
+    """Billed model spend by service tag over any date range and workspace scope.
+
+    - ``options``: every tag key / value on a service that has billed spend in scope,
+      for the searchable picker.
+    - key only → spend per value of that key (a service with several values of the key
+      counts under each).
+    - key + value → that tag's total, trend (by grain), and spend by service, workspace
+      and user."""
+    from backend.utils.time_window import bucket_sql, resolve_window
+    win = resolve_window(start_date, end_date, days, grain)
+    scope = _scope(workspace_ids or [], allowed_workspace_ids)
+    out: Dict[str, Any] = {"restricted": False, "window": win.as_dict(), "tag_key": tag_key or None,
+                           "tag_value": tag_value or None, "options": [], "values": [], "detail": None}
+    if scope is not None and not scope:
+        return out
+    p: Dict[str, Any] = {}
+    w = _billed_where(win, scope, p)
+    svc_cost = f"""svc AS (
+        SELECT m.service_name, SUM(u.total_cost_usd) AS cost
+        FROM billing_gateway_cost_daily u JOIN uag_endpoint_service_map m ON m.endpoint_id = u.endpoint_id
+        WHERE {w} GROUP BY m.service_name)"""
+    out["options"] = [
+        {"tag_key": r["tag_key"], "tag_value": r.get("tag_value"), "services": _int(r.get("services")),
+         "cost_usd": round(_num(r.get("cost_usd")), 2)}
+        for r in _q(f"""WITH {svc_cost}
+                        SELECT t.tag_key, t.tag_value, COUNT(DISTINCT t.service_name) AS services,
+                               SUM(svc.cost) AS cost_usd
+                        FROM uag_service_tags t JOIN svc ON svc.service_name = t.service_name
+                        GROUP BY t.tag_key, t.tag_value ORDER BY cost_usd DESC LIMIT 2000""", p, "tag options")
+    ]
+    if not tag_key:
+        return out
+    p["tk"] = tag_key
+    if not tag_value:
+        out["values"] = [
+            {"tag_value": r.get("tag_value"), "services": _int(r.get("services")),
+             "cost_usd": round(_num(r.get("cost_usd")), 2)}
+            for r in _q(f"""WITH {svc_cost}
+                            SELECT t.tag_value, COUNT(DISTINCT t.service_name) AS services, SUM(svc.cost) AS cost_usd
+                            FROM uag_service_tags t JOIN svc ON svc.service_name = t.service_name
+                            WHERE t.tag_key = %(tk)s
+                            GROUP BY t.tag_value ORDER BY cost_usd DESC""", p, "tag values")
+        ]
+        return out
+    p["tv"] = tag_value
+    tagged = "m.service_name IN (SELECT service_name FROM uag_service_tags WHERE tag_key = %(tk)s AND tag_value = %(tv)s)"
+    base = f"""FROM billing_gateway_cost_daily u JOIN uag_endpoint_service_map m ON m.endpoint_id = u.endpoint_id
+               WHERE {w} AND {tagged}"""
+    bucket = bucket_sql("u.usage_date", win.grain)
+    tot = _q(f"SELECT SUM(u.total_cost_usd) AS cost, COUNT(DISTINCT m.service_name) AS services, "
+             f"COUNT(DISTINCT u.run_by) AS users {base}", p, "tag total")
+    t = tot[0] if tot else {}
+
+    def _rows(sql: str, label: str, key: str) -> List[Dict[str, Any]]:
+        return [{key: r.get("k"), "cost_usd": round(_num(r.get("cost")), 2)} for r in _q(sql, p, label)]
+    out["detail"] = {
+        "total_cost_usd": round(_num(t.get("cost")), 2),
+        "services": _int(t.get("services")),
+        "users": _int(t.get("users")),
+        "trend": [{"period": str(r["k"]), "cost_usd": round(_num(r.get("cost")), 2)}
+                  for r in _q(f"SELECT ({bucket})::TEXT AS k, SUM(u.total_cost_usd) AS cost {base} GROUP BY 1 ORDER BY 1",
+                              p, "tag trend") if r.get("k")],
+        "by_service": _rows(f"SELECT m.service_name AS k, SUM(u.total_cost_usd) AS cost {base} "
+                            "GROUP BY 1 ORDER BY cost DESC LIMIT 25", "tag by service", "service_name"),
+        "by_workspace": _rows(f"SELECT u.workspace_id AS k, SUM(u.total_cost_usd) AS cost {base} "
+                              "GROUP BY 1 ORDER BY cost DESC LIMIT 25", "tag by workspace", "workspace_id"),
+        "by_user": _rows(f"SELECT u.run_by AS k, SUM(u.total_cost_usd) AS cost {base} "
+                         "GROUP BY 1 ORDER BY cost DESC LIMIT 25", "tag by user", "user"),
+    }
+    return out
 
 
 # ── Performance per model ────────────────────────────────────────────────────

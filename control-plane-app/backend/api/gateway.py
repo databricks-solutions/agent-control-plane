@@ -490,16 +490,34 @@ def coding_sessions(user: UserInfo = Depends(get_current_user)):
     return gateway_insights_service.get_coding_sessions(allowed_workspace_ids=get_allowed_workspace_ids(user))
 
 
+def _ws_list(workspace_ids: Optional[str]) -> List[str]:
+    return [w.strip() for w in (workspace_ids or "").split(",") if w.strip()]
+
+
 @router.get("/unit-economics")
-def unit_economics(user: UserInfo = Depends(get_current_user)):
-    """$ per 1M tokens / per 1k requests per Unity Gateway service (30d)."""
-    return gateway_insights_service.get_unit_economics(allowed_workspace_ids=get_allowed_workspace_ids(user))
+def unit_economics(
+    start_date: Optional[str] = Query(None), end_date: Optional[str] = Query(None),
+    workspace_ids: Optional[str] = Query(None, description="comma-separated; intersected with the caller's scope"),
+    user: UserInfo = Depends(get_current_user),
+):
+    """$ per 1M tokens / per 1k requests per Unity Gateway service, any date range."""
+    return gateway_insights_service.get_unit_economics(
+        start_date, end_date, _ws_list(workspace_ids), allowed_workspace_ids=get_allowed_workspace_ids(user))
 
 
 @router.get("/tag-spend")
-def tag_spend(user: UserInfo = Depends(get_current_user)):
-    """Attributed spend by service tag key/value (30d)."""
-    return gateway_insights_service.get_cost_by_service_tag(allowed_workspace_ids=get_allowed_workspace_ids(user))
+def tag_spend(
+    start_date: Optional[str] = Query(None), end_date: Optional[str] = Query(None),
+    grain: str = Query("day", pattern="^(day|week|month)$"),
+    workspace_ids: Optional[str] = Query(None),
+    tag_key: Optional[str] = Query(None), tag_value: Optional[str] = Query(None),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Billed model spend by service tag: picker options, spend per value of a key, or one
+    tag's total, trend and breakdown by service, workspace and user."""
+    return gateway_insights_service.get_tag_spend(
+        start_date, end_date, grain, _ws_list(workspace_ids), tag_key or None, tag_value or None,
+        allowed_workspace_ids=get_allowed_workspace_ids(user))
 
 
 @router.get("/model-performance")

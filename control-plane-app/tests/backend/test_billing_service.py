@@ -75,7 +75,7 @@ def _happy_routes():
         ("GROUP BY sku_name", [{"sku_name": "SERVERLESS_REAL_TIME_INFERENCE", "total_dbus": 12.5, "total_cost_usd": 40.25}]),
         ("GROUP BY billing_origin_product ORDER BY", [{"product": "MODEL_SERVING", "total_dbus": 1, "total_cost_usd": 20, "workspaces": 1},
                                                       {"product": "VECTOR_SEARCH", "total_dbus": 1, "total_cost_usd": 5, "workspaces": 1}]),
-        ("GROUP BY usage_date, billing_origin_product", [{"day": "2026-12-01", "product": "MODEL_SERVING", "total_cost_usd": 20}]),
+        ("GROUP BY 1, billing_origin_product", [{"day": "2026-12-01", "product": "MODEL_SERVING", "total_cost_usd": 20}]),
         ("GROUP BY c.principal, c.product", [{"principal": "alice@x", "product": "MODEL_SERVING", "basis": "invoked", "total_cost_usd": 9},
                                              {"principal": "alice@x", "product": "GENIE", "basis": "run_as", "total_cost_usd": 1},
                                              {"principal": "bob@x", "product": "VECTOR_SEARCH", "basis": "owner", "total_cost_usd": 4}]),
@@ -87,7 +87,7 @@ def _happy_routes():
     ]
 
 
-def _run_page(cur, allowed=None, workspace_id=None, days=30):
+def _run_page(cur, allowed=None, workspace_id=None, days=30, **kw):
     from backend.services import billing_service as b
 
     conn = MagicMock()
@@ -100,7 +100,7 @@ def _run_page(cur, allowed=None, workspace_id=None, days=30):
     with patch.object(b.DatabasePool, "get_connection", _conn), \
          patch.object(b, "maybe_refresh_async", lambda *a, **k: None), \
          patch.object(b, "get_current_workspace_id", lambda: "ws-home"):
-        return b.get_all_page_data(days=days, workspace_id=workspace_id, allowed_workspace_ids=allowed)
+        return b.get_all_page_data(days=days, workspace_id=workspace_id, allowed_workspace_ids=allowed, **kw)
 
 
 class TestRefreshIsNowANoOp:
@@ -178,7 +178,7 @@ class TestGetAllPageDataShape:
     def test_response_keys_are_gateway_only(self):
         out = _run_page(_FakeCursor(_happy_routes()))
         assert set(out) == {
-            "current_workspace_id", "cache_status", "workspaces", "summary", "by_sku",
+            "current_workspace_id", "window", "cache_status", "workspaces", "summary", "by_sku",
             "ai_products", "ai_daily", "ai_users",
             "cost_by_service", "cost_by_user_service", "external_model_spend",
         }
@@ -202,18 +202,33 @@ class TestGetAllPageDataShape:
         assert u["users"][0]["products"] == {"MODEL_SERVING": 9.0, "GENIE": 1.0} and u["users"][0]["total_cost_usd"] == 10.0
         assert u["users"][0]["basis"] == "mixed" and u["users"][1]["basis"] == "owner"
 
-    def test_ai_user_window_snaps_up(self):
+    def test_explicit_range_and_grain_drive_every_dated_read(self):
+        from datetime import date
         cur = _FakeCursor(_happy_routes())
-        out = _run_page(cur, days=14)
-        assert out["ai_users"]["window_days"] == 30
-        assert any("window_days = %s" in s and p and p[0] == 30 for s, p in cur.log)
+        out = _run_page(cur, start_date="2026-11-01", end_date="2026-11-14", grain="week")
+        assert out["window"]["start_date"] == "2026-11-01" and out["window"]["days"] == 14
+        assert out["ai_users"]["window_days"] == 14
+        dated = [(s, p) for s, p in cur.log if "BETWEEN %s AND %s" in s]
+        assert len(dated) >= 8
+        assert all(date(2026, 11, 1) in p and date(2026, 11, 14) in p for s, p in dated)
+        assert not any("CURRENT_DATE" in s for s, _ in cur.log if "billing_" in s and "cache_meta" not in s)
+        daily = [s for s, _ in cur.log if "GROUP BY 1, billing_origin_product" in s][0]
+        assert "date_trunc('week', usage_date)::date" in daily
+        assert any("FROM billing_ai_user_daily" in s for s, _ in cur.log)
+
+    def test_basis_mixed_when_one_product_has_several(self):
+        routes = [r for r in _happy_routes() if r[0] != "GROUP BY c.principal, c.product"]
+        routes.insert(0, ("GROUP BY c.principal, c.product", [
+            {"principal": "carol@x", "product": "MODEL_SERVING", "basis": "invoked", "bases": 2, "total_cost_usd": 3}]))
+        out = _run_page(_FakeCursor(routes))
+        assert out["ai_users"]["users"][0]["basis"] == "mixed"
 
     def test_ai_products_filter_to_ai_set(self):
         from backend.services import billing_service as b
         cur = _FakeCursor(_happy_routes())
         _run_page(cur)
         q = [(s, p) for s, p in cur.log if "billing_origin_product = ANY(%s)" in s]
-        assert q and all(list(p)[1] == list(b.AI_PRODUCTS) for _, p in q)
+        assert q and all(list(p)[2] == list(b.AI_PRODUCTS) for _, p in q)
         assert "APPS" not in b.AI_PRODUCTS and "SQL" not in b.AI_PRODUCTS
 
     def test_no_v1_table_is_read_by_governance_page(self):
@@ -234,7 +249,7 @@ class TestPageDataScoping:
 
     def _scoped_reads(self, cur):
         return [(s, p) for s, p in cur.log
-                if any(t in s for t in ("billing_gateway_cost_daily", "billing_ai_user_cost", "billing_product_daily"))
+                if any(t in s for t in ("billing_gateway_cost_daily", "billing_ai_user_daily", "billing_product_daily"))
                 and s.split()[0] not in ("SAVEPOINT", "RELEASE", "ROLLBACK")]
 
     def test_scoped_caller_filters_every_workspace_keyed_read(self):
@@ -299,7 +314,7 @@ class TestMissingGatewayTables:
     block, roll back only its SAVEPOINT, and leave the rest of the page-data read intact."""
 
     def test_missing_ai_user_table_empties_only_the_user_block(self):
-        cur = _FakeCursor(_happy_routes(), fail=["FROM billing_ai_user_cost"])
+        cur = _FakeCursor(_happy_routes(), fail=["FROM billing_ai_user_daily"])
         out = _run_page(cur, allowed=None)
         assert out["ai_users"]["users"] == [] and out["ai_users"]["attributed_usd"] == 0.0
         # the rest of the page still populated
@@ -390,4 +405,4 @@ class TestCostByServiceSavepoint:
         assert len(svc) == 2
         for sql, params in svc:
             assert "u.workspace_id = ANY(%s)" in sql
-            assert params == (30, ["ws1"])
+            assert len(params) == 3 and params[2] == ["ws1"]  # (start, end, workspaces)

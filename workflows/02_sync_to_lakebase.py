@@ -2130,7 +2130,7 @@ except Exception as exc:
     print(f"  ⚠️  model_services_inventory sync failed: {exc}")
 
 
-def _mirror(delta_table: str, pg_table: str, ddl: str, cols: list) -> int:
+def _mirror(delta_table: str, pg_table: str, ddl: str, cols: list, page_size: int = 500) -> int:
     """Delta → Lakebase mirror for a small, workflow-owned table: read Delta FIRST,
     then TRUNCATE + INSERT in one transaction (a failed read never empties the
     Lakebase copy). Missing Delta table / any error → rollback, keep previous."""
@@ -2148,13 +2148,107 @@ def _mirror(delta_table: str, pg_table: str, ddl: str, cols: list) -> int:
             if values:
                 execute_values(cur,
                     f"INSERT INTO {pg_table} ({', '.join(cols)}, last_synced) VALUES %s",
-                    values, page_size=500)
+                    values, page_size=page_size)
         uag_conn.commit()
         print(f"  ✅ {len(values)} rows synced")
         return len(values)
     except Exception as exc:
         uag_conn.rollback()
         print(f"  ⚠️  {pg_table} sync failed: {exc}")
+        return 0
+
+
+def _billing_refresh_window():
+    """('incremental', cutoff) when 09_discover_billing ran incrementally in this job run;
+    otherwise ('full', None) — including when this task runs on its own."""
+    try:
+        mode = dbutils.jobs.taskValues.get(taskKey="discover_billing", key="billing_mode",
+                                           default="full", debugValue="full")
+        cutoff = dbutils.jobs.taskValues.get(taskKey="discover_billing", key="billing_cutoff",
+                                             default="", debugValue="")
+    except Exception:
+        return "full", None
+    return ("incremental", cutoff) if mode == "incremental" and cutoff else ("full", None)
+
+
+BILLING_SYNC_MODE, BILLING_SYNC_CUTOFF = _billing_refresh_window()
+print(f"Billing sync: {BILLING_SYNC_MODE}" + (f" from {BILLING_SYNC_CUTOFF}" if BILLING_SYNC_CUTOFF else ""))
+
+
+def _sync_window(conn, delta_table: str, pg_table: str, cols: list, cutoff: str, row_to_tuple=None,
+                 page_size: int = 5000) -> int:
+    """Incremental Delta → Lakebase: replace only rows with usage_date >= cutoff, in one
+    transaction (DELETE + INSERT; readers see the previous rows until it commits)."""
+    print(f"▸ Syncing {delta_table} → {pg_table} (days from {cutoff}) ...")
+    try:
+        conn.rollback()
+        src = spark.read.table(delta_table).where(f"usage_date >= '{cutoff}'").collect()
+        to_t = row_to_tuple or (lambda r: tuple(getattr(r, c, None) for c in cols) + (now,))
+        values = [to_t(r) for r in src]
+        with conn.cursor() as cur:
+            cur.execute(f"DELETE FROM {pg_table} WHERE usage_date >= %s::date", (cutoff,))
+            if values:
+                execute_values(cur, f"INSERT INTO {pg_table} ({', '.join(cols)}, last_synced) VALUES %s",
+                               values, page_size=page_size)
+        conn.commit()
+        print(f"  ✅ {len(values)} rows synced")
+        return len(values)
+    except Exception as exc:
+        conn.rollback()
+        print(f"  ⚠️  {pg_table} incremental sync failed (previous rows kept): {exc}")
+        return 0
+
+
+def _mirror_swap(delta_table: str, pg_table: str, columns_ddl: str, cols: list,
+                 indexes: tuple = (), batch: int = 5000) -> int:
+    """Delta → Lakebase for a LARGE table (≈1M+ rows). Streams Delta rows in batches
+    (toLocalIterator, not collect) into `<pg_table>_staging`, then swaps it in with a
+    rename in one short transaction: readers keep the previous copy while it loads, a
+    failed load leaves the previous copy in place, and nothing sits truncated."""
+    staging, old = f"{pg_table}_staging", f"{pg_table}_old"
+    print(f"▸ Syncing {delta_table} → {pg_table} (staging swap) ...")
+    try:
+        with uag_conn.cursor() as cur:
+            cur.execute(f"DROP TABLE IF EXISTS {staging}")
+            cur.execute(f"CREATE TABLE {staging} ({columns_ddl})")
+        uag_conn.commit()
+        n, buf = 0, []
+        insert = f"INSERT INTO {staging} ({', '.join(cols)}, last_synced) VALUES %s"
+        for r in spark.read.table(delta_table).toLocalIterator():
+            buf.append(tuple(getattr(r, c, None) for c in cols) + (now,))
+            if len(buf) >= batch:
+                with uag_conn.cursor() as cur:
+                    execute_values(cur, insert, buf, page_size=batch)
+                uag_conn.commit()
+                n += len(buf)
+                buf = []
+        if buf:
+            with uag_conn.cursor() as cur:
+                execute_values(cur, insert, buf, page_size=batch)
+            uag_conn.commit()
+            n += len(buf)
+        with uag_conn.cursor() as cur:
+            for name, expr in indexes:
+                cur.execute(f"CREATE INDEX IF NOT EXISTS {name}_staging ON {staging} {expr}")
+            cur.execute(f"DROP TABLE IF EXISTS {old}")
+            cur.execute(f"ALTER TABLE IF EXISTS {pg_table} RENAME TO {old}")
+            cur.execute(f"ALTER TABLE {staging} RENAME TO {pg_table}")
+            for name, _ in indexes:
+                cur.execute(f"DROP INDEX IF EXISTS {name}")
+                cur.execute(f"ALTER INDEX {name}_staging RENAME TO {name}")
+            cur.execute(f"DROP TABLE IF EXISTS {old}")
+        uag_conn.commit()
+        print(f"  ✅ {n} rows synced")
+        return n
+    except Exception as exc:
+        uag_conn.rollback()
+        print(f"  ⚠️  {pg_table} sync failed (previous copy kept): {exc}")
+        try:
+            with uag_conn.cursor() as cur:
+                cur.execute(f"DROP TABLE IF EXISTS {staging}")
+            uag_conn.commit()
+        except Exception:
+            uag_conn.rollback()
         return 0
 
 
@@ -2365,7 +2459,12 @@ for _tbl, _ddl, _cols in _PARITY:
 
 # Migration-readiness / billing tables added with the Unity Gateway v3-only pass.
 # Sync via the same _mirror helper (must run before uag_conn.close()).
-gw_cost_daily_count = _mirror(
+_GW_COST_COLS = ["usage_date", "workspace_id", "endpoint_id", "sku_name", "run_by", "total_dbus", "total_cost_usd",
+                 "discovered_at"]
+gw_cost_daily_count = _sync_window(
+    uag_conn, f"{CATALOG}.{SCHEMA}.billing_gateway_cost_daily", "billing_gateway_cost_daily",
+    _GW_COST_COLS, BILLING_SYNC_CUTOFF,
+) if BILLING_SYNC_MODE == "incremental" else _mirror(
     f"{CATALOG}.{SCHEMA}.billing_gateway_cost_daily", "billing_gateway_cost_daily",
     """CREATE TABLE IF NOT EXISTS billing_gateway_cost_daily (
         usage_date     DATE          NOT NULL,
@@ -2382,22 +2481,33 @@ gw_cost_daily_count = _mirror(
      "discovered_at"],
 )
 
-# AI-product spend per user, 7 / 30 / 90-day windows (Governance › Cost Overview) — workflow 09.
-ai_user_cost_count = _mirror(
-    f"{CATALOG}.{SCHEMA}.billing_ai_user_cost", "billing_ai_user_cost",
-    """CREATE TABLE IF NOT EXISTS billing_ai_user_cost (
-        window_days    INT           NOT NULL,
-        workspace_id   TEXT          NOT NULL,
-        product        TEXT          NOT NULL,
-        principal      TEXT          NOT NULL DEFAULT '',
-        basis          TEXT          NOT NULL DEFAULT 'none',
-        total_dbus     NUMERIC(18,4) NOT NULL DEFAULT 0,
-        total_cost_usd NUMERIC(18,4) NOT NULL DEFAULT 0,
-        discovered_at  TIMESTAMP WITH TIME ZONE,
-        last_synced    TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-        PRIMARY KEY (window_days, workspace_id, product, principal, basis))""",
-    ["window_days", "workspace_id", "product", "principal", "basis", "total_dbus", "total_cost_usd", "discovered_at"],
+# AI-product spend per user per day (Overview › Cost Overview, any date range) — workflow 09.
+# ~1.25M rows for 12 months on a large account → staging swap, not _mirror.
+_AI_USER_COLS = ["usage_date", "workspace_id", "product", "principal", "basis", "total_dbus", "total_cost_usd",
+                 "discovered_at"]
+ai_user_cost_count = _sync_window(
+    uag_conn, f"{CATALOG}.{SCHEMA}.billing_ai_user_daily", "billing_ai_user_daily",
+    _AI_USER_COLS, BILLING_SYNC_CUTOFF,
+) if BILLING_SYNC_MODE == "incremental" else _mirror_swap(
+    f"{CATALOG}.{SCHEMA}.billing_ai_user_daily", "billing_ai_user_daily",
+    """usage_date     DATE          NOT NULL,
+       workspace_id   TEXT          NOT NULL,
+       product        TEXT          NOT NULL,
+       principal      TEXT          NOT NULL DEFAULT '',
+       basis          TEXT          NOT NULL DEFAULT 'none',
+       total_dbus     NUMERIC(18,4) NOT NULL DEFAULT 0,
+       total_cost_usd NUMERIC(18,4) NOT NULL DEFAULT 0,
+       discovered_at  TIMESTAMP WITH TIME ZONE,
+       last_synced    TIMESTAMP WITH TIME ZONE DEFAULT NOW()""",
+    ["usage_date", "workspace_id", "product", "principal", "basis", "total_dbus", "total_cost_usd", "discovered_at"],
+    indexes=(("billing_ai_user_daily_date_idx", "(usage_date)"),),
 )
+try:
+    with uag_conn.cursor() as cur:
+        cur.execute("DROP TABLE IF EXISTS billing_ai_user_cost")  # replaced by billing_ai_user_daily
+    uag_conn.commit()
+except Exception:
+    uag_conn.rollback()
 
 # Legacy (v1) traffic the gateway did NOT log, last 30d — migration-readiness panel
 # on the Legacy AI Gateway tab. Written by 06_discover_gateway_usage.
@@ -2891,21 +3001,46 @@ btd_count = _sync_billing_full_refresh(
     "token_daily", "token-usage rows",
 )
 
-# Sync billing_product_daily
-print(f"▸ Syncing {BPD_TABLE} → billing_product_daily ...")
-bpd_count = _sync_billing_full_refresh(
-    billing_conn, "billing_product_daily", BPD_TABLE,
-    """INSERT INTO billing_product_daily
-       (usage_date, workspace_id, billing_origin_product, total_dbus, total_cost_usd, last_synced)
-       VALUES %s
-       ON CONFLICT (usage_date, workspace_id, billing_origin_product) DO UPDATE SET
-           total_dbus = EXCLUDED.total_dbus,
-           total_cost_usd = EXCLUDED.total_cost_usd,
-           last_synced = NOW()""",
-    lambda r: (r.usage_date, r.workspace_id, r.billing_origin_product,
-               float(r.total_dbus or 0), float(r.total_cost_usd or 0), now),
-    "product_daily", "product-cost rows",
-)
+# Sync billing_product_daily (~4M rows for 12 months on a large account). Incremental runs
+# replace only the changed days; a full refresh streams Delta in batches and replaces the
+# table with DELETE + INSERT in one transaction (no TRUNCATE lock, readers keep the old
+# rows until commit; the table may be app-owned, so no rename swap).
+_bpd_row = lambda r: (r.usage_date, r.workspace_id, r.billing_origin_product,
+                      float(r.total_dbus or 0), float(r.total_cost_usd or 0), now)
+_BPD_COLS = ["usage_date", "workspace_id", "billing_origin_product", "total_dbus", "total_cost_usd"]
+if BILLING_SYNC_MODE == "incremental":
+    bpd_count = _sync_window(billing_conn, BPD_TABLE, "billing_product_daily", _BPD_COLS,
+                             BILLING_SYNC_CUTOFF, row_to_tuple=_bpd_row)
+else:
+    print(f"▸ Syncing {BPD_TABLE} → billing_product_daily (full, streamed) ...")
+    bpd_count = 0
+    try:
+        billing_conn.rollback()
+        _bpd_df = spark.read.table(BPD_TABLE)
+        if _bpd_df.limit(1).count() == 0:
+            print("  ⚠️  billing_product_daily: Delta is empty — preserving last-good table")
+        else:
+            _ins = (f"INSERT INTO billing_product_daily ({', '.join(_BPD_COLS)}, last_synced) VALUES %s")
+            with billing_conn.cursor() as cur:
+                cur.execute("DELETE FROM billing_product_daily")
+                buf = []
+                for r in _bpd_df.toLocalIterator():
+                    buf.append(_bpd_row(r))
+                    if len(buf) >= 5000:
+                        execute_values(cur, _ins, buf, page_size=5000)
+                        bpd_count += len(buf)
+                        buf = []
+                if buf:
+                    execute_values(cur, _ins, buf, page_size=5000)
+                    bpd_count += len(buf)
+            billing_conn.commit()
+            print(f"  ✅ {bpd_count} product-cost rows synced")
+    except Exception as exc:
+        billing_conn.rollback()
+        bpd_count = 0
+        print(f"  ⚠️  billing_product_daily sync failed (previous rows kept): {exc}")
+if bpd_count:
+    _stamp_cache_meta(billing_conn, "product_daily", bpd_count)
 
 # Sync billing_user_endpoint_daily
 print(f"▸ Syncing {BUED_TABLE} → billing_user_endpoint_daily ...")

@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Date range picker with day / week / month grouping** (Overview). Presets for the last
+  7, 14 and 28 days, 3, 6 and 12 months, month to date and last month, plus any custom
+  from–to range; the choice is remembered per page. Every Overview card follows it,
+  including Model Spend by Model Creator and Unit Economics, which used to be fixed at
+  30 days. Billing history kept by the app grows from 90 days to 12 months.
+- **Spend by Service Tag, rebuilt.** A searchable picker over tag keys and key = value
+  pairs. Pick a key to compare its values, or a key = value for that tag's spend, trend
+  and spend by service, workspace and user — for the selected dates and workspaces
+  (it used to be 30 days, account-wide only).
 - **Model spend by user** (Governance › By Gateway Service). Every person and service
   principal calling Unity Gateway in the last 30 days, with estimated spend (tokens ×
   each model's $/token) next to billed spend, share, active days, average daily spend,
@@ -100,6 +109,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   activity card on Tools (it lives on Unity Gateway › Usage).
 
 ### Fixed
+- By Gateway Service: "Model Spend via Unity Gateway" and "Top Service Share" summed only
+  the 50 largest services; they now use the full total.
+- Unit Economics follows the workspace filter (it ignored it before).
 - **Estimated model spend was rounded to $0 or $1 per million tokens.** The per-endpoint
   $/token behind Usage Explorer spend, the model-creator card and coding-session spend
   was computed in DECIMAL with six decimal places, so e.g. Claude Opus 5.5 came out at

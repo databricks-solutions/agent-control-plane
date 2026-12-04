@@ -960,21 +960,56 @@ export interface UnitEconomicsRow {
   input_tokens: number; output_tokens: number; usd_per_1m_tokens: number | null; usd_per_1k_requests: number | null
 }
 
-export function useUnitEconomics() {
+/** Date range sent by every view with a time picker. */
+export interface RangeParams { start: string; end: string; grain?: 'day' | 'week' | 'month' }
+
+const rangeParams = (r: RangeParams, workspaceIds?: string[] | null): Record<string, string> => {
+  const p: Record<string, string> = { start_date: r.start, end_date: r.end }
+  if (r.grain) p.grain = r.grain
+  if (workspaceIds && workspaceIds.length) p.workspace_ids = workspaceIds.join(',')
+  return p
+}
+
+export interface WindowInfo { start_date: string; end_date: string; grain: string; days: number }
+
+export interface UnitEconomics {
+  restricted: boolean; window: WindowInfo; services: UnitEconomicsRow[]
+  coverage: { start_date: string; end_date: string; partial: boolean } | null
+}
+
+export function useUnitEconomics(range: RangeParams, workspaceIds?: string[] | null) {
+  const params = rangeParams({ start: range.start, end: range.end }, workspaceIds)
   return useQuery({
-    queryKey: ['gateway', 'unit-economics'],
-    queryFn: async () => (await apiClient.get('/gateway/unit-economics')).data as { restricted: boolean; services: UnitEconomicsRow[] },
+    queryKey: ['gateway', 'unit-economics', params],
+    queryFn: async () => (await apiClient.get('/gateway/unit-economics', { params })).data as UnitEconomics,
     staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
   })
 }
 
-export interface TagSpendRow { tag_key: string; tag_value: string; cost_usd: number; services: number; requests: number }
+export interface TagOption { tag_key: string; tag_value: string | null; services: number; cost_usd: number }
+export interface TagSpend {
+  restricted: boolean; window: WindowInfo; tag_key: string | null; tag_value: string | null
+  options: TagOption[]
+  values: Array<{ tag_value: string | null; services: number; cost_usd: number }>
+  detail: null | {
+    total_cost_usd: number; services: number; users: number
+    trend: Array<{ period: string; cost_usd: number }>
+    by_service: Array<{ service_name: string; cost_usd: number }>
+    by_workspace: Array<{ workspace_id: string; cost_usd: number }>
+    by_user: Array<{ user: string; cost_usd: number }>
+  }
+}
 
-export function useTagSpend() {
+export function useTagSpend(range: RangeParams, workspaceIds: string[] | null, tagKey?: string, tagValue?: string) {
+  const params = rangeParams(range, workspaceIds)
+  if (tagKey) params.tag_key = tagKey
+  if (tagKey && tagValue) params.tag_value = tagValue
   return useQuery({
-    queryKey: ['gateway', 'tag-spend'],
-    queryFn: async () => (await apiClient.get('/gateway/tag-spend')).data as { restricted: boolean; tags: TagSpendRow[] },
+    queryKey: ['gateway', 'tag-spend', params],
+    queryFn: async () => (await apiClient.get('/gateway/tag-spend', { params })).data as TagSpend,
     staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
   })
 }
 
@@ -1447,6 +1482,8 @@ export function useSearchPrincipals(query: string, type?: string) {
  *  from uag_usage_daily_fact (30-day window). Non-gateway serving spend is not here. */
 export interface BillingPageData {
   current_workspace_id: string | null
+  /** the date range the server applied (clamped to the data kept) */
+  window?: WindowInfo | null
   cache_status: { is_refreshing: boolean; caches: Record<string, { last_refreshed: string | null; rows_loaded?: number }> }
   /** Workspaces with gateway cost in the window (picker source) */
   workspaces: Array<{ workspace_id: string; total_dbus: string; endpoint_count: string }>
@@ -1520,12 +1557,12 @@ export interface ExternalModelSpendRow {
  * Runs ~12 small queries on 1 DB connection (~1 s) instead of that many
  * parallel requests each opening a new connection (~14 s from local dev).
  */
-export function useBillingPageData(days = 30, workspaceIds?: string[] | null) {
+export function useBillingPageData(range: RangeParams, workspaceIds?: string[] | null) {
+  const params = rangeParams(range, workspaceIds)
   return useQuery({
-    queryKey: ['billing', 'page-data', days, (workspaceIds || []).join(',')],
+    queryKey: ['billing', 'page-data', params],
+    placeholderData: (prev) => prev,
     queryFn: async () => {
-      const params: any = { days }
-      if (workspaceIds && workspaceIds.length) params.workspace_ids = workspaceIds.join(',')
       const { data } = await apiClient.get('/billing/page-data', { params })
       // Ensure all array fields have defaults to prevent .map() crashes
       return {
