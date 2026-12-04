@@ -855,8 +855,9 @@ if gw_cost_rows:
 elif gw_cost_rows is None and spark.catalog.tableExists(GATEWAY_COST_TABLE):
     print(f"  ↺ keeping previous snapshot of {GATEWAY_COST_TABLE}")
 else:
-    spark.createDataFrame([], GATEWAY_COST_SCHEMA).write.mode("overwrite").saveAsTable(GATEWAY_COST_TABLE)
-    print(f"ℹ️  0 rows — empty {GATEWAY_COST_TABLE} written")
+    # Incremental: an empty result clears only the re-read days, never the 12 months.
+    _write_window(spark.createDataFrame([], GATEWAY_COST_SCHEMA), GATEWAY_COST_TABLE)
+    print(f"ℹ️  0 rows — {GATEWAY_COST_TABLE} days from {WINDOW_CUTOFF} cleared ({BILLING_MODE})")
 
 
 # COMMAND ----------
