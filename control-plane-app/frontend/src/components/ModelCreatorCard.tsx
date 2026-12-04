@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { bucketLabel, bucketStart, type Grain } from '@/lib/timeRange'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { StackedBarChart } from '@/components/charts/StackedBarChart'
 import { MODEL_CREATOR_COLORS, sortCreators } from '@/lib/modelCreator'
@@ -28,12 +29,15 @@ export function ModelCreatorCard({
   totals,
   trend,
   defaultMetric = 'requests',
+  grain = 'day',
 }: {
   title?: string
   subtitle?: string
   totals: ModelCreatorRow[]
   trend: Array<ModelCreatorRow & { usage_date: string }>
   defaultMetric?: Metric
+  /** roll the daily trend up to week / month */
+  grain?: Grain
 }) {
   const [metric, setMetric] = useState<Metric>(defaultMetric)
   const cc = useChartColor()
@@ -42,11 +46,12 @@ export function ModelCreatorCard({
   const series = useMemo(() => {
     const byDay: Record<string, Record<string, number | string>> = {}
     for (const r of trend) {
-      const d = byDay[r.usage_date] || (byDay[r.usage_date] = { day: r.usage_date.slice(5) })
+      const k = bucketStart(r.usage_date, grain)
+      const d = byDay[k] || (byDay[k] = { day: bucketLabel(k, grain) })
       d[r.creator] = Number(d[r.creator] || 0) + Number(r[metric] || 0)
     }
     return Object.keys(byDay).sort().map((k) => byDay[k])
-  }, [trend, metric])
+  }, [trend, metric, grain])
 
   const sum = (m: Metric) => totals.reduce((s, t) => s + Number(t[m] || 0), 0)
   const share = (t: ModelCreatorRow, m: Metric) => {

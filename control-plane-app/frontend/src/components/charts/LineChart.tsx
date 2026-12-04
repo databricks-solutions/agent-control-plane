@@ -12,6 +12,7 @@ import { format } from 'date-fns'
 import { LazyChart } from './LazyChart'
 import { useChartColor } from '@/lib/useChartColor'
 import { DB_RED, DB_GRID, DB_AXIS_TEXT, DB_COLORS } from '@/lib/brand'
+import { bucketLabel, type Grain } from '@/lib/timeRange'
 
 interface LineChartProps {
   data: Array<{ timestamp: string; value: number; label?: string }>
@@ -25,6 +26,8 @@ interface LineChartProps {
   valueFormatter?: (v: any) => string
   /** Formatter for tooltip values (full precision, defaults to valueFormatter). */
   tooltipFormatter?: (v: any) => string
+  /** Bucket the timestamps are at: labels become "Nov 3" (day / week start) or "Nov 26" (month). */
+  grain?: Grain
 }
 
 export function LineChart({
@@ -36,11 +39,13 @@ export function LineChart({
   height = 300,
   valueFormatter,
   tooltipFormatter,
+  grain,
 }: LineChartProps) {
   const cc = useChartColor()
   const chartData = data.map((item) => ({
     ...item,
-    time: format(new Date(item.timestamp), 'MMM dd'),
+    // With a grain, parse YYYY-MM-DD as a local day (new Date() reads it as UTC and can shift it).
+    time: grain ? bucketLabel(String(item.timestamp), grain) : format(new Date(item.timestamp), 'MMM dd'),
   }))
 
   const mainColor = color ?? DB_RED

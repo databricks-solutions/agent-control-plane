@@ -7,9 +7,21 @@ import logging
 from fastapi import APIRouter, Depends, Query
 from backend.utils.auth import get_current_user, UserInfo
 from backend.utils.access_scope import get_allowed_workspace_ids
-from typing import Dict, Any, List
+from typing import Dict, Any, List, Optional
 from backend.database import execute_query
 from backend.services.access_service import get_all_principals
+from backend.utils.time_window import resolve_window
+import contextvars
+
+# Per-request date window set by the route (start_date / end_date); every usage_date
+# filter below reads it, falling back to "the last `days` days".
+_WINDOW: "contextvars.ContextVar" = contextvars.ContextVar("ua_window", default=None)
+
+
+def _lohi(days: int):
+    start, end = _WINDOW.get() or (None, None)
+    w = resolve_window(start, end, days, max_days=365)
+    return (w.start, w.end)
 
 logger = logging.getLogger(__name__)
 
@@ -28,8 +40,8 @@ def _get_user_kpis(days: int) -> Dict[str, Any]:
                 COALESCE(SUM(total_tokens), 0) AS total_tokens,
                 COUNT(DISTINCT endpoint_name) AS unique_agents
                FROM user_analytics_daily
-               WHERE usage_date >= CURRENT_DATE - INTERVAL '%s days'""",
-            (days,),
+               WHERE usage_date BETWEEN %s AND %s""",
+            _lohi(days),
         )
     except Exception as exc:
         logger.warning("User KPIs cache read failed: %s", exc)
@@ -59,9 +71,9 @@ def _get_user_costs(days: int) -> Dict[str, float]:
         rows = execute_query(
             """SELECT run_by, SUM(total_cost_usd) AS cost
                FROM billing_user_cost_daily
-               WHERE usage_date >= CURRENT_DATE - INTERVAL '%s days' AND run_by <> ''
+               WHERE usage_date BETWEEN %s AND %s AND run_by <> ''
                GROUP BY run_by""",
-            (days,),
+            _lohi(days),
         )
     except Exception as exc:
         logger.warning("User cost cache read failed: %s", exc)
@@ -80,9 +92,9 @@ def _get_top_users(days: int, limit: int = 50) -> List[Dict[str, Any]]:
                       MAX(usage_date) AS last_active,
                       ARRAY_AGG(DISTINCT endpoint_name) AS agent_list
                FROM user_analytics_daily
-               WHERE usage_date >= CURRENT_DATE - INTERVAL '%s days'
+               WHERE usage_date BETWEEN %s AND %s
                GROUP BY requester ORDER BY request_count DESC LIMIT %s""",
-            (days, limit),
+            (*_lohi(days), limit),
         )
     except Exception as exc:
         logger.warning("Top users cache read failed: %s", exc)
@@ -131,9 +143,9 @@ def _get_daily_active_users(days: int) -> List[Dict[str, Any]]:
                       COUNT(DISTINCT requester) AS active_users,
                       SUM(request_count) AS requests
                FROM user_analytics_daily
-               WHERE usage_date >= CURRENT_DATE - INTERVAL '%s days'
+               WHERE usage_date BETWEEN %s AND %s
                GROUP BY usage_date ORDER BY usage_date""",
-            (days,),
+            _lohi(days),
         )
     except Exception as exc:
         logger.warning("Daily active users cache read failed: %s", exc)
@@ -149,10 +161,10 @@ def _get_user_agent_matrix(days: int) -> List[Dict[str, Any]]:
             """SELECT requester AS user_id, endpoint_name AS agent_id,
                       SUM(request_count) AS request_count
                FROM user_analytics_daily
-               WHERE usage_date >= CURRENT_DATE - INTERVAL '%s days'
+               WHERE usage_date BETWEEN %s AND %s
                GROUP BY requester, endpoint_name
                ORDER BY request_count DESC LIMIT 500""",
-            (days,),
+            _lohi(days),
         )
     except Exception as exc:
         logger.warning("User agent matrix cache read failed: %s", exc)
@@ -168,7 +180,7 @@ def _get_requests_per_user_distribution(days: int) -> List[Dict[str, Any]]:
             """WITH per_user AS (
                 SELECT requester, SUM(request_count) AS cnt
                 FROM user_analytics_daily
-                WHERE usage_date >= CURRENT_DATE - INTERVAL '%s days'
+                WHERE usage_date BETWEEN %s AND %s
                 GROUP BY requester
             )
             SELECT
@@ -180,7 +192,7 @@ def _get_requests_per_user_distribution(days: int) -> List[Dict[str, Any]]:
                      ELSE '100K+' END AS bucket,
                 COUNT(*) AS user_count
             FROM per_user GROUP BY bucket ORDER BY MIN(cnt)""",
-            (days,),
+            _lohi(days),
         )
     except Exception as exc:
         logger.warning("Distribution cache read failed: %s", exc)
@@ -203,6 +215,8 @@ _EMPTY_PAGE_DATA: Dict[str, Any] = {
 @router.get("/page-data")
 def user_analytics_page_data(
     days: int = Query(default=30, ge=1, le=365),
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD; overrides days"),
+    end_date: Optional[str] = Query(None),
     user: UserInfo = Depends(get_current_user),
 ) -> Dict[str, Any]:
     """Composite endpoint returning all data for the User Analytics page (from cache).
@@ -219,6 +233,7 @@ def user_analytics_page_data(
     allowed = get_allowed_workspace_ids(user)
     if allowed is not None:
         return _EMPTY_PAGE_DATA
+    _WINDOW.set((start_date, end_date) if (start_date or end_date) else None)
 
     principals = []
     try:

@@ -123,11 +123,14 @@ export function bucketStart(day: string, grain: Grain): string {
 /** "Daily" / "Weekly" / "Monthly" for chart titles. */
 export const grainAdjective = (grain: Grain) => (grain === 'month' ? 'Monthly' : grain === 'week' ? 'Weekly' : 'Daily')
 
+export type RollupHow = 'sum' | 'max' | Record<string, 'sum' | 'max'>
+
 /**
  * Roll daily rows ({ date, ...numbers }) up to the grain. Flows (cost, queries) are summed;
- * pass `how = 'max'` for gauges (peak connections, database size) where adding days is wrong.
+ * pass `how = 'max'` for gauges (peak connections, database size, distinct users per day)
+ * where adding days is wrong, or a per-field map such as `{ users: 'max' }` (others sum).
  */
-export function rollupByGrain<T extends { date: string }>(rows: T[], grain: Grain, how: 'sum' | 'max' = 'sum'): T[] {
+export function rollupByGrain<T extends { date: string }>(rows: T[], grain: Grain, how: RollupHow = 'sum'): T[] {
   if (grain === 'day') return rows
   const out: Record<string, Record<string, unknown>> = {}
   for (const r of rows) {
@@ -136,8 +139,16 @@ export function rollupByGrain<T extends { date: string }>(rows: T[], grain: Grai
     for (const [key, v] of Object.entries(r)) {
       if (key === 'date' || typeof v !== 'number') continue
       const prev = acc[key] as number | undefined
-      acc[key] = prev === undefined ? v : how === 'max' ? Math.max(prev, v) : prev + v
+      const h = typeof how === 'string' ? how : (how[key] ?? 'sum')
+      acc[key] = prev === undefined ? v : h === 'max' ? Math.max(prev, v) : prev + v
     }
   }
   return (Object.values(out) as unknown as T[]).sort((a, b) => String(a.date).localeCompare(String(b.date)))
+}
+
+/** rollupByGrain for chart rows keyed by `timestamp` (the shared LineChart's shape). */
+export function rollupTimestamps<T extends { timestamp: string }>(rows: T[], grain: Grain, how: RollupHow = 'sum'): T[] {
+  if (grain === 'day') return rows
+  const asDate = rows.map(({ timestamp, ...rest }) => ({ ...rest, date: timestamp }))
+  return rollupByGrain(asDate, grain, how).map(({ date, ...rest }) => ({ ...rest, timestamp: date })) as unknown as T[]
 }

@@ -479,15 +479,25 @@ def user_spend_detail(
 
 
 @router.get("/daily-activity")
-def daily_activity(user: UserInfo = Depends(get_current_user)):
+def daily_activity(
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD (clamped to the 30-day cache)"),
+    end_date: Optional[str] = Query(None),
+    user: UserInfo = Depends(get_current_user),
+):
     """Daily active / MCP / coding-agent users (account-wide)."""
-    return gateway_insights_service.get_daily_activity(allowed_workspace_ids=get_allowed_workspace_ids(user))
+    return gateway_insights_service.get_daily_activity(
+        allowed_workspace_ids=get_allowed_workspace_ids(user), start_date=start_date, end_date=end_date)
 
 
 @router.get("/coding-sessions")
-def coding_sessions(user: UserInfo = Depends(get_current_user)):
+def coding_sessions(
+    start_date: Optional[str] = Query(None, description="YYYY-MM-DD (clamped to the 30-day cache)"),
+    end_date: Optional[str] = Query(None),
+    user: UserInfo = Depends(get_current_user),
+):
     """Coding-agent sessions: trend, harness × surface, top sessions by estimated spend."""
-    return gateway_insights_service.get_coding_sessions(allowed_workspace_ids=get_allowed_workspace_ids(user))
+    return gateway_insights_service.get_coding_sessions(
+        allowed_workspace_ids=get_allowed_workspace_ids(user), start_date=start_date, end_date=end_date)
 
 
 def _ws_list(workspace_ids: Optional[str]) -> List[str]:

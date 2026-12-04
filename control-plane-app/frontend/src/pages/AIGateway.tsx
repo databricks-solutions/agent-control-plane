@@ -34,6 +34,8 @@ import {
 import { useSearchParams } from 'react-router-dom'
 import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
 import { ModelCreatorCard } from '@/components/ModelCreatorCard'
+import { TimeRangePicker } from '@/components/TimeRangePicker'
+import { GRAINS, useTimeRange, rollupTimestamps, type Grain } from '@/lib/timeRange'
 import { SmartRoutingTab } from '@/components/SmartRoutingTab'
 import { MigrationHelper } from '@/components/MigrationHelper'
 import { RefreshButton } from '@/components/RefreshButton'
@@ -114,6 +116,12 @@ export default function AIGatewayPage() {
   })
   const refreshGateway = useRefreshGateway()
   const isFetchingGateway = useIsFetching({ queryKey: ['gateway'] }) > 0
+  // Usage and Coding Agents read the 30-day gateway caches; Smart Routing keeps its
+  // 7 / 30 / 90-day windows (pre-aggregated) and shares only the grain.
+  const time = useTimeRange('gateway', { preset: 'last28', grain: 'day' }, 30)
+  const range = { start: time.range.start, end: time.range.end, days: time.range.days }
+  const grain = time.range.grain
+  const setGrain = (g: Grain) => time.setState({ ...time.state, grain: g })
 
   const tabs = baseTabs
 
@@ -136,6 +144,11 @@ export default function AIGatewayPage() {
           </p>
         </div>
         <div className="flex items-center gap-3">
+          {(activeTab === 'unity' || activeTab === 'coding') && (
+            <TimeRangePicker state={time.state} onChange={time.setState} range={time.range} maxDays={30}
+              historyNote="Unity Gateway usage, coding sessions and daily activity are cached for 30 days." />
+          )}
+          {activeTab === 'routing' && <GrainToggle grain={grain} onChange={setGrain} />}
           <RefreshButton
             onRefresh={() => refreshGateway.mutate()}
             isPending={refreshGateway.isPending || isFetchingGateway}
@@ -186,16 +199,16 @@ export default function AIGatewayPage() {
       {/* Usage — system.ai_gateway.usage: filterable explorer, then window-level detail */}
       {activeTab === 'unity' && (
         <div className="space-y-6">
-          <UsageExplorerSection />
+          <UsageExplorerSection range={range} grain={grain} />
           <RequestTagCoverageCard />
         </div>
       )}
 
       {/* Coding agents — session_metadata */}
-      {activeTab === 'coding' && <CodingAgentsTab />}
+      {activeTab === 'coding' && <CodingAgentsTab range={range} grain={grain} />}
 
       {/* Smart routing — savings vs baseline, routed share, model mix */}
-      {activeTab === 'routing' && <SmartRoutingTab />}
+      {activeTab === 'routing' && <SmartRoutingTab grain={grain} />}
 
       {/* Performance — per-model latency / TTFB / throughput, token mix, throttling, fallbacks */}
       {activeTab === 'performance' && (
@@ -215,6 +228,23 @@ export default function AIGatewayPage() {
     </div>
   )
 }
+
+/** Day / Week / Month only, for tabs whose window is fixed (Smart Routing). */
+function GrainToggle({ grain, onChange }: { grain: Grain; onChange: (g: Grain) => void }) {
+  return (
+    <div className="flex rounded-md border border-gray-200 dark:border-gray-700 overflow-hidden text-sm" role="group" aria-label="Granularity">
+      {GRAINS.map((g) => (
+        <button key={g.id} type="button" aria-pressed={grain === g.id} onClick={() => onChange(g.id)}
+          className={`px-3 py-1.5 ${grain === g.id ? 'bg-db-red text-white' : 'text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800'}`}>
+          {g.label}
+        </button>
+      ))}
+    </div>
+  )
+}
+
+const perGrain = (g: Grain) => (g === 'month' ? 'month' : g === 'week' ? 'week' : 'day')
+type GwRange = { start: string; end: string; days: number }
 
 /* ── Budgets (native account budgets, read-only) ───────────────── */
 
@@ -864,7 +894,6 @@ function ServicesSection() {
 
 /* ── Endpoints Inventory (account-wide, read-only) ─────────────── */
 
-const isoDay = (d: Date) => d.toISOString().slice(0, 10)
 const fmtInt = (v: number | null | undefined) => (v === null || v === undefined ? '—' : Math.round(v).toLocaleString())
 const fmtCompact = (v: number | null | undefined) => {
   if (v === null || v === undefined) return '—'
@@ -1004,20 +1033,17 @@ function ExplorerGuardrailsCard({ rows }: { rows: NonNullable<UsageExplorer['gua
   )
 }
 
-function UsageExplorerSection() {
-  const today = new Date()
-  const [start, setStart] = useState(isoDay(new Date(today.getTime() - 7 * 864e5)))
-  const [end, setEnd] = useState(isoDay(today))
+function UsageExplorerSection({ range, grain }: { range: GwRange; grain: Grain }) {
+  const { start, end } = range
   const [wsIds, setWsIds] = useState<string[]>([])
   const [tagKey, setTagKey] = useState('')
   const [tagValue, setTagValue] = useState('')
   const { data, isLoading, isFetching } = useUsageExplorer({ start_date: start, end_date: end, workspace_ids: wsIds, tag_key: tagKey, tag_value: tagValue })
   const { data: wsDir } = useWorkspaceDirectory()
-  const minDay = isoDay(new Date(today.getTime() - 30 * 864e5))
   const t = data?.totals ?? {}
   const tagKeys = data?.options.tag_keys ?? {}
-  const trend = (data?.trend ?? []).map((r) => ({ timestamp: r.usage_date, value: r.requests, errors: r.errors }))
-  const tokenTrend = (data?.trend ?? []).map((r) => ({ timestamp: r.usage_date, value: r.input_tokens, output: r.output_tokens }))
+  const trend = rollupTimestamps((data?.trend ?? []).map((r) => ({ timestamp: r.usage_date, value: r.requests, errors: r.errors })), grain)
+  const tokenTrend = rollupTimestamps((data?.trend ?? []).map((r) => ({ timestamp: r.usage_date, value: r.input_tokens, output: r.output_tokens })), grain)
   const inputCls = 'text-xs border border-gray-300 dark:border-gray-600 rounded-md px-2.5 py-1.5 bg-white dark:bg-gray-800 dark:text-gray-200'
 
   return (
@@ -1029,17 +1055,13 @@ function UsageExplorerSection() {
             <span className="group relative inline-flex">
               <Info className="w-3.5 h-3.5 text-gray-400 cursor-help" tabIndex={0} />
               <span role="tooltip" className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 hidden w-80 rounded-lg border border-gray-200 bg-white p-3 text-left text-[11px] font-normal leading-relaxed text-gray-600 shadow-lg group-hover:block group-focus-within:block dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300">
-                Daily Unity Gateway usage from <code>system.ai_gateway.usage</code> (last 30 days), filterable by date,
-                workspace and service tag. Workspace admins see only their own workspaces.
+                Unity Gateway usage from <code>system.ai_gateway.usage</code> for the page's date range (up to 30 days),
+                filterable by workspace and service tag. Workspace admins see only their own workspaces.
               </span>
             </span>
             {isFetching && !isLoading && <span className="text-[10px] font-normal text-gray-400">updating…</span>}
           </CardTitle>
           <div className="flex flex-wrap items-center gap-2 pt-2">
-            <label className="text-xs text-gray-500 dark:text-gray-400">From</label>
-            <input type="date" className={inputCls} value={start} min={minDay} max={end} onChange={(e) => setStart(e.target.value)} />
-            <label className="text-xs text-gray-500 dark:text-gray-400">to</label>
-            <input type="date" className={inputCls} value={end} min={start} max={isoDay(today)} onChange={(e) => setEnd(e.target.value)} />
             <WorkspaceSelect
               multiple values={wsIds} onChangeMulti={setWsIds} allValue="" allLabel="All workspaces"
               options={(data?.options.workspaces ?? []).map((id) => workspaceOption(id, wsDir))}
@@ -1076,13 +1098,13 @@ function UsageExplorerSection() {
               </div>
               <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
                 <div>
-                  <div className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Requests and errors per day</div>
-                  <LineChart data={trend} name="Requests" series={{ errors: 'Errors' }} color={DB_CHART.primary} height={220} />
+                  <div className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Requests and errors per {perGrain(grain)}</div>
+                  <LineChart data={trend} name="Requests" series={{ errors: 'Errors' }} color={DB_CHART.primary} height={220} grain={grain} valueFormatter={(v) => fmtCompact(Number(v))} />
                 </div>
                 <div>
-                  <div className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Tokens per day</div>
+                  <div className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">Tokens per {perGrain(grain)}</div>
                   <LineChart data={tokenTrend} name="Input tokens" series={{ output: 'Output tokens' }} color={DB_CHART.secondary}
-                             height={220} valueFormatter={(v) => fmtCompact(Number(v))} />
+                             height={220} valueFormatter={(v) => fmtCompact(Number(v))} grain={grain} />
                 </div>
               </div>
             </div>
@@ -1100,7 +1122,7 @@ function UsageExplorerSection() {
             ))}
           </div>
           {data?.by_creator && (
-            <ModelCreatorCard totals={data.by_creator.totals} trend={data.by_creator.trend} />
+            <ModelCreatorCard totals={data.by_creator.totals} trend={data.by_creator.trend} grain={grain} />
           )}
           <Card>
             <CardHeader><CardTitle className="text-sm">Top Services</CardTitle></CardHeader>
@@ -1127,23 +1149,28 @@ function UsageExplorerSection() {
       )}
       {!!t.requests && <ExplorerMcpToolsCard data={data?.mcp_tools} />}
       {!!t.requests && <ExplorerGuardrailsCard rows={data?.guardrails ?? []} />}
-      <DailyActivityCard />
+      <DailyActivityCard range={range} grain={grain} />
     </div>
   )
 }
 
-function DailyActivityCard() {
-  const { data } = useDailyActivity()
+function DailyActivityCard({ range, grain }: { range: GwRange; grain: Grain }) {
+  const { data } = useDailyActivity(range)
   if (!data || data.restricted || data.days.length === 0) return null
-  const series = data.days.map((d) => ({ timestamp: d.usage_date, value: d.active_users, mcp: d.mcp_users, coding: d.coding_users }))
+  // Distinct users per day can't be added across days, so weeks / months show the peak day.
+  const series = rollupTimestamps(
+    data.days.map((d) => ({ timestamp: d.usage_date, value: d.active_users, mcp: d.mcp_users, coding: d.coding_users })), grain, 'max')
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="text-sm">Active Users (daily)</CardTitle>
-        <p className="text-[11px] text-gray-400 dark:text-gray-500">Distinct gateway users per day, and those using MCP services or coding agents (last 30 days, all workspaces).</p>
+        <CardTitle className="text-sm">{grain === 'day' ? 'Active Users (daily)' : `Active Users (peak day per ${perGrain(grain)})`}</CardTitle>
+        <p className="text-[11px] text-gray-400 dark:text-gray-500">
+          Distinct gateway users per day, and those using MCP services or coding agents (all workspaces).
+          {grain !== 'day' && ' Distinct users can’t be added across days, so each bar is the busiest day in it.'}
+        </p>
       </CardHeader>
       <CardContent>
-        <LineChart data={series} name="All users" series={{ mcp: 'MCP users', coding: 'Coding-agent users' }} color={DB_CHART.primary} height={220} />
+        <LineChart data={series} name="All users" series={{ mcp: 'MCP users', coding: 'Coding-agent users' }} color={DB_CHART.primary} height={220} grain={grain} />
       </CardContent>
     </Card>
   )
@@ -1151,8 +1178,8 @@ function DailyActivityCard() {
 
 /* ── Coding agents (session_metadata) ──────────────────────────── */
 
-function CodingAgentsTab() {
-  const { data, isLoading } = useCodingSessions()
+function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
+  const { data, isLoading } = useCodingSessions(range)
   const { data: uag } = useUnityUsage()
   const [page, setPage] = useState(0)
   const [pageSize, setPageSize] = useState(10)
@@ -1164,26 +1191,26 @@ function CodingAgentsTab() {
   if (data?.restricted) return <RestrictedNotice />
   if (!data || data.by_harness.length === 0) {
     return <Card><CardContent className="py-12 text-center text-gray-400 dark:text-gray-500">
-      No coding-agent sessions in the last 30 days. Sessions appear when coding agents (Claude Code, Codex, …) run through Unity Gateway, e.g. via the <code>ug</code> CLI.
+      No coding-agent sessions in this date range. Sessions appear when coding agents (Claude Code, Codex, …) run through Unity Gateway, e.g. via the <code>ug</code> CLI.
     </CardContent></Card>
   }
   const t = data.totals
-  const trendSessions = data.trend.map((r) => ({ timestamp: r.usage_date, value: r.sessions }))
-  const trendCost = data.trend.map((r) => ({ timestamp: r.usage_date, value: Math.round(r.est_cost_usd * 100) / 100 }))
+  const trendSessions = rollupTimestamps(data.trend.map((r) => ({ timestamp: r.usage_date, value: r.sessions })), grain)
+  const trendCost = rollupTimestamps(data.trend.map((r) => ({ timestamp: r.usage_date, value: Math.round(r.est_cost_usd * 100) / 100 })), grain)
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-        <KpiCard title="Session-days (30d)" value={fmtCompact(t.session_days)} />
+        <KpiCard title={`Session-days (${range.days}d)`} value={fmtCompact(t.session_days)} />
         <KpiCard title="Requests" value={fmtCompact(t.requests)} />
         <KpiCard title="Est. Spend" value={fmtUsd(t.est_cost_usd)} />
         <KpiCard title="Reasoning Tokens" value={fmtCompact(t.reasoning_tokens)} />
         <KpiCard title="Harnesses" value={t.harnesses ?? 0} format="number" />
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card><CardHeader><CardTitle className="text-sm">Sessions per Day</CardTitle></CardHeader>
-          <CardContent><LineChart data={trendSessions} name="Sessions" color={DB_CHART.primary} height={220} /></CardContent></Card>
-        <Card><CardHeader><CardTitle className="text-sm">Estimated Spend per Day</CardTitle></CardHeader>
-          <CardContent><LineChart data={trendCost} name="Est. $" color={DB_CHART.success} height={220} valueFormatter={(v) => `$${v}`} /></CardContent></Card>
+        <Card><CardHeader><CardTitle className="text-sm">{grain === 'day' ? 'Sessions per Day' : `Session-days per ${perGrain(grain)}`}</CardTitle></CardHeader>
+          <CardContent><LineChart data={trendSessions} name={grain === 'day' ? 'Sessions' : 'Session-days'} color={DB_CHART.primary} height={220} grain={grain} valueFormatter={(v) => fmtCompact(Number(v))} /></CardContent></Card>
+        <Card><CardHeader><CardTitle className="text-sm">Estimated Spend per {grain === 'day' ? 'Day' : grain === 'week' ? 'Week' : 'Month'}</CardTitle></CardHeader>
+          <CardContent><LineChart data={trendCost} name="Est. $" color={DB_CHART.success} height={220} valueFormatter={(v) => fmtUsd(Number(v))} grain={grain} /></CardContent></Card>
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <Card className="lg:col-span-2">
@@ -1214,7 +1241,7 @@ function CodingAgentsTab() {
         <CardHeader>
           <CardTitle className="text-sm">Top Sessions by Estimated Spend</CardTitle>
           <p className="text-[11px] text-gray-400 dark:text-gray-500">
-            Estimated = session tokens × a blended $/token per gateway endpoint from attributed billing (system.billing.usage). Top 200 sessions, last 30 days.
+            Estimated = session tokens × a blended $/token per gateway endpoint from attributed billing (system.billing.usage). Top 200 sessions active in this date range.
           </p>
         </CardHeader>
         <CardContent>
