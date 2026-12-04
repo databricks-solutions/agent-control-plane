@@ -775,6 +775,41 @@ except Exception as exc:
         print(f"  ⚠️  AI audit query failed: {exc}")
 
 spark.createDataFrame(audit_summary_rows, AI_AUDIT_SUMMARY_SCHEMA).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(AI_AUDIT_SUMMARY_TABLE)
+
+# Daily AI audit activity, so Observability › AI Audit can chart and filter by date:
+#  - per day × workspace × service (the stacked chart; workspace-filterable)
+#  - per day × service × action (the activity table; account-wide)
+# Distinct actors are per day (a person active on two days counts on both).
+AI_AUDIT_DAILY_SERVICE_TABLE = f"{CATALOG}.{SCHEMA}.ai_audit_daily_service"
+AI_AUDIT_DAILY_ACTION_TABLE = f"{CATALOG}.{SCHEMA}.ai_audit_daily_action"
+audit_daily_counts = {}
+for _tbl, _sql in (
+    (AI_AUDIT_DAILY_SERVICE_TABLE, f"""
+        SELECT CAST(event_date AS STRING) AS usage_date, COALESCE(CAST(workspace_id AS STRING), '') AS workspace_id,
+               service_name, COUNT(*) AS events,
+               SUM(CASE WHEN response.status_code >= 400 THEN 1 ELSE 0 END) AS errors,
+               COUNT(DISTINCT user_identity.email) AS actors
+        FROM system.access.audit
+        WHERE event_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS AND service_name IN ({_audit_svc_list})
+        GROUP BY 1, 2, 3"""),
+    (AI_AUDIT_DAILY_ACTION_TABLE, f"""
+        SELECT CAST(event_date AS STRING) AS usage_date, service_name, COALESCE(action_name, '') AS action_name,
+               COUNT(*) AS events,
+               SUM(CASE WHEN response.status_code >= 400 THEN 1 ELSE 0 END) AS errors,
+               COUNT(DISTINCT user_identity.email) AS actors,
+               COUNT(DISTINCT workspace_id) AS workspaces
+        FROM system.access.audit
+        WHERE event_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS AND service_name IN ({_audit_svc_list})
+        GROUP BY 1, 2, 3"""),
+):
+    try:
+        spark.sql(_sql).withColumn("discovered_at", F.lit(NOW)) \
+            .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(_tbl)
+        audit_daily_counts[_tbl.split(".")[-1]] = spark.table(_tbl).count()
+        print(f"✅ Wrote {audit_daily_counts[_tbl.split('.')[-1]]} rows to {_tbl}")
+    except Exception as exc:
+        audit_daily_counts[_tbl.split(".")[-1]] = None
+        print(f"  ⚠️  {_tbl} unavailable (previous snapshot kept): {str(exc)[:200]}")
 spark.createDataFrame(audit_recent_rows, AI_AUDIT_RECENT_SCHEMA).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(AI_AUDIT_RECENT_TABLE)
 print(f"✅ Wrote {len(audit_summary_rows)} summary + {len(audit_recent_rows)} recent rows to AI audit tables")
 
@@ -821,6 +856,7 @@ except Exception as exc:
 result = {
     "status": "success",
     "genie_usage_rows": genie_rows,
+    "ai_audit_daily": audit_daily_counts,
     "otel_tables_found": len(otel_tables),
     "trace_log_tables_found": len(trace_log_tables),
     "tool_usage_rows": len(tool_usage_rows),

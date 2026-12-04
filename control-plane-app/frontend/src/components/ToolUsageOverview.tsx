@@ -64,7 +64,8 @@ function UsageTable<T extends Record<string, any>>({ title, subtitle, rows, cols
  */
 export function ToolUsageOverview({ workspaceId }: { workspaceId?: string }) {
   const time = useTimeRange('tool-usage', { preset: 'last28', grain: 'day' }, MAX_DAYS)
-  const ws = (workspaceId || '').split(',').filter(Boolean)
+  // 'all' is the page's "All Workspaces" value, not a workspace id.
+  const ws = (workspaceId || '').split(',').filter((w) => w && w !== 'all')
   const { data, isLoading, isFetching } = useToolUsageOverview(
     { start: time.range.start, end: time.range.end, grain: time.range.grain }, ws)
   const { data: wsDir } = useWorkspaceDirectory()

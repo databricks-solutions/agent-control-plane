@@ -14,6 +14,7 @@ import {
   useWorkspaceDirectory,
   useAiAudit,
 } from '@/api/hooks'
+import { AiAuditActivity } from '@/components/AiAuditActivity'
 import { ToolUsageOverview } from '@/components/ToolUsageOverview'
 import { usePersistedWorkspaceFilter } from '@/lib/usePersistedWorkspaceFilter'
 import { RefreshButton } from '@/components/RefreshButton'
@@ -22,7 +23,6 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { KpiCard } from '@/components/KpiCard'
 import { TablePagination } from '@/components/TablePagination'
-import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
 import { format } from 'date-fns'
 import {
   LineChart as RcLineChart,
@@ -266,7 +266,7 @@ export default function ObservabilityPage() {
       {activeTab === 'traces' && <TracesPanel workspaceUrl={workspaceUrl} workspaceId={wsParam} workspaceHosts={workspaceHosts} />}
       {activeTab === 'experiments' && <ExperimentsPanel workspaceUrl={workspaceUrl} workspaceId={wsParam} workspaceHosts={workspaceHosts} />}
       {activeTab === 'tool-usage' && <ToolUsageOverview workspaceId={wsParam} />}
-      {activeTab === 'ai-audit' && <AiAuditPanel />}
+      {activeTab === 'ai-audit' && <AiAuditPanel workspaceId={wsParam} />}
       {activeTab === 'models' && <ModelsPanel workspaceUrl={workspaceUrl} workspaceId={wsParam} workspaceHosts={workspaceHosts} />}
     </div>
   )
@@ -276,78 +276,12 @@ export default function ObservabilityPage() {
    TOOL / RETRIEVER spans rolled up per experiment (from agent_tool_usage):
    which UC functions and vector indexes an agent's traces touch. Grain is
    experiment — the app has no experiment→discovered-agent mapping yet. */
-function AiAuditPanel() {
-  const { data, isLoading } = useAiAudit()
-  const sort = useSort('event_count', 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(15)
-  const summary = data?.summary || []
+function AiAuditPanel({ workspaceId }: { workspaceId?: string }) {
+  const { data } = useAiAudit()
   const recent = data?.recent || []
-  const sorted = useMemo(() => sortRows(summary, sort.sort, (r: any, k) => {
-    if (k === 'service_name' || k === 'action_name') return (r[k] || '').toString().toLowerCase()
-    return Number(r[k] || 0)
-  }), [summary, sort.sort])
-  const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize))
-  const safePage = Math.min(page, totalPages - 1)
-  const paged = sorted.slice(safePage * pageSize, (safePage + 1) * pageSize)
-
-  if (isLoading) return <div className="flex items-center justify-center h-32 text-gray-400 dark:text-gray-500">Loading…</div>
-  if (summary.length === 0) {
-    return (
-      <Card><CardContent className="py-12 text-center text-gray-400 dark:text-gray-500">
-        No AI audit activity found — either no AI-service audit events in the retention window, or
-        the discovery principal can't read <code>system.access.audit</code> (needs account-level audit access).
-      </CardContent></Card>
-    )
-  }
-  const t = data!.totals
   return (
     <div className="space-y-4">
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-        <KpiCard title="AI Services" value={t.services ?? 0} format="number" />
-        <KpiCard title="Distinct Actions" value={t.actions ?? 0} format="number" />
-        <KpiCard title="Audited Events" value={t.events ?? 0} format="number" />
-        <KpiCard title="Errors" value={t.errors ?? 0} format="number" />
-      </div>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">AI Activity by Service &amp; Action</CardTitle>
-          <p className="text-[11px] text-gray-400 dark:text-gray-500">
-            Governed audit events from <code>system.access.audit</code> for AI services (agents, agent framework,
-            supervisor agents, MLflow, Genie, MCP, model registry, vector search). Account-wide.
-          </p>
-        </CardHeader>
-        <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="text-left text-gray-500 dark:text-gray-400 border-b border-gray-100 dark:border-gray-700">
-                  <SortableHeader label="Service" sortKey="service_name" current={sort.sort} onToggle={sort.toggle} />
-                  <SortableHeader label="Action" sortKey="action_name" current={sort.sort} onToggle={sort.toggle} />
-                  <SortableHeader label="Events" sortKey="event_count" current={sort.sort} onToggle={sort.toggle} align="right" />
-                  <SortableHeader label="Actors" sortKey="actor_count" current={sort.sort} onToggle={sort.toggle} align="right" />
-                  <SortableHeader label="Errors" sortKey="error_count" current={sort.sort} onToggle={sort.toggle} align="right" />
-                  <SortableHeader label="Last Seen" sortKey="last_seen" current={sort.sort} onToggle={sort.toggle} align="right" />
-                </tr>
-              </thead>
-              <tbody>
-                {paged.map((r: any, i: number) => (
-                  <tr key={`${r.service_name}-${r.action_name}-${i}`} className="border-b border-gray-50 dark:border-gray-800 last:border-0">
-                    <td className="py-1.5"><Badge variant="default" className="text-xs">{r.service_name}</Badge></td>
-                    <td className="py-1.5 font-mono text-xs truncate max-w-[220px]" title={r.action_name}>{r.action_name || '—'}</td>
-                    <td className="py-1.5 text-right tabular-nums">{r.event_count.toLocaleString()}</td>
-                    <td className="py-1.5 text-right tabular-nums">{r.actor_count.toLocaleString()}</td>
-                    <td className="py-1.5 text-right tabular-nums text-red-600 dark:text-red-400">{r.error_count.toLocaleString()}</td>
-                    <td className="py-1.5 text-right text-xs text-gray-500 dark:text-gray-400 tabular-nums">{r.last_seen ? r.last_seen.slice(0, 10) : '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <TablePagination page={safePage} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-        </CardContent>
-      </Card>
+      <AiAuditActivity workspaceId={workspaceId} />
 
       {recent.length > 0 && (
         <Card>

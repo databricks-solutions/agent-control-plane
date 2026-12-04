@@ -54,6 +54,20 @@ async def ai_audit(user: UserInfo = Depends(get_current_user)):
     return mlflow_service.get_ai_audit(allowed_workspace_ids=allowed)
 
 
+@router.get("/ai-audit/activity")
+async def ai_audit_activity(
+    start_date: Optional[str] = Query(None), end_date: Optional[str] = Query(None),
+    grain: str = Query("day", pattern="^(day|week|month)$"),
+    workspace_ids: Optional[str] = Query(None),
+    user: UserInfo = Depends(get_current_user),
+):
+    """AI audit events per day / week / month stacked by service, plus per service ×
+    action totals for the chosen dates."""
+    ids = [w for w in (workspace_ids or "").split(",") if w]
+    return mlflow_service.get_ai_audit_activity(start_date, end_date, grain, ids,
+                                                allowed_workspace_ids=resolve_scope(user, None))
+
+
 @router.get("/experiments")
 async def list_experiments(
     request: Request,

@@ -2623,6 +2623,29 @@ try:
 except Exception:
     uag_conn.rollback()
 
+# Daily AI audit activity (90d) — Observability › AI Audit chart + table. Written by 07.
+ai_audit_daily_service_count = _mirror(
+    f"{CATALOG}.{SCHEMA}.ai_audit_daily_service", "ai_audit_daily_service",
+    """CREATE TABLE IF NOT EXISTS ai_audit_daily_service (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', service_name TEXT NOT NULL,
+        events BIGINT DEFAULT 0, errors BIGINT DEFAULT 0, actors BIGINT DEFAULT 0,
+        discovered_at TIMESTAMP WITH TIME ZONE, last_synced TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        PRIMARY KEY (usage_date, workspace_id, service_name));
+        CREATE INDEX IF NOT EXISTS ai_audit_daily_service_date_idx ON ai_audit_daily_service (usage_date)""",
+    ["usage_date", "workspace_id", "service_name", "events", "errors", "actors", "discovered_at"],
+    page_size=5000,
+)
+ai_audit_daily_action_count = _mirror(
+    f"{CATALOG}.{SCHEMA}.ai_audit_daily_action", "ai_audit_daily_action",
+    """CREATE TABLE IF NOT EXISTS ai_audit_daily_action (
+        usage_date DATE NOT NULL, service_name TEXT NOT NULL, action_name TEXT NOT NULL DEFAULT '',
+        events BIGINT DEFAULT 0, errors BIGINT DEFAULT 0, actors BIGINT DEFAULT 0, workspaces BIGINT DEFAULT 0,
+        discovered_at TIMESTAMP WITH TIME ZONE, last_synced TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        PRIMARY KEY (usage_date, service_name, action_name))""",
+    ["usage_date", "service_name", "action_name", "events", "errors", "actors", "workspaces", "discovered_at"],
+    page_size=5000,
+)
+
 # Daily legacy requests (90d) — Migration Helper progress trend. Written by 06.
 legacy_daily_count = _mirror(
     f"{CATALOG}.{SCHEMA}.legacy_traffic_daily", "legacy_traffic_daily",

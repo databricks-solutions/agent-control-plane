@@ -1847,3 +1847,88 @@ def get_experiment_runs(
     except Exception as exc:
         logger.warning("cached experiment runs failed: %s", exc)
         return []
+
+
+
+AI_AUDIT_DAYS = 90       # what the daily audit tables keep (trace_retention_days)
+_AUDIT_TOP_SERVICES = 8  # stacked chart segments; the rest are "Other services"
+
+
+def get_ai_audit_activity(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    grain: str = "day",
+    workspace_ids: Optional[List[str]] = None,
+    allowed_workspace_ids: Optional[List[str]] = None,
+) -> Dict[str, Any]:
+    """AI audit events per period stacked by service (ai_audit_daily_service,
+    workspace-scoped), KPIs, and per service × action totals for the same dates
+    (ai_audit_daily_action — account-wide, so only when no workspace filter or scope
+    applies; otherwise totals per service)."""
+    from backend.utils.time_window import bucket_sql, resolve_window
+    win = resolve_window(start_date, end_date, 30, grain, max_days=AI_AUDIT_DAYS)
+    selected = [w for w in (workspace_ids or []) if w and w != "all"]
+    if allowed_workspace_ids is not None:
+        allowed = set(allowed_workspace_ids)
+        scope: Optional[List[str]] = [w for w in selected if w in allowed] if selected else list(allowed_workspace_ids)
+    else:
+        scope = selected or None
+    out: Dict[str, Any] = {"window": win.as_dict(), "services": [], "trend": [], "actions": [], "kpis": {},
+                           "actions_by_workspace": scope is not None}
+    if scope is not None and not scope:
+        return out
+    params: List[Any] = [win.start, win.end]
+    ws = ""
+    if scope is not None:
+        ws = " AND workspace_id = ANY(%s)"
+        params.append(scope)
+    b = bucket_sql("usage_date", win.grain)
+    try:
+        rows = execute_query(
+            f"""SELECT ({b})::TEXT AS period, service_name, SUM(events) AS events, SUM(errors) AS errors
+                FROM ai_audit_daily_service WHERE usage_date BETWEEN %s AND %s{ws}
+                GROUP BY 1, 2 ORDER BY 1""", tuple(params))
+    except Exception as exc:
+        logger.warning("ai_audit_daily_service unavailable: %s", exc)
+        return out
+    totals: Dict[str, int] = {}
+    for r in rows:
+        totals[r["service_name"]] = totals.get(r["service_name"], 0) + int(r.get("events") or 0)
+    top = [k for k, _ in sorted(totals.items(), key=lambda kv: -kv[1])][:_AUDIT_TOP_SERVICES]
+    keep = set(top)
+    trend: Dict[str, Dict[str, Any]] = {}
+    errors = 0
+    for r in rows:
+        t = trend.setdefault(str(r["period"]), {"period": str(r["period"])})
+        key = r["service_name"] if r["service_name"] in keep else "__other"
+        t[key] = int(t.get(key, 0)) + int(r.get("events") or 0)
+        errors += int(r.get("errors") or 0)
+    has_other = any("__other" in t for t in trend.values())
+    out["services"] = top + (["__other"] if has_other else [])
+    out["trend"] = [trend[k] for k in sorted(trend)]
+    events = sum(totals.values())
+    out["kpis"] = {"events": events, "errors": errors, "services": len(totals),
+                   "error_rate": round(errors * 100.0 / events, 2) if events else None}
+
+    if scope is None:
+        try:
+            acts = execute_query(
+                """SELECT service_name, action_name, SUM(events) AS events, SUM(errors) AS errors,
+                          MAX(actors) AS peak_actors, MAX(workspaces) AS peak_workspaces
+                   FROM ai_audit_daily_action WHERE usage_date BETWEEN %s AND %s
+                   GROUP BY 1, 2 ORDER BY events DESC LIMIT 1000""", (win.start, win.end))
+        except Exception as exc:
+            logger.warning("ai_audit_daily_action unavailable: %s", exc)
+            acts = []
+        out["kpis"]["actions"] = len(acts)
+    else:
+        acts = execute_query(
+            f"""SELECT service_name, '' AS action_name, SUM(events) AS events, SUM(errors) AS errors,
+                       MAX(actors) AS peak_actors, COUNT(DISTINCT workspace_id) AS peak_workspaces
+                FROM ai_audit_daily_service WHERE usage_date BETWEEN %s AND %s{ws}
+                GROUP BY 1 ORDER BY events DESC""", tuple(params))
+    out["actions"] = [{"service_name": a["service_name"], "action_name": a.get("action_name") or None,
+                       "events": int(a.get("events") or 0), "errors": int(a.get("errors") or 0),
+                       "peak_daily_actors": int(a.get("peak_actors") or 0),
+                       "peak_daily_workspaces": int(a.get("peak_workspaces") or 0)} for a in acts]
+    return out

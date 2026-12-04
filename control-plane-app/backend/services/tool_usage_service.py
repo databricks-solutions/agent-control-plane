@@ -50,7 +50,7 @@ def get_tool_usage_overview(
     allowed_workspace_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     win = resolve_window(start_date, end_date, TOOL_USAGE_DAYS, grain, max_days=TOOL_USAGE_DAYS)
-    selected = [w for w in (workspace_ids or []) if w]
+    selected = [w for w in (workspace_ids or []) if w and w != "all"]  # 'all' = no filter
     if allowed_workspace_ids is not None:
         allowed = set(allowed_workspace_ids)
         scope: Optional[List[str]] = [w for w in selected if w in allowed] if selected else list(allowed_workspace_ids)

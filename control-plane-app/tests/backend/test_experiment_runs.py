@@ -56,3 +56,34 @@ def test_traces_summary_route(app_client):
     with patch("backend.services.mlflow_service.get_traces_summary", return_value={"total": 1}) as fn:
         r = app_client.get("/api/v1/mlflow/traces-summary", params={"workspace_id": "all", "window_days": 7})
     assert r.status_code == 200 and fn.call_args.args[1] == 7
+
+
+def test_ai_audit_activity_stacks_top_services_and_scopes():
+    from backend.services import mlflow_service as m
+    rows = [{"period": "2026-11-30", "service_name": f"svc{i}", "events": 100 - i, "errors": 1} for i in range(10)]
+    calls = []
+    def fake(sql, params=None):
+        calls.append((" ".join(sql.split()), params))
+        if "FROM ai_audit_daily_service" in sql and "GROUP BY 1, 2" in sql:
+            return rows
+        if "FROM ai_audit_daily_action" in sql:
+            return [{"service_name": "svc0", "action_name": "query", "events": 50, "errors": 0, "peak_actors": 3, "peak_workspaces": 2}]
+        return [{"service_name": "svc0", "action_name": "", "events": 100, "errors": 1, "peak_actors": 3, "peak_workspaces": 1}]
+    with patch(f"{SVC}.execute_query", fake):
+        out = m.get_ai_audit_activity(grain="week", allowed_workspace_ids=None)
+    assert out["services"][-1] == "__other" and len(out["services"]) == 9
+    assert out["trend"][0]["__other"] == (100 - 8) + (100 - 9)
+    assert out["kpis"]["events"] == sum(100 - i for i in range(10)) and out["kpis"]["errors"] == 10
+    assert out["actions"][0]["action_name"] == "query" and out["actions_by_workspace"] is False
+    assert "date_trunc('week', usage_date)::date" in calls[0][0]
+    calls.clear()
+    with patch(f"{SVC}.execute_query", fake):
+        scoped = m.get_ai_audit_activity(workspace_ids=["all"], allowed_workspace_ids=["w1"])
+    assert scoped["actions_by_workspace"] is True and all("ai_audit_daily_action" not in c[0] for c in calls)
+    assert all(c[1][2] == ["w1"] for c in calls)
+
+
+def test_ai_audit_activity_route(app_client):
+    with patch("backend.services.mlflow_service.get_ai_audit_activity", return_value={"ok": 1}) as fn:
+        r = app_client.get("/api/v1/mlflow/ai-audit/activity", params={"grain": "month"})
+    assert r.status_code == 200 and fn.call_args.args[2] == "month"

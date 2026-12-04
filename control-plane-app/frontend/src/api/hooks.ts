@@ -2612,3 +2612,22 @@ export function useToolUsageOverview(range: RangeParams, workspaceIds: string[])
     queryFn: async () => (await apiClient.get('/mlflow/tool-usage', { params })).data as ToolUsageOverview,
   })
 }
+
+export interface AiAuditActivity {
+  window: WindowInfo; actions_by_workspace: boolean
+  services: string[]
+  trend: Array<{ period: string } & Record<string, number | string>>
+  kpis: { events?: number; errors?: number; services?: number; actions?: number; error_rate?: number | null }
+  actions: Array<{ service_name: string; action_name: string | null; events: number; errors: number
+                   peak_daily_actors: number; peak_daily_workspaces: number }>
+}
+
+/** AI audit events per period stacked by service, plus service × action totals (90 days kept). */
+export function useAiAuditActivity(range: RangeParams, workspaceIds: string[]) {
+  const params = rangeParams(range, workspaceIds)
+  return useQuery({
+    queryKey: ['mlflow', 'ai-audit-activity', params],
+    placeholderData: (prev) => prev,
+    queryFn: async () => (await apiClient.get('/mlflow/ai-audit/activity', { params })).data as AiAuditActivity,
+  })
+}
