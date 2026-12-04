@@ -275,7 +275,7 @@ for cat, sch, tbl in otel_tables:
               SELECT s.trace_id, s.span_id, s.parent_span_id, s.name,
                      s.start_time_unix_nano, s.end_time_unix_nano,
                      CAST(s.attributes AS STRING) AS attributes_json,
-                     to_json(s.status)            AS status_json,  -- CAST gave "{msg, CODE}", not JSON
+                     to_json(s.status)            AS status_json,  -- CAST gave message-and-code text, not JSON
                      s.kind
               FROM {full} s
               JOIN recent_trace_ids r USING (trace_id)
