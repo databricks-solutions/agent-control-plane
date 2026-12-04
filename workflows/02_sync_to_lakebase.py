@@ -2175,6 +2175,65 @@ BILLING_SYNC_MODE, BILLING_SYNC_CUTOFF = _billing_refresh_window()
 print(f"Billing sync: {BILLING_SYNC_MODE}" + (f" from {BILLING_SYNC_CUTOFF}" if BILLING_SYNC_CUTOFF else ""))
 
 
+def _first_col(row):
+    if row is None:
+        return None
+    return row[0] if isinstance(row, (tuple, list)) else next(iter(row.values()), None)
+
+
+def _table_sync_mode(conn, pg_table: str) -> str:
+    """Incremental only when 09 ran incrementally AND this Lakebase table exists AND its
+    last full sync (stamped in billing_cache_meta) is at least as new as 09's last full
+    refresh. Otherwise a 3-day patch would sit on stale or missing data → full sync."""
+    if BILLING_SYNC_MODE != "incremental":
+        return "full"
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass(%s)", (pg_table,))
+            if _first_col(cur.fetchone()) is None:
+                conn.commit()
+                return "full"
+            cur.execute("SELECT last_refreshed FROM billing_cache_meta WHERE cache_key = %s",
+                        (f"full_sync:{pg_table}",))
+            stamped = _first_col(cur.fetchone())
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        return "full"
+    if stamped is None:
+        return "full"
+    try:
+        last_full = spark.sql(
+            f"SELECT MAX(last_full_refresh) FROM {CATALOG}.{SCHEMA}.billing_refresh_state").collect()[0][0]
+    except Exception:
+        return "full"
+    if last_full is not None:
+        if last_full.tzinfo is None:
+            last_full = last_full.replace(tzinfo=timezone.utc)
+        if stamped.tzinfo is None:
+            stamped = stamped.replace(tzinfo=timezone.utc)
+        if stamped < last_full:
+            return "full"
+    return "incremental"
+
+
+def _stamp_full_sync(conn, pg_table: str, rows: int) -> None:
+    """Record a successful full sync of pg_table (read by _table_sync_mode)."""
+    if not rows:
+        return
+    try:
+        with conn.cursor() as cur:
+            cur.execute("""INSERT INTO billing_cache_meta (cache_key, last_refreshed, rows_loaded)
+                           VALUES (%s, NOW(), %s)
+                           ON CONFLICT (cache_key) DO UPDATE
+                           SET last_refreshed = NOW(), rows_loaded = EXCLUDED.rows_loaded""",
+                        (f"full_sync:{pg_table}", rows))
+        conn.commit()
+    except Exception as exc:
+        conn.rollback()
+        print(f"  ⚠️  full-sync stamp for {pg_table} not written: {exc}")
+
+
 def _sync_window(conn, delta_table: str, pg_table: str, cols: list, cutoff: str, row_to_tuple=None,
                  page_size: int = 5000) -> int:
     """Incremental Delta → Lakebase: replace only rows with usage_date >= cutoff, in one
@@ -2434,6 +2493,24 @@ _PARITY = [
         PRIMARY KEY (window_days, workspace_id, coding_agent))""",
      ["window_days", "workspace_id", "coding_agent", "sessions", "routed_sessions", "users", "routed_users",
       "discovered_at"]),
+    # Usage Explorer extras (30d, daily): status / MCP method / routing; MCP tools; guardrails.
+    ("uag_usage_dims_daily", f"""CREATE TABLE IF NOT EXISTS uag_usage_dims_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', service_name TEXT NOT NULL DEFAULT '',
+        dimension TEXT NOT NULL, key TEXT NOT NULL, request_count BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, service_name, dimension, key))""",
+     ["usage_date", "workspace_id", "service_name", "dimension", "key", "request_count", "discovered_at"]),
+    ("uag_mcp_tool_usage_daily", f"""CREATE TABLE IF NOT EXISTS uag_mcp_tool_usage_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', service_name TEXT NOT NULL,
+        tool_name TEXT NOT NULL DEFAULT '', server_type TEXT, request_count BIGINT DEFAULT 0,
+        error_count BIGINT DEFAULT 0, users BIGINT DEFAULT 0, latency_ms_sum BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, service_name, tool_name))""",
+     ["usage_date", "workspace_id", "service_name", "tool_name", "server_type", "request_count", "error_count",
+      "users", "latency_ms_sum", "discovered_at"]),
+    ("uag_guardrail_usage_daily", f"""CREATE TABLE IF NOT EXISTS uag_guardrail_usage_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', service_name TEXT NOT NULL DEFAULT '',
+        judge_models TEXT, checked_requests BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, service_name))""",
+     ["usage_date", "workspace_id", "service_name", "judge_models", "checked_requests", "discovered_at"]),
     # Spend per user, 30d (Governance › By Gateway Service).
     ("uag_user_spend", f"""CREATE TABLE IF NOT EXISTS uag_user_spend (
         requester TEXT NOT NULL, workspace_id TEXT NOT NULL, requests BIGINT DEFAULT 0, mcp_requests BIGINT DEFAULT 0,
@@ -2461,10 +2538,11 @@ for _tbl, _ddl, _cols in _PARITY:
 # Sync via the same _mirror helper (must run before uag_conn.close()).
 _GW_COST_COLS = ["usage_date", "workspace_id", "endpoint_id", "sku_name", "run_by", "total_dbus", "total_cost_usd",
                  "discovered_at"]
+_GW_MODE = _table_sync_mode(uag_conn, "billing_gateway_cost_daily")
 gw_cost_daily_count = _sync_window(
     uag_conn, f"{CATALOG}.{SCHEMA}.billing_gateway_cost_daily", "billing_gateway_cost_daily",
     _GW_COST_COLS, BILLING_SYNC_CUTOFF,
-) if BILLING_SYNC_MODE == "incremental" else _mirror(
+) if _GW_MODE == "incremental" else _mirror(
     f"{CATALOG}.{SCHEMA}.billing_gateway_cost_daily", "billing_gateway_cost_daily",
     """CREATE TABLE IF NOT EXISTS billing_gateway_cost_daily (
         usage_date     DATE          NOT NULL,
@@ -2480,15 +2558,18 @@ gw_cost_daily_count = _sync_window(
     ["usage_date", "workspace_id", "endpoint_id", "sku_name", "run_by", "total_dbus", "total_cost_usd",
      "discovered_at"],
 )
+if _GW_MODE == "full":
+    _stamp_full_sync(uag_conn, "billing_gateway_cost_daily", gw_cost_daily_count)
 
 # AI-product spend per user per day (Overview › Cost Overview, any date range) — workflow 09.
 # ~1.25M rows for 12 months on a large account → staging swap, not _mirror.
 _AI_USER_COLS = ["usage_date", "workspace_id", "product", "principal", "basis", "total_dbus", "total_cost_usd",
                  "discovered_at"]
+_AI_MODE = _table_sync_mode(uag_conn, "billing_ai_user_daily")
 ai_user_cost_count = _sync_window(
     uag_conn, f"{CATALOG}.{SCHEMA}.billing_ai_user_daily", "billing_ai_user_daily",
     _AI_USER_COLS, BILLING_SYNC_CUTOFF,
-) if BILLING_SYNC_MODE == "incremental" else _mirror_swap(
+) if _AI_MODE == "incremental" else _mirror_swap(
     f"{CATALOG}.{SCHEMA}.billing_ai_user_daily", "billing_ai_user_daily",
     """usage_date     DATE          NOT NULL,
        workspace_id   TEXT          NOT NULL,
@@ -2502,12 +2583,25 @@ ai_user_cost_count = _sync_window(
     ["usage_date", "workspace_id", "product", "principal", "basis", "total_dbus", "total_cost_usd", "discovered_at"],
     indexes=(("billing_ai_user_daily_date_idx", "(usage_date)"),),
 )
+if _AI_MODE == "full":
+    _stamp_full_sync(uag_conn, "billing_ai_user_daily", ai_user_cost_count)
 try:
     with uag_conn.cursor() as cur:
         cur.execute("DROP TABLE IF EXISTS billing_ai_user_cost")  # replaced by billing_ai_user_daily
     uag_conn.commit()
 except Exception:
     uag_conn.rollback()
+
+# Daily legacy requests (90d) — Migration Helper progress trend. Written by 06.
+legacy_daily_count = _mirror(
+    f"{CATALOG}.{SCHEMA}.legacy_traffic_daily", "legacy_traffic_daily",
+    """CREATE TABLE IF NOT EXISTS legacy_traffic_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', is_pay_per_token BOOLEAN NOT NULL,
+        requests BIGINT DEFAULT 0, endpoints BIGINT DEFAULT 0, requesters BIGINT DEFAULT 0,
+        discovered_at TIMESTAMP WITH TIME ZONE, last_synced TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        PRIMARY KEY (usage_date, workspace_id, is_pay_per_token))""",
+    ["usage_date", "workspace_id", "is_pay_per_token", "requests", "endpoints", "requesters", "discovered_at"],
+)
 
 # Legacy (v1) traffic the gateway did NOT log, last 30d — migration-readiness panel
 # on the Legacy AI Gateway tab. Written by 06_discover_gateway_usage.
@@ -3008,7 +3102,8 @@ btd_count = _sync_billing_full_refresh(
 _bpd_row = lambda r: (r.usage_date, r.workspace_id, r.billing_origin_product,
                       float(r.total_dbus or 0), float(r.total_cost_usd or 0), now)
 _BPD_COLS = ["usage_date", "workspace_id", "billing_origin_product", "total_dbus", "total_cost_usd"]
-if BILLING_SYNC_MODE == "incremental":
+_BPD_MODE = _table_sync_mode(billing_conn, "billing_product_daily")
+if _BPD_MODE == "incremental":
     bpd_count = _sync_window(billing_conn, BPD_TABLE, "billing_product_daily", _BPD_COLS,
                              BILLING_SYNC_CUTOFF, row_to_tuple=_bpd_row)
 else:
@@ -3041,6 +3136,8 @@ else:
         print(f"  ⚠️  billing_product_daily sync failed (previous rows kept): {exc}")
 if bpd_count:
     _stamp_cache_meta(billing_conn, "product_daily", bpd_count)
+if _BPD_MODE == "full":
+    _stamp_full_sync(billing_conn, "billing_product_daily", bpd_count)
 
 # Sync billing_user_endpoint_daily
 print(f"▸ Syncing {BUED_TABLE} → billing_user_endpoint_daily ...")

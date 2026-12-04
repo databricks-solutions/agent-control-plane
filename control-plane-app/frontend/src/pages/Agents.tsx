@@ -1,6 +1,5 @@
 import { useState, useMemo } from 'react'
 import { Link } from 'react-router-dom'
-import { useQueryClient, useIsFetching } from '@tanstack/react-query'
 import { usePinnedAgents } from '@/lib/usePinnedAgents'
 import { usePersistedWorkspaceFilter } from '@/lib/usePersistedWorkspaceFilter'
 import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
@@ -8,10 +7,6 @@ import {
   useAllAgentsMerged,
   useDiscoveryStatus,
   useSyncAgents,
-  useGatewayPageData,
-  useGatewayUsageSummary,
-  useGatewayUsageTimeseries,
-  useGatewayUsageByUser,
   useWorkspaceDirectory,
   useCurrentUser,
   type GrantKind,
@@ -21,11 +16,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { StatusBadge } from '@/components/StatusBadge'
 import { KpiCard } from '@/components/KpiCard'
-import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
 import { TablePagination } from '@/components/TablePagination'
-import { LineChart } from '@/components/charts/LineChart'
-import { BarChart } from '@/components/charts/BarChart'
-import { DB_CHART } from '@/lib/brand'
 import { RefreshButton } from '@/components/RefreshButton'
 import {
   Bot,
@@ -42,7 +33,6 @@ import {
   Network,
 
   Pin,
-  PinOff,
   Cpu,
   ScanText,
 } from 'lucide-react'
@@ -665,298 +655,6 @@ function OverviewTab() {
         onPageChange={setPage}
         onPageSizeChange={setPageSize}
       />
-    </div>
-  )
-}
-
-/* ══════════════════════════════════════════════════════════════
-   Operations Tab — data from system.serving.endpoint_usage
-   ══════════════════════════════════════════════════════════════ */
-
-function fmtNum(v: number): string {
-  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)}M`
-  if (v >= 1_000) return `${(v / 1_000).toFixed(1)}K`
-  return String(Math.round(v))
-}
-
-export function OperationsTab() {
-  const [days, setDays] = useState(7)
-  const [opsPage, setOpsPage] = useState(0)
-  const [opsPageSize, setOpsPageSize] = useState(10)
-  const [userPage, setUserPage] = useState(0)
-  const [userPageSize, setUserPageSize] = useState(10)
-  const opsSort = useSort<string>('total_requests', 'desc')
-  const userSort = useSort<string>('total_requests', 'desc')
-
-  const queryClient = useQueryClient()
-  const isFetchingOps = useIsFetching({ queryKey: ['gateway'] }) > 0
-  const { pinned, togglePin } = usePinnedAgents()
-
-  const { data: allAgents } = useAllAgentsMerged()
-  const { data: gatewayPageData } = useGatewayPageData()
-  const { data: usageSummary = [], isLoading: summaryLoading } = useGatewayUsageSummary(days)
-  const { data: timeseries = [] } = useGatewayUsageTimeseries(days)
-  const { data: byUser = [] } = useGatewayUsageByUser(days)
-
-  // Build endpoint → agent lookup from allAgents
-  const agentByEndpoint = useMemo(() => {
-    const map: Record<string, any> = {}
-    for (const a of (allAgents || [])) {
-      if (a.endpoint_name) map[a.endpoint_name.toLowerCase()] = a
-    }
-    return map
-  }, [allAgents])
-
-  // Enrich usage rows with agent metadata
-  const enriched = useMemo(() =>
-    (usageSummary as any[]).map((row: any) => {
-      const agent = agentByEndpoint[(row.endpoint_name || '').toLowerCase()]
-      const total = row.total_requests || 0
-      const errors = row.error_count || 0
-      return {
-        ...row,
-        agent_name: agent?.name || row.endpoint_name,
-        agent_type: agent?.type || '—',
-        endpoint_status: agent?.endpoint_status || '—',
-        total_tokens: (row.total_input_tokens || 0) + (row.total_output_tokens || 0),
-        error_rate: total > 0 ? (errors / total) * 100 : 0,
-      }
-    }), [usageSummary, agentByEndpoint])
-
-  const sortedOps = useMemo(() => {
-    const rows = sortRows(enriched, opsSort.sort, (r: any, k) => {
-      if (k === 'agent_name') return (r.agent_name || '').toLowerCase()
-      if (k === 'agent_type') return (r.agent_type || '').toLowerCase()
-      return Number(r[k] || 0)
-    })
-    // Pinned agents always float to top
-    return [...rows].sort((a: any, b: any) => {
-      const aPin = pinned.has(a.agent_id || a.endpoint_name) ? 0 : 1
-      const bPin = pinned.has(b.agent_id || b.endpoint_name) ? 0 : 1
-      return aPin - bPin
-    })
-  }, [enriched, opsSort.sort, pinned])
-
-  const pagedOps = sortedOps.slice(opsPage * opsPageSize, (opsPage + 1) * opsPageSize)
-
-  // KPI totals
-  const totalRequests = enriched.reduce((s, r) => s + (r.total_requests || 0), 0)
-  const totalTokens   = enriched.reduce((s, r) => s + (r.total_tokens || 0), 0)
-  const totalErrors   = enriched.reduce((s, r) => s + (r.error_count || 0), 0)
-  const totalUsers    = enriched.reduce((s, r) => s + (r.unique_users || 0), 0)
-  const activeAgents  = enriched.filter(r => (r.total_requests || 0) > 0).length
-
-  // Chart data — hourly request volume
-  const requestTrend = (timeseries as any[]).map((r: any) => ({
-    timestamp: r.hour,
-    value: Number(r.request_count || 0),
-    errors: Number(r.error_count || 0),
-  }))
-
-  const tokenTrend = (timeseries as any[]).map((r: any) => ({
-    timestamp: r.hour,
-    value: Number(r.input_tokens || 0),
-    output: Number(r.output_tokens || 0),
-  }))
-
-  // Top agents bar chart
-  const topAgents = [...enriched]
-    .sort((a, b) => (b.total_requests || 0) - (a.total_requests || 0))
-    .slice(0, 8)
-    .map(r => ({
-      name: (r.agent_name || r.endpoint_name || '').length > 28
-        ? (r.agent_name || r.endpoint_name).slice(0, 28) + '…'
-        : (r.agent_name || r.endpoint_name || ''),
-      value: r.total_requests || 0,
-    }))
-
-  // User table
-  const sortedUsers = useMemo(() => sortRows(byUser as any[], userSort.sort, (r: any, k) => {
-    if (k === 'requester') return (r.requester || '').toLowerCase()
-    return Number(r[k] || 0)
-  }), [byUser, userSort.sort])
-  const pagedUsers = sortedUsers.slice(userPage * userPageSize, (userPage + 1) * userPageSize)
-
-  return (
-    <div className="space-y-6">
-      {/* Controls */}
-      <div className="flex items-center justify-end gap-3">
-        <RefreshButton
-          onRefresh={() => queryClient.invalidateQueries({ queryKey: ['gateway'] })}
-          isRefreshing={isFetchingOps}
-          lastSynced={gatewayPageData?.last_refreshed ?? null}
-          title="Refresh from system.serving.endpoint_usage"
-        />
-        <select
-          value={days}
-          onChange={(e) => { setDays(Number(e.target.value)); setOpsPage(0) }}
-          className="border dark:border-gray-600 rounded-lg px-3 py-2 text-sm bg-white dark:bg-gray-800 dark:text-gray-200"
-        >
-          <option value={1}>Last 24 hours</option>
-          <option value={7}>Last 7 days</option>
-          <option value={30}>Last 30 days</option>
-          <option value={90}>Last 90 days</option>
-        </select>
-      </div>
-
-      {/* KPIs */}
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
-        <KpiCard title="Total Requests" value={summaryLoading ? '…' : fmtNum(totalRequests)} format="number" />
-        <KpiCard title="Total Tokens" value={summaryLoading ? '…' : fmtNum(totalTokens)} format="number" />
-        <KpiCard title="Errors" value={summaryLoading ? '…' : fmtNum(totalErrors)} format="number" />
-        <KpiCard title="Unique Users" value={summaryLoading ? '…' : fmtNum(totalUsers)} format="number" />
-        <KpiCard title="Active Endpoints" value={summaryLoading ? '…' : String(activeAgents)} format="number" />
-      </div>
-
-      {/* Request + Token trend charts */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Request Volume (hourly)</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {requestTrend.length ? (
-              <LineChart data={requestTrend} name="Requests" color={DB_CHART.primary} series={{ errors: 'Errors' }} />
-            ) : (
-              <div className="text-gray-400 dark:text-gray-500 text-center py-12">No data</div>
-            )}
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Token Usage (hourly)</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {tokenTrend.length ? (
-              <LineChart data={tokenTrend} name="Input Tokens" color={DB_CHART.info} series={{ output: 'Output Tokens' }} />
-            ) : (
-              <div className="text-gray-400 dark:text-gray-500 text-center py-12">No data</div>
-            )}
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Top agents bar + user table */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Top Agents by Requests</CardTitle>
-          </CardHeader>
-          <CardContent>
-            {topAgents.length ? (
-              <BarChart data={topAgents} dataKey="value" nameKey="name" multiColor height={280} />
-            ) : (
-              <div className="text-gray-400 dark:text-gray-500 text-center py-12">No data</div>
-            )}
-          </CardContent>
-        </Card>
-        <Card>
-          <CardHeader>
-            <CardTitle className="text-base">Top Users</CardTitle>
-          </CardHeader>
-          <CardContent>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b dark:border-gray-700 text-gray-500 dark:text-gray-400">
-                    <SortableHeader label="User" sortKey="requester" current={userSort.sort} onToggle={userSort.toggle} />
-                    <SortableHeader label="Requests" sortKey="total_requests" current={userSort.sort} onToggle={userSort.toggle} align="right" />
-                    <SortableHeader label="Tokens" sortKey="total_tokens" current={userSort.sort} onToggle={userSort.toggle} align="right" />
-                    <SortableHeader label="Errors" sortKey="error_count" current={userSort.sort} onToggle={userSort.toggle} align="right" />
-                  </tr>
-                </thead>
-                <tbody>
-                  {pagedUsers.map((u: any, i: number) => (
-                    <tr key={i} className="border-b border-gray-100 dark:border-gray-700/50">
-                      <td className="py-2 text-xs font-mono truncate max-w-[180px]">{u.requester || '—'}</td>
-                      <td className="py-2 text-right">{fmtNum(Number(u.total_requests || 0))}</td>
-                      <td className="py-2 text-right">{fmtNum(Number(u.total_tokens || 0))}</td>
-                      <td className="py-2 text-right">{fmtNum(Number(u.error_count || 0))}</td>
-                    </tr>
-                  ))}
-                  {sortedUsers.length === 0 && (
-                    <tr><td colSpan={4} className="py-8 text-center text-gray-400">No user data</td></tr>
-                  )}
-                </tbody>
-              </table>
-            </div>
-            <TablePagination page={userPage} totalItems={sortedUsers.length} pageSize={userPageSize} onPageChange={setUserPage} onPageSizeChange={setUserPageSize} />
-          </CardContent>
-        </Card>
-      </div>
-
-      {/* Per-agent operations table */}
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">Per-Agent Operations</CardTitle>
-        </CardHeader>
-        <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b dark:border-gray-700 text-gray-500 dark:text-gray-400">
-                  <th className="pb-2 w-6"></th>
-                  <SortableHeader label="Agent" sortKey="agent_name" current={opsSort.sort} onToggle={opsSort.toggle} />
-                  <SortableHeader label="Type" sortKey="agent_type" current={opsSort.sort} onToggle={opsSort.toggle} />
-                  <th className="pb-2 font-medium text-left">Status</th>
-                  <SortableHeader label="Requests" sortKey="total_requests" current={opsSort.sort} onToggle={opsSort.toggle} align="right" />
-                  <SortableHeader label="Input Tokens" sortKey="total_input_tokens" current={opsSort.sort} onToggle={opsSort.toggle} align="right" />
-                  <SortableHeader label="Output Tokens" sortKey="total_output_tokens" current={opsSort.sort} onToggle={opsSort.toggle} align="right" />
-                  <SortableHeader label="Error Rate" sortKey="error_rate" current={opsSort.sort} onToggle={opsSort.toggle} align="right" />
-                  <SortableHeader label="Unique Users" sortKey="unique_users" current={opsSort.sort} onToggle={opsSort.toggle} align="right" />
-                </tr>
-              </thead>
-              <tbody>
-                {pagedOps.map((r: any, i: number) => (
-                  <tr key={i} className={`border-b border-gray-100 dark:border-gray-700/50 ${pinned.has(r.agent_id || r.endpoint_name) ? 'bg-db-red/[0.03] dark:bg-db-red/[0.06]' : ''}`}>
-                    <td className="py-2.5 pl-1">
-                      <button
-                        onClick={() => togglePin(r.agent_id || r.endpoint_name)}
-                        className={`p-0.5 rounded transition-colors ${pinned.has(r.agent_id || r.endpoint_name) ? 'text-db-red' : 'text-gray-200 hover:text-gray-400 dark:text-gray-700 dark:hover:text-gray-500'}`}
-                        title={pinned.has(r.agent_id || r.endpoint_name) ? 'Unpin' : 'Pin to top'}
-                      >
-                        <Pin className="w-3 h-3" />
-                      </button>
-                    </td>
-                    <td className="py-2.5 font-medium dark:text-gray-200 truncate max-w-[200px]">
-                      <div className="truncate">{r.agent_name}</div>
-                      {r.agent_name !== r.endpoint_name && (
-                        <div className="text-[10px] text-gray-400 font-mono truncate">{r.endpoint_name}</div>
-                      )}
-                    </td>
-                    <td className="py-2.5 text-gray-500 dark:text-gray-400 text-xs">{r.agent_type}</td>
-                    <td className="py-2.5">
-                      <StatusBadge status={r.endpoint_status} />
-                    </td>
-                    <td className="py-2.5 text-right font-medium">{fmtNum(r.total_requests || 0)}</td>
-                    <td className="py-2.5 text-right text-gray-500">{fmtNum(r.total_input_tokens || 0)}</td>
-                    <td className="py-2.5 text-right text-gray-500">{fmtNum(r.total_output_tokens || 0)}</td>
-                    <td className="py-2.5 text-right">
-                      <span className={r.error_rate > 5 ? 'text-red-500 font-medium' : r.error_rate > 1 ? 'text-yellow-500' : 'text-green-600 dark:text-green-400'}>
-                        {r.error_rate.toFixed(1)}%
-                      </span>
-                    </td>
-                    <td className="py-2.5 text-right text-gray-500">{fmtNum(r.unique_users || 0)}</td>
-                  </tr>
-                ))}
-                {enriched.length === 0 && !summaryLoading && (
-                  <tr>
-                    <td colSpan={8} className="py-8 text-center text-gray-400">
-                      No endpoint usage data found in the selected time range
-                    </td>
-                  </tr>
-                )}
-                {summaryLoading && (
-                  <tr>
-                    <td colSpan={8} className="py-8 text-center text-gray-400">Loading…</td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-          <TablePagination page={opsPage} totalItems={sortedOps.length} pageSize={opsPageSize} onPageChange={setOpsPage} onPageSizeChange={setOpsPageSize} />
-        </CardContent>
-      </Card>
     </div>
   )
 }

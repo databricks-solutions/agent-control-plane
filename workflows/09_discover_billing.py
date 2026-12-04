@@ -27,6 +27,12 @@
 
 import json
 import time
+_T0 = time.time()
+
+
+def _tick(label: str) -> None:
+    """Elapsed-time marker in the run output (find slow steps without a profiler)."""
+    print(f"  ⏱ {time.time() - _T0:6.0f}s  {label}")
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -476,6 +482,7 @@ def _write_window(df, table: str) -> None:
 #    consumption disagreed. Dropping the fallback makes an unpriced SKU yield
 #    NULL, which SUM() excludes from total_cost_usd while total_dbus still counts
 #    the usage — one consistent, non-fabricated number across every view.
+_tick("start: "+' Querying system.billing.usage for model-serving co')
 print(f"▸ Querying system.billing.usage for model-serving costs ({LEGACY_RETENTION_DAYS} days) …")
 serving_rows = _execute_sql(f"""
     SELECT
@@ -508,6 +515,7 @@ print(f"  ✅ {len(serving_rows)} serving-cost rows")
 
 # COMMAND ----------
 
+_tick("start: "+' Querying system.ai_gateway.usage + endpoint_usage ')
 print(f"▸ Querying system.ai_gateway.usage + endpoint_usage for token usage ({LEGACY_RETENTION_DAYS} days) …")
 token_rows = _execute_sql(_model_requests_cte(f"current_timestamp() - INTERVAL {LEGACY_RETENTION_DAYS} DAYS") + """
     SELECT
@@ -532,6 +540,7 @@ print(f"  ✅ {len(token_rows)} token-usage rows")
 
 # COMMAND ----------
 
+_tick("start: "+' Querying system.billing.usage for all-product cost')
 print(f"▸ Querying system.billing.usage for all-product costs ({WINDOW_DAYS} days, {BILLING_MODE}) …")
 product_rows = _execute_sql(f"""
     SELECT
@@ -561,6 +570,7 @@ print(f"  ✅ {len(product_rows)} product-cost rows")
 
 # COMMAND ----------
 
+_tick("start: "+' Querying system.ai_gateway.usage + endpoint_usage ')
 print(f"▸ Querying system.ai_gateway.usage + endpoint_usage for per-user usage ({LEGACY_RETENTION_DAYS} days) …")
 user_ep_rows = _execute_sql(_model_requests_cte(f"current_timestamp() - INTERVAL {LEGACY_RETENTION_DAYS} DAYS") + """
     SELECT
@@ -594,6 +604,7 @@ print(f"  ✅ {len(user_ep_rows)} user-endpoint rows")
 
 # COMMAND ----------
 
+_tick("start: "+' Querying system.billing.usage for actual per-user ')
 print(f"▸ Querying system.billing.usage for actual per-user cost ({LEGACY_RETENTION_DAYS} days) …")
 try:
     user_cost_rows = _execute_sql(f"""
@@ -673,6 +684,7 @@ AI_USER_COST_SCHEMA = StructType([
 
 # COMMAND ----------
 
+_tick("start: "+' Querying system.billing.usage for gateway-attribut')
 print(f"▸ Querying system.billing.usage for gateway-attributed serving cost ({WINDOW_DAYS} days, {BILLING_MODE}) …")
 try:
     gw_cost_rows = _execute_sql(f"""
@@ -721,6 +733,7 @@ except Exception as exc:
 # COMMAND ----------
 
 _ai_in = ", ".join(f"'{p}'" for p in AI_PRODUCTS)
+_tick("start: "+' Querying system.billing.usage for AI-product spend')
 print(f"▸ Querying system.billing.usage for AI-product spend per user per day ({WINDOW_DAYS} days, {BILLING_MODE}) …")
 try:
     _ai_df = spark.sql(f"""
@@ -766,6 +779,8 @@ except Exception as exc:
 # COMMAND ----------
 
 from decimal import Decimal
+
+_tick("start: Delta writes")
 
 
 def _dec(x, places=4):
@@ -840,8 +855,9 @@ if gw_cost_rows:
 elif gw_cost_rows is None and spark.catalog.tableExists(GATEWAY_COST_TABLE):
     print(f"  ↺ keeping previous snapshot of {GATEWAY_COST_TABLE}")
 else:
-    spark.createDataFrame([], GATEWAY_COST_SCHEMA).write.mode("overwrite").saveAsTable(GATEWAY_COST_TABLE)
-    print(f"ℹ️  0 rows — empty {GATEWAY_COST_TABLE} written")
+    # Incremental: an empty result clears only the re-read days, never the 12 months.
+    _write_window(spark.createDataFrame([], GATEWAY_COST_SCHEMA), GATEWAY_COST_TABLE)
+    print(f"ℹ️  0 rows — {GATEWAY_COST_TABLE} days from {WINDOW_CUTOFF} cleared ({BILLING_MODE})")
 
 
 # COMMAND ----------
@@ -854,6 +870,7 @@ else:
 
 # COMMAND ----------
 
+_tick("start: "+' Querying system.billing.usage for cost-by-tag ({LE')
 print(f"▸ Querying system.billing.usage for cost-by-tag ({LEGACY_RETENTION_DAYS} days) …")
 tag_cost_rows = _execute_sql(f"""
     WITH priced AS (
@@ -898,6 +915,7 @@ print(f"✅ Wrote {len(tag_cost_rows)} rows to {TAG_COST_TABLE}")
 
 # COMMAND ----------
 
+_tick("start: "+' Querying system.ai_gateway.external_model_spend ({')
 print(f"▸ Querying system.ai_gateway.external_model_spend ({RETENTION_DAYS} days) …")
 try:
     ext_spend_rows = _execute_sql(f"""
@@ -948,6 +966,7 @@ print(f"✅ Wrote {len(ext_spend_rows)} rows to {EXT_SPEND_TABLE}")
 
 # COMMAND ----------
 
+_tick("end: Delta writes")
 # Record a completed full refresh, and tell the sync task which days changed.
 if BILLING_MODE == "full" and product_rows and gw_cost_rows is not None and ai_user_count is not None:
     spark.createDataFrame([(now,)], "last_full_refresh TIMESTAMP") \
@@ -958,6 +977,7 @@ try:
 except Exception as exc:  # not running as a job task (interactive run)
     print(f"  (task values not set: {exc})")
 
+_tick("done")
 result = {
     "status": "success",
     "serving_rows": len(serving_rows),

@@ -4,7 +4,6 @@ import {
   useToolsOverview,
   useMcpServers,
   useUcFunctions,
-  useToolUsage,
   useSyncTools,
   useGatewaySkills,
   type SkillUsageRow,
@@ -18,17 +17,15 @@ import { KpiCard } from '@/components/KpiCard'
 import { TablePagination } from '@/components/TablePagination'
 import { formatAsOf } from '@/lib/formatters'
 import {
-  Wrench,
   Server,
   Code2,
-  Zap,
   Search,
   LayoutDashboard,
   Info,
   Sparkles,
 } from 'lucide-react'
 
-type TabKey = 'overview' | 'mcp' | 'functions' | 'skills' | 'usage'
+type TabKey = 'overview' | 'mcp' | 'functions' | 'skills'
 
 export default function ToolsPage() {
   const [tab, setTab] = useState<TabKey>('overview')
@@ -40,18 +37,14 @@ export default function ToolsPage() {
   const [fnPage, setFnPage] = useState(0)
   const [fnPageSize, setFnPageSize] = useState(10)
   const [fnAccess, setFnAccess] = useState<string | null>(null)
-  const [usagePage, setUsagePage] = useState(0)
-  const [usagePageSize, setUsagePageSize] = useState(10)
 
   const { data: overview, isLoading: overviewLoading } = useToolsOverview()
   const { data: mcpServers, isLoading: mcpLoading } = useMcpServers()
   const { data: ucFunctions, isLoading: fnLoading } = useUcFunctions()
-  const { data: toolUsage, isLoading: usageLoading } = useToolUsage(7)
   const syncTools = useSyncTools()
   const overviewSort = useSort<string>('name', 'asc')
   const mcpSort = useSort<string>('name', 'asc')
   const fnSort = useSort<string>('name', 'asc')
-  const usageSort = useSort<string>('calls', 'desc')
 
   const q = searchQuery.toLowerCase().trim()
 
@@ -94,16 +87,12 @@ export default function ToolsPage() {
   const filteredFn = (ucFunctions || []).filter((f: any) =>
     !q || f.name?.toLowerCase().includes(q) || f.catalog_name?.toLowerCase().includes(q) || f.schema_name?.toLowerCase().includes(q),
   )
-  const filteredUsage = (toolUsage || []).filter((t: any) =>
-    !q || t.tool_name?.toLowerCase().includes(q),
-  )
 
   const tabs: { key: TabKey; label: string; icon: any }[] = [
     { key: 'overview',   label: 'Overview',     icon: LayoutDashboard },
     { key: 'mcp',        label: 'MCP Servers',   icon: Server },
     { key: 'functions',  label: 'UC Functions',  icon: Code2 },
     { key: 'skills',     label: 'Skills',        icon: Sparkles },
-    { key: 'usage',      label: 'Usage',         icon: Zap },
   ]
 
   return (
@@ -135,7 +124,6 @@ export default function ToolsPage() {
                 setOverviewPage(0)
                 setMcpPage(0)
                 setFnPage(0)
-                setUsagePage(0)
               }}
               className="pl-8 pr-3 py-1.5 border border-gray-300 dark:border-gray-600 rounded-lg text-sm bg-white dark:bg-gray-800 dark:text-gray-200 focus:ring-2 focus:ring-db-red/30 focus:border-db-red w-56"
             />
@@ -174,12 +162,14 @@ export default function ToolsPage() {
           ) : (
             <>
               {/* KPI row */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                 <KpiCard title="Total Tools" value={overview?.total_tools || 0} format="number" />
                 <KpiCard title="MCP Servers" value={overview?.mcp_servers || 0} format="number" />
                 <KpiCard title="UC Functions" value={overview?.uc_functions || 0} format="number" />
-                <KpiCard title="Traced Tool Calls" value={(toolUsage || []).reduce((s: number, t: any) => s + Number(t.call_count || 0), 0)} format="number" />
               </div>
+              <p className="text-[11px] text-gray-400 dark:text-gray-500 -mt-2">
+                How often tools are called is on <Link to="/observability" className="text-db-red hover:underline">Observability › Tool &amp; Asset Usage</Link>.
+              </p>
 
               {/* All-tools table */}
               {(() => {
@@ -453,81 +443,8 @@ export default function ToolsPage() {
         )
       })()}
 
-      {/* TAB: Usage */}
       {tab === 'skills' && <SkillsSection query={q} />}
 
-      {tab === 'usage' && (() => {
-        const sorted = sortRows(filteredUsage, usageSort.sort, (r: any, k) => {
-          if (k === 'tool_name') return (r.tool_name || '').toLowerCase()
-          if (k === 'span_type') return (r.span_type || '').toLowerCase()
-          if (k === 'calls') return Number(r.call_count || 0)
-          if (k === 'errors') return Number(r.error_count || 0)
-          if (k === 'error_rate') return Number(r.error_rate || 0)
-          if (k === 'avg_latency') return Number(r.avg_latency_ms || 0)
-          return ''
-        })
-        const usageTotalPages = Math.max(1, Math.ceil(sorted.length / usagePageSize))
-        const safeUsagePage = Math.min(usagePage, usageTotalPages - 1)
-        const pagedUsage = sorted.slice(safeUsagePage * usagePageSize, (safeUsagePage + 1) * usagePageSize)
-
-        return (
-          <div className="space-y-4">
-            {usageLoading ? (
-              <div className="flex items-center justify-center h-32 text-gray-400 dark:text-gray-500">Loading…</div>
-            ) : filteredUsage.length === 0 ? (
-              <Card>
-                <CardContent className="py-12 text-center text-gray-400">
-                  {q ? 'No tools match your search.' : 'No tool call data from MLflow traces yet.'}
-                </CardContent>
-              </Card>
-            ) : (
-              <Card>
-                <CardHeader className="pb-2"><CardTitle className="text-base dark:text-gray-100">Tool Call Frequency &amp; Latency</CardTitle></CardHeader>
-                <CardContent>
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-sm">
-                      <thead>
-                        <tr className="border-b dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                          <SortableHeader label="Tool Name" sortKey="tool_name" current={usageSort.sort} onToggle={usageSort.toggle} />
-                          <SortableHeader label="Span Type" sortKey="span_type" current={usageSort.sort} onToggle={usageSort.toggle} />
-                          <SortableHeader label="Calls" sortKey="calls" current={usageSort.sort} onToggle={usageSort.toggle} align="right" />
-                          <SortableHeader label="Errors" sortKey="errors" current={usageSort.sort} onToggle={usageSort.toggle} align="right" />
-                          <SortableHeader label="Error Rate" sortKey="error_rate" current={usageSort.sort} onToggle={usageSort.toggle} align="right" />
-                          <SortableHeader label="Avg Latency" sortKey="avg_latency" current={usageSort.sort} onToggle={usageSort.toggle} align="right" />
-                        </tr>
-                      </thead>
-                      <tbody>
-                        {pagedUsage.map((t: any) => (
-                          <tr key={t.tool_name} className="border-b border-gray-100 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                            <td className="py-2.5">
-                              <div className="flex items-center gap-2">
-                                <Wrench className="w-4 h-4 text-gray-400" />
-                                <span className="font-medium">{t.tool_name}</span>
-                              </div>
-                            </td>
-                            <td className="py-2.5">
-                              <Badge variant="default" className="text-xs">{t.span_type}</Badge>
-                            </td>
-                            <td className="py-2.5 text-right font-semibold">{t.call_count}</td>
-                            <td className="py-2.5 text-right">{t.error_count}</td>
-                            <td className="py-2.5 text-right">
-                              <span className={t.error_rate > 5 ? 'text-red-600 font-medium' : ''}>
-                                {t.error_rate}%
-                              </span>
-                            </td>
-                            <td className="py-2.5 text-right">{t.avg_latency_ms}ms</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                  <TablePagination page={safeUsagePage} totalItems={filteredUsage.length} pageSize={usagePageSize} onPageChange={setUsagePage} onPageSizeChange={setUsagePageSize} />
-                </CardContent>
-              </Card>
-            )}
-          </div>
-        )
-      })()}
     </div>
   )
 }

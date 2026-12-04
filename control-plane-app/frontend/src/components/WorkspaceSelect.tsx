@@ -54,6 +54,8 @@ interface WorkspaceSelectProps {
   className?: string
   placeholder?: string
   showIcon?: boolean
+  /** Multi-select: show a Select all / Clear all toggle above the list (default on). */
+  selectAllToggle?: boolean
 }
 
 /**
@@ -86,6 +88,7 @@ export function WorkspaceSelect({
   className = 'border rounded-lg px-3 py-2 text-sm min-w-[220px] dark:bg-gray-700 dark:border-gray-600 dark:text-gray-200',
   placeholder = 'Search workspace id or name…',
   showIcon = true,
+  selectAllToggle = true,
 }: WorkspaceSelectProps) {
   const [isOpen, setIsOpen] = useState(false)
   const [alignRight, setAlignRight] = useState(false)
@@ -108,6 +111,20 @@ export function WorkspaceSelect({
     )
   }, [everything, query])
 
+
+  // Select all / Clear all (multi mode): acts on the options matching the search. When
+  // every one of them is ticked the same button clears the selection (back to the
+  // "all" / default meaning of an empty list).
+  const matching = useMemo(() => filtered.filter((o) => o.value !== allValue), [filtered, allValue])
+  const allTicked = matching.length > 0 && matching.every((o) => selectedSet.has(o.value))
+  const toggleAll = () => {
+    if (allTicked) {
+      const drop = new Set(matching.map((o) => o.value))
+      onChangeMulti?.(Array.from(selectedSet).filter((v) => !drop.has(v)))
+    } else {
+      onChangeMulti?.(Array.from(new Set([...Array.from(selectedSet), ...matching.map((o) => o.value)])))
+    }
+  }
 
   // Whether a given option row shows as selected (the "All" row is selected when
   // nothing else is, in both modes).
@@ -225,6 +242,17 @@ export function WorkspaceSelect({
               />
             </div>
           </div>
+          {multiple && selectAllToggle && matching.length > 1 && (
+            <div className="flex items-center justify-between gap-3 px-3 py-1.5 border-b dark:border-gray-700 text-xs">
+              <span className="text-gray-400 dark:text-gray-500">
+                {selectedSet.size ? `${selectedSet.size.toLocaleString()} selected` : 'None selected'}
+              </span>
+              <button type="button" data-testid="workspace-select-all" onClick={toggleAll}
+                className="font-medium text-db-red hover:underline">
+                {allTicked ? 'Clear all' : `Select all${query ? ' matching' : ''} (${matching.length.toLocaleString()})`}
+              </button>
+            </div>
+          )}
           <div className="max-h-64 overflow-y-auto py-1">
             {filtered.length === 0 ? (
               <div className="px-3 py-2 text-xs text-gray-400">No matching workspace</div>

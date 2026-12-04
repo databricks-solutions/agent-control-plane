@@ -8,6 +8,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Unity Gateway › Migration Helper** (was Legacy AI Gateway). For every serving
+  endpoint still taking traffic outside Unity Gateway: what it moves to (the matching
+  `system.ai.*` model service) and what it takes — switch now, no Unity Gateway model
+  yet, create a provider service (external models), or not supported yet (custom
+  models, feature specs) — plus its top callers. KPIs for the share of model traffic
+  still on legacy endpoints, how much is ready to switch, endpoints to move and callers
+  to contact; legacy vs Unity Gateway requests per day / week / month (90 days of
+  legacy history, new `legacy_traffic_daily`); a "callers to contact" list with a
+  copy-emails button.
+- **Workspaces: spend by workspace as stacked bars.** Each bar is the period's total,
+  split into the chosen workspaces plus "All other workspaces". New **Cost by Product**
+  chart (all products, stacked by product, all workspaces by default with a picker).
+  The page has the date picker and Day / Week / Month grouping.
+- **Usage Explorer** gains tokens per day, status code / MCP method / routing outcome
+  breakdowns, MCP tools (requests, errors, latency) and guardrail coverage, all under
+  the Explorer's date, workspace and service-tag filters.
+
+### Removed
+- The fixed 7-day "Unity Gateway Usage" section on Unity Gateway › Usage (its unique
+  charts moved into Usage Explorer; per-model latency stays on Performance).
+- The legacy v1/v2 serving views: Serving Endpoint Cost, legacy Overview, Model Usage,
+  Operations, Endpoint Inventory, Metrics, Permissions and Rate Limits & Guardrails.
+- Workspaces › Agent Inventory (same as the Agents page) and Top Gateway Services (same
+  as Overview › Cost by Service).
 - **Date range picker with day / week / month grouping** (Overview). Presets for the last
   7, 14 and 28 days, 3, 6 and 12 months, month to date and last month, plus any custom
   from–to range; the choice is remembered per page. Every Overview card follows it,

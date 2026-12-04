@@ -893,6 +893,14 @@ export interface UsageExplorer {
     trend: Array<ModelCreatorRow & { usage_date: string }>
   }
   options: { workspaces: string[]; tag_keys: Record<string, string[]> }
+  /** status_code / mcp_method / route_action (attempt grain), same filters */
+  extra_breakdowns?: Record<string, Array<{ key: string; requests: number }>>
+  mcp_tools?: {
+    totals: { tools?: number; services?: number; requests?: number; errors?: number }
+    tools: Array<{ service_name: string; tool_name: string | null; server_type: string | null; requests: number
+                   errors: number; peak_daily_users: number; avg_latency_ms: number | null }>
+  }
+  guardrails?: Array<{ service_name: string; judge_models: string | null; checked_requests: number }>
 }
 
 export interface ModelCreatorRow { creator: string; requests: number; tokens: number; est_spend_usd: number }
@@ -1691,6 +1699,8 @@ export interface WorkspaceSummary {
 }
 
 export interface WorkspacePageData {
+  cost_trend_totals?: Array<{ day: string; cost: number }>
+  window?: WindowInfo
   current_workspace_id: string | null
   kpis: WorkspaceKpis
   workspace_summaries: WorkspaceSummary[]
@@ -1718,11 +1728,13 @@ export interface WorkspacePageData {
   }>
 }
 
-export function useWorkspacesPageData(days = 30) {
+export function useWorkspacesPageData(range: RangeParams) {
+  const params = rangeParams(range)
   return useQuery({
-    queryKey: ['workspaces', 'page-data', days],
+    queryKey: ['workspaces', 'page-data', params],
+    placeholderData: (prev) => prev,
     queryFn: async () => {
-      const { data } = await apiClient.get('/workspaces/page-data', { params: { days } })
+      const { data } = await apiClient.get('/workspaces/page-data', { params })
       return data as WorkspacePageData
     },
   })
@@ -1997,7 +2009,7 @@ export function useKBTopWorkspacesDaily(days = 30, workspaceIds: string[] = []) 
     queryKey: ['vector-search', 'combined-top-ws-daily', days, workspaceIds.join(',')],
     queryFn: async () => {
       const params: Record<string, string | number> = { days }
-      if (workspaceIds.length) params.workspace_ids = workspaceIds.join(',')
+      if (workspaceIds.length) params.workspace_ids = workspaceIds.slice(0, MAX_PLOTTED_WORKSPACES).join(',')
       const { data } = await apiClient.get('/vector-search/combined/top-workspaces-daily', { params })
       return Array.isArray(data) ? data : []
     },
@@ -2010,7 +2022,7 @@ export function useVSTopWorkspacesDaily(days = 30, workspaceIds: string[] = []) 
     queryKey: ['vector-search', 'vs-top-ws-daily', days, workspaceIds.join(',')],
     queryFn: async () => {
       const params: Record<string, string | number> = { days }
-      if (workspaceIds.length) params.workspace_ids = workspaceIds.join(',')
+      if (workspaceIds.length) params.workspace_ids = workspaceIds.slice(0, MAX_PLOTTED_WORKSPACES).join(',')
       const { data } = await apiClient.get('/vector-search/cost/top-workspaces-daily', { params })
       return Array.isArray(data) ? data : []
     },
@@ -2023,7 +2035,7 @@ export function useLBTopWorkspacesDaily(days = 30, workspaceIds: string[] = []) 
     queryKey: ['vector-search', 'lb-top-ws-daily', days, workspaceIds.join(',')],
     queryFn: async () => {
       const params: Record<string, string | number> = { days }
-      if (workspaceIds.length) params.workspace_ids = workspaceIds.join(',')
+      if (workspaceIds.length) params.workspace_ids = workspaceIds.slice(0, MAX_PLOTTED_WORKSPACES).join(',')
       const { data } = await apiClient.get('/vector-search/lakebase/cost/top-workspaces-daily', { params })
       return Array.isArray(data) ? data : []
     },
@@ -2361,6 +2373,32 @@ export function useLegacyTraffic() {
   })
 }
 
+export type MigrationStatus = 'switch' | 'no_service' | 'provider_service' | 'not_supported'
+
+export interface MigrationPlanEndpoint extends LegacyTrafficEndpoint {
+  entity_type: string | null; served_model: string | null; provider: string | null; task: string | null
+  replacement: string | null; status: MigrationStatus
+}
+
+export interface MigrationPlan extends LegacyTrafficResponse {
+  plan: MigrationPlanEndpoint[]
+  status_summary: Array<{ status: MigrationStatus; label: string; endpoints: number; requests: number }>
+  status_labels: Record<MigrationStatus, string>
+  callers: Array<{ requester: string; requests: number; endpoints: number; pay_per_token_requests: number; last_seen: string | null }>
+  trend: Array<{ period: string; legacy_requests: number; legacy_pay_per_token: number; gateway_requests: number | null; legacy_share: number | null }>
+  legacy_share: number | null
+  grain?: string
+}
+
+export function useMigrationPlan(grain: 'day' | 'week' | 'month') {
+  return useQuery({
+    queryKey: ['gateway', 'migration-plan', grain],
+    queryFn: async () => (await apiClient.get('/gateway/migration-plan', { params: { grain } })).data as MigrationPlan,
+    staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
+  })
+}
+
 // Per-model token mix (uag_token_efficiency, 30d, non-MCP).
 export interface TokenEfficiencyRow {
   destination_model: string
@@ -2429,12 +2467,18 @@ export function useRequestTagCoverage() {
 }
 
 /** Daily model spend via Unity Gateway for workspaces the user picked (Workspaces page). */
-export function useWorkspaceCostTrend(days = 30, workspaceIds: string[] = []) {
+/** Charts that stack workspaces plot at most this many (the backend caps them too); the
+ *  rest go into "All other workspaces". Also keeps "Select all" from building huge URLs. */
+export const MAX_PLOTTED_WORKSPACES = 20
+
+export function useWorkspaceCostTrend(range: RangeParams, workspaceIds: string[] = []) {
+  const params = rangeParams(range, workspaceIds.slice(0, MAX_PLOTTED_WORKSPACES))
   return useQuery({
-    queryKey: ['workspaces', 'cost-trend', days, workspaceIds.join(',')],
+    queryKey: ['workspaces', 'cost-trend', params],
     enabled: workspaceIds.length > 0,
+    placeholderData: (prev) => prev,
     queryFn: async () => {
-      const { data } = await apiClient.get('/workspaces/cost-trend', { params: { days, workspace_ids: workspaceIds.join(',') } })
+      const { data } = await apiClient.get('/workspaces/cost-trend', { params })
       return (Array.isArray(data) ? data : []) as Array<{ day: string; workspace_id: string; cost: number }>
     },
   })
@@ -2513,5 +2557,20 @@ export function useUserSpendDetail(requester: string | null, workspaceIds: strin
     queryFn: async () => (await apiClient.get('/gateway/user-spend/detail', { params })).data as UserSpendDetail,
     enabled: !!requester,
     staleTime: GW_STALE,
+  })
+}
+
+export interface ProductTrend {
+  window: WindowInfo; products: string[]; total_cost: number
+  rows: Array<{ day: string; product: string; cost: number }>
+}
+
+/** All-product cost per period stacked by product; [] workspaces = every workspace in scope. */
+export function useWorkspaceProductTrend(range: RangeParams, workspaceIds: string[]) {
+  const params = rangeParams(range, workspaceIds)
+  return useQuery({
+    queryKey: ['workspaces', 'product-trend', params],
+    placeholderData: (prev) => prev,
+    queryFn: async () => (await apiClient.get('/workspaces/product-trend', { params })).data as ProductTrend,
   })
 }

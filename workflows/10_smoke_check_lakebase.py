@@ -123,6 +123,7 @@ EXPECTED = [
     "billing_gateway_cost_daily",    # gateway-attributed MODEL_SERVING $ (ai_gateway.endpoint_id); empty without attributed billing
     "legacy_endpoint_traffic",       # v1 endpoint_usage traffic the gateway did not log (30d); empty when no legacy traffic
     "billing_ai_user_daily",           # AI-product spend per user per day (Cost Overview)
+    "legacy_traffic_daily",            # legacy requests per day (90d) — Migration Helper progress
     "legacy_endpoint_traffic_totals",  # exact KPIs for the migration-readiness panel
     "uag_token_efficiency",          # tokens / reasoning / cache by model x coding agent (30d)
     "uag_request_tag_coverage",      # request-tag coverage per service; empty until request_tags is populated
@@ -130,6 +131,9 @@ EXPECTED = [
     "uag_smart_routing_daily",       # coding-agent requests / spend / baseline spend, routed vs not (90d)
     "uag_smart_routing_activity",    # daily sessions / users, all vs routed
     "uag_smart_routing_totals",      # exact 7/30/90-day session / user counts, all vs routed
+    "uag_usage_dims_daily",          # status codes / MCP methods / routing outcomes per day (30d)
+    "uag_mcp_tool_usage_daily",      # MCP tool calls per day × workspace × service × tool (30d)
+    "uag_guardrail_usage_daily",     # guardrail-checked requests per day × service (30d)
     "uag_user_spend",                # est. spend, cache hit, active days, long-context per user (30d)
     "uag_user_mix",                  # per-user model / service mix (30d)
     "billing_cache_meta",

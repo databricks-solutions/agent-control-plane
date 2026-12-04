@@ -77,7 +77,7 @@ class TestPageShape:
     def test_response_keys_are_gateway_only(self):
         out = _run(_FakeCursor(_routes()))
         assert set(out) == {
-            "current_workspace_id", "kpis", "workspace_summaries", "cost_trend",
+            "current_workspace_id", "kpis", "workspace_summaries", "cost_trend", "cost_trend_totals", "window",
             "agent_type_breakdown", "top_services", "products_by_workspace", "all_agents",
         }
         assert set(out["kpis"]) == {
@@ -174,3 +174,66 @@ class TestMissingTables:
         assert out["kpis"]["total_gateway_cost"] == 0.0
         assert out["cost_trend"] == []
         assert out["products_by_workspace"] and out["all_agents"]
+
+
+def test_range_grain_and_prior_window():
+    """Every dated read uses the chosen range; the prior window is the same length just
+    before it; the trend and its per-period totals bucket by grain."""
+    from datetime import date
+    from unittest.mock import MagicMock, patch
+    from contextlib import contextmanager
+    from backend.services import workspace_service as w
+
+    log = []
+
+    class Cur:
+        def execute(self, sql, params=None):
+            log.append((" ".join(sql.split()), params))
+        def fetchall(self):
+            flat = log[-1][0]
+            if "GROUP BY workspace_id" in flat and "AS gateway_cost" in flat:
+                return [{"workspace_id": "ws1", "gateway_cost": 5, "gateway_dbus": 1, "gateway_endpoint_count": 1}]
+            return []
+        def fetchone(self):
+            return None
+        def close(self):
+            pass
+
+    conn = MagicMock(); conn.cursor.return_value = Cur()
+
+    @contextmanager
+    def _conn():
+        yield conn
+    with patch.object(w.DatabasePool, "get_connection", _conn), \
+         patch.object(w, "maybe_refresh_async", lambda *a, **k: None), \
+         patch.object(w, "get_current_workspace_id", lambda: "ws1"):
+        out = w.get_workspaces_page_data(allowed_workspace_ids=None, start_date="2026-11-01",
+                                         end_date="2026-11-14", grain="week")
+    assert out["window"]["days"] == 14
+    dated = [(s, p) for s, p in log if "BETWEEN %s AND %s" in s]
+    prior = [p for s, p in dated if "prev_gateway_cost" in s][0]
+    assert prior[:2] == (date(2026, 10, 18), date(2026, 10, 31))
+    assert any("date_trunc('week', usage_date)::date" in s for s, _ in dated if "AS day" in s)
+    assert not any("CURRENT_DATE" in s for s, _ in log)
+
+
+def test_product_trend_groups_tail_as_other_and_scopes():
+    from unittest.mock import patch
+    from backend.services import workspace_service as w
+    rows = [{"day": "2026-11-02", "product": f"P{i}", "cost": 100 - i} for i in range(12)]
+    with patch("backend.database.execute_query", return_value=rows) as q:
+        out = w.get_workspace_product_trend(["ws1", "ws9"], allowed_workspace_ids=["ws1", "ws2"],
+                                            start_date="2026-11-01", end_date="2026-11-30", grain="week")
+    sql, params = q.call_args.args
+    assert "date_trunc('week', usage_date)::date" in sql and params[2] == ["ws1"]
+    assert out["products"][:2] == ["P0", "P1"] and out["products"][-1] == "OTHER" and len(out["products"]) == 11
+    other = [r for r in out["rows"] if r["product"] == "OTHER"][0]
+    assert other["cost"] == (100 - 10) + (100 - 11)
+    assert out["total_cost"] == sum(100 - i for i in range(12))
+    with patch("backend.database.execute_query") as q2:
+        empty = w.get_workspace_product_trend(["ws9"], allowed_workspace_ids=["ws1"])
+    q2.assert_not_called() and None
+    assert empty["rows"] == []
+    with patch("backend.database.execute_query", return_value=[]) as q3:
+        w.get_workspace_product_trend([], allowed_workspace_ids=None)
+    assert "workspace_id = ANY" not in q3.call_args.args[0]       # all workspaces by default
