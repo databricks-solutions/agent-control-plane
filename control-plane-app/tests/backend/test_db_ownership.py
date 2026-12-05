@@ -99,3 +99,20 @@ def test_no_handover_when_membership_does_not_inherit():
     rep = o.ensure_shared_owner(FakeConn(cur), grant_members=False)
     assert rep["handed_over"] == 0 and "inherit" in rep["skipped"]
     assert not any("ALTER" in q for q, _ in cur.log)
+
+
+def test_pg16_grants_membership_with_inherit_even_if_already_member():
+    cur = FakeCursor([
+        ("SELECT c.relname, c.relkind", []),
+        ("FROM pg_roles WHERE rolname", [(1,)]),
+        ("current_schema()", [("public",)]),
+        ("SHOW server_version_num", [("160004",)]),
+        ("SHOW server_version", [("16.4",)]),
+        ("SELECT DISTINCT pg_get_userbyid", [("app-sp",)]),
+        ("SELECT current_user", [("me@x.com",)]),
+        ("pg_has_role(%s", [(False,)]),              # member, but rights not inherited
+        ("pg_has_role(current_user", [(True,)]),
+    ])
+    rep = o.ensure_shared_owner(FakeConn(cur), grant_members=True)
+    grants = [q for q, _ in cur.log if "GRANT" in q and "INHERIT TRUE" in q]
+    assert len(grants) == 2 and rep["pg_version"] == "16.4"

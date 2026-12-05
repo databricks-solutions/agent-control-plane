@@ -342,11 +342,17 @@ def ensure_shared_owner(conn, grant_members: bool = False) -> Dict[str, Any]:
             )
             owners = {r[0] for r in cur.fetchall()} | {_one(cur, "SELECT current_user")}
             owners.discard(SHARED_OWNER)
+            # Postgres 16+: each membership has its own INHERIT option, defaulting to the
+            # member role's attribute (Databricks roles can be NOINHERIT). Grant it explicitly;
+            # re-granting also upgrades an existing membership.
+            pg16 = int(_one(cur, "SHOW server_version_num") or 0) >= 160000
+            report["pg_version"] = _one(cur, "SHOW server_version")
+            grant = "GRANT {} TO {} WITH INHERIT TRUE" if pg16 else "GRANT {} TO {}"
             for role in sorted(owners):
-                if _one(cur, "SELECT pg_has_role(%s, %s, 'MEMBER')", (role, SHARED_OWNER)):
+                if _one(cur, "SELECT pg_has_role(%s, %s, 'USAGE')", (role, SHARED_OWNER)):
                     continue
                 try:
-                    cur.execute(pg_sql.SQL("GRANT {} TO {}").format(pg_sql.Identifier(SHARED_OWNER), pg_sql.Identifier(role)))
+                    cur.execute(pg_sql.SQL(grant).format(pg_sql.Identifier(SHARED_OWNER), pg_sql.Identifier(role)))
                     conn.commit()
                     report["members_added"].append(role)
                 except Exception as exc:
@@ -364,6 +370,15 @@ def ensure_shared_owner(conn, grant_members: bool = False) -> Dict[str, Any]:
         # then is handing over safe: a NOINHERIT member would lose rights on its own tables.
         if not _one(cur, "SELECT pg_has_role(current_user, %s, 'USAGE')", (SHARED_OWNER,)):
             report["skipped"] = "this identity does not inherit the role's rights (yet)"
+            try:  # why: the role's own INHERIT flag and the membership's options
+                report["rolinherit"] = _one(cur, "SELECT rolinherit FROM pg_roles WHERE rolname = current_user")
+                cur.execute("""SELECT m.inherit_option, m.set_option FROM pg_auth_members m
+                               WHERE m.roleid = (SELECT oid FROM pg_roles WHERE rolname = %s)
+                                 AND m.member = (SELECT oid FROM pg_roles WHERE rolname = current_user)""",
+                            (SHARED_OWNER,))
+                report["membership"] = [list(r) for r in cur.fetchall()]
+            except Exception:
+                conn.rollback()
             return report
 
         cur.execute(
