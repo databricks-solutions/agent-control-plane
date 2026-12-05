@@ -279,6 +279,137 @@ rows = df.collect()
 
 # COMMAND ----------
 
+# MAGIC %md
+# MAGIC ## Shared table owner (acp_owner)
+# MAGIC The app's service principal and this job are different identities; without a shared
+# MAGIC owner each one's `CREATE INDEX` / `ALTER TABLE` on the other's tables fails with
+# MAGIC "must be owner" (SQLSTATE 42501) on every run. This job (run as the instance owner)
+# MAGIC creates the NOLOGIN role `acp_owner`, makes every table owner a member and hands over
+# MAGIC its own tables; the app hands over its own at startup. Copy of
+# MAGIC `control-plane-app/backend/services/db_ownership.py` — keep in sync. Fails open.
+
+# COMMAND ----------
+
+from psycopg2 import sql as pg_sql
+from typing import Any, Dict
+
+SHARED_OWNER = "acp_owner"
+
+# Tables, partitioned tables, views, materialized views, standalone sequences.
+# Indexes and OWNED BY sequences follow their table.
+_RELKINDS = {"r": "TABLE", "p": "TABLE", "v": "VIEW", "m": "MATERIALIZED VIEW", "S": "SEQUENCE"}
+
+
+def _one(cur, query, params=None):
+    cur.execute(query, params)
+    row = cur.fetchone()
+    return row[0] if row else None
+
+
+def ensure_shared_owner(conn, grant_members: bool = False) -> Dict[str, Any]:
+    """Make ``acp_owner`` own this identity's tables in the current schema.
+
+    ``conn`` is a psycopg2 connection; each step commits or rolls back on its own.
+    Returns a small report (also logged).
+    """
+    report: Dict[str, Any] = {"role": SHARED_OWNER, "created": False, "members_added": [],
+                              "handed_over": 0, "skipped": None}
+    cur = conn.cursor()
+    try:
+        exists = _one(cur, "SELECT 1 FROM pg_roles WHERE rolname = %s", (SHARED_OWNER,))
+        if not exists and grant_members:
+            try:
+                cur.execute(pg_sql.SQL("CREATE ROLE {} NOLOGIN").format(pg_sql.Identifier(SHARED_OWNER)))
+                conn.commit()
+                exists = True
+                report["created"] = True
+            except Exception as exc:
+                conn.rollback()
+                report["skipped"] = f"cannot create role: {exc}".strip()
+                return report
+        if not exists:
+            report["skipped"] = "role does not exist yet (the sync job creates it)"
+            return report
+
+        schema = _one(cur, "SELECT current_schema()")
+        if grant_members:
+            # Every identity that owns a table here, plus this one, joins the group.
+            cur.execute(
+                """SELECT DISTINCT pg_get_userbyid(c.relowner)
+                   FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                   WHERE n.nspname = %s AND c.relkind IN ('r', 'p', 'v', 'm', 'S')""",
+                (schema,),
+            )
+            owners = {r[0] for r in cur.fetchall()} | {_one(cur, "SELECT current_user")}
+            owners.discard(SHARED_OWNER)
+            for role in sorted(owners):
+                if _one(cur, "SELECT pg_has_role(%s, %s, 'MEMBER')", (role, SHARED_OWNER)):
+                    continue
+                try:
+                    cur.execute(pg_sql.SQL("GRANT {} TO {}").format(pg_sql.Identifier(SHARED_OWNER), pg_sql.Identifier(role)))
+                    conn.commit()
+                    report["members_added"].append(role)
+                except Exception as exc:
+                    conn.rollback()
+                    print(f"  ⚠️ shared owner: cannot add {role}: {exc}")
+            try:
+                cur.execute(pg_sql.SQL("GRANT USAGE, CREATE ON SCHEMA {} TO {}").format(
+                    pg_sql.Identifier(schema), pg_sql.Identifier(SHARED_OWNER)))
+                conn.commit()
+            except Exception as exc:
+                conn.rollback()
+                print(f"  ⚠️ shared owner: schema grant failed: {exc}")
+
+        # USAGE = this identity *inherits* the role's rights (not just member of it). Only
+        # then is handing over safe: a NOINHERIT member would lose rights on its own tables.
+        if not _one(cur, "SELECT pg_has_role(current_user, %s, 'USAGE')", (SHARED_OWNER,)):
+            report["skipped"] = "this identity does not inherit the role's rights (yet)"
+            return report
+
+        cur.execute(
+            """SELECT c.relname, c.relkind
+               FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+               LEFT JOIN pg_depend d ON d.objid = c.oid AND d.deptype IN ('a', 'i') AND c.relkind = 'S'
+               WHERE n.nspname = %s AND c.relowner = (SELECT oid FROM pg_roles WHERE rolname = current_user)
+                 AND c.relkind IN ('r', 'p', 'v', 'm', 'S') AND d.objid IS NULL
+               ORDER BY c.relname""",
+            (schema,),
+        )
+        for relname, relkind in cur.fetchall():
+            kind = _RELKINDS[relkind]
+            try:
+                cur.execute(pg_sql.SQL("ALTER {} {}.{} OWNER TO {}").format(
+                    pg_sql.SQL(kind), pg_sql.Identifier(schema), pg_sql.Identifier(relname), pg_sql.Identifier(SHARED_OWNER)))
+                conn.commit()
+                report["handed_over"] += 1
+            except Exception as exc:
+                conn.rollback()
+                print(f"  ⚠️ shared owner: cannot hand over {relname}: {exc}")
+        return report
+    finally:
+        cur.close()
+        print(f"Lakebase shared owner: {report}")
+
+
+_SHARED_OWNER_REPORTS: Dict[str, Any] = {}
+
+
+def _shared_owner_pass(label: str) -> None:
+    try:
+        _c = get_lakebase_connection()
+        try:
+            _SHARED_OWNER_REPORTS[label] = ensure_shared_owner(_c, grant_members=True)
+        finally:
+            _c.close()
+    except Exception as exc:
+        _SHARED_OWNER_REPORTS[label] = {"skipped": str(exc)[:300]}
+        print(f"  ⚠️ shared owner ({label}) skipped: {exc}")
+
+
+_shared_owner_pass("start")
+
+# COMMAND ----------
+
 # Connect to Lakebase and sync
 conn = get_lakebase_connection()
 
@@ -3606,5 +3737,9 @@ result = {
     "billing_external_model_spend_rows": bext_count,
     "synced_at": datetime.now(timezone.utc).isoformat(),
 }
+# Tables created during this run are handed over too.
+_shared_owner_pass("end")
+result["shared_owner"] = _SHARED_OWNER_REPORTS
+
 print(json.dumps(result, indent=2))
 dbutils.notebook.exit(json.dumps(result))
