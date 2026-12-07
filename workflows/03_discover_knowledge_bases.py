@@ -782,23 +782,72 @@ def _f(v) -> float:
 
 # Vector Search data-plane usage per (day, workspace, index, action). System audit is
 # account-wide but carries workspace_id, so the app can scope it per caller.
-# The four Vector Search audit roll-ups below (usage, errors, caller classes, top callers)
-# each scanned system.access.audit for the same 30 days (~4.4 min together). Copy that
-# slice once (service vectorSearch: ~1.8M rows) and point all four at the copy; it is
-# dropped at the end. If the copy fails they read system.access.audit as before.
-import time as _time
-_t_copy = _time.time()
-VS_AUDIT_COPY = f"{CATALOG}.{SCHEMA}._vs_audit_recent"
-try:
-    spark.sql(f"""CREATE OR REPLACE TABLE {VS_AUDIT_COPY} AS
-                  SELECT * FROM system.access.audit
-                  WHERE service_name = 'vectorSearch'
-                    AND event_date >= current_date() - INTERVAL {USAGE_DAYS} DAYS""")
-    VS_AUDIT_SRC = VS_AUDIT_COPY
-    print(f"▸ Local copy of vectorSearch audit ({USAGE_DAYS}d) in {_time.time() - _t_copy:.1f}s")
-except Exception as exc:
-    VS_AUDIT_SRC = "system.access.audit"
-    print(f"  ⚠️  vectorSearch audit copy failed, reading the source: {str(exc)[:200]}")
+# ── Incremental local caches of the system tables these sources scan ─────────────
+# The four Vector Search audit roll-ups below each re-read 30 days of system.access.audit
+# (~4.4 min together). A cache keeps
+# only the rows and columns the queries read (same names and nesting, so the queries are
+# unchanged apart from the table name). Normal runs replace only the last
+# CACHE_LOOKBACK_DAYS (late-arriving rows included); a full reload runs when the cache is
+# missing, its window changed, or weekly. The window and last full load are table
+# properties on the cache itself (tasks run in parallel; no shared state table). Any
+# failure returns the source table, so the queries read it exactly as before.
+# Copy of the helper in 01_discover_agents.py — keep in sync.
+CACHE_LOOKBACK_DAYS = 3
+CACHE_FULL_EVERY_DAYS = 7
+CACHE_SECONDS: Dict[str, float] = {}
+
+
+def _cached_source(name: str, select_sql: str, window_days: int, source: str) -> str:
+    """Refresh `_cache_<name>` from `select_sql` (with a `{lo}` DATE placeholder and an
+    `event_date` column) and return its name, or `source` on any failure."""
+    import time as _t
+    tbl = f"{CATALOG}.{SCHEMA}._cache_{name}"
+    t0 = _t.time()
+    try:
+        full = True
+        if spark.catalog.tableExists(tbl):
+            props = {r["key"]: r["value"] for r in spark.sql(f"SHOW TBLPROPERTIES {tbl}").collect()}
+            last = props.get("acp.last_full", "")
+            fresh = False
+            if last:
+                try:
+                    fresh = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).days < CACHE_FULL_EVERY_DAYS
+                except ValueError:
+                    fresh = False
+            full = not (props.get("acp.window_days") == str(window_days) and fresh)
+        if full:
+            spark.sql(f"CREATE OR REPLACE TABLE {tbl} AS "
+                      + select_sql.format(lo=f"current_date() - INTERVAL {window_days} DAYS"))
+            spark.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('acp.window_days' = '{window_days}', "
+                      f"'acp.last_full' = '{datetime.now(timezone.utc).isoformat()}')")
+            mode = "full"
+        else:
+            cutoff = spark.sql(f"SELECT CAST(current_date() - INTERVAL {CACHE_LOOKBACK_DAYS} DAYS AS STRING)").collect()[0][0]
+            (spark.sql(select_sql.format(lo=f"DATE'{cutoff}'")).write.mode("overwrite")
+                .option("replaceWhere", f"event_date >= '{cutoff}'").option("mergeSchema", "true")
+                .saveAsTable(tbl))
+            spark.sql(f"DELETE FROM {tbl} WHERE event_date < current_date() - INTERVAL {window_days} DAYS")
+            mode = f"incremental from {cutoff}"
+        CACHE_SECONDS[name] = round(_t.time() - t0, 1)
+        print(f"  ▸ cache {name}: {mode} in {CACHE_SECONDS[name]}s")
+        return tbl
+    except Exception as exc:
+        CACHE_SECONDS[name] = round(_t.time() - t0, 1)
+        print(f"  ⚠️ cache {name} unavailable, reading {source}: {str(exc)[:200]}")
+        return source
+
+
+
+_VS_AUDIT_SQL = f"""
+    SELECT event_date, event_time, service_name, action_name, workspace_id,
+           named_struct('email', user_identity.email) AS user_identity,
+           named_struct('acting_resource_type', identity_metadata.acting_resource_type) AS identity_metadata,
+           map_filter(request_params, (k, v) -> k = 'name') AS request_params,
+           named_struct('status_code', response.status_code) AS response
+    FROM system.access.audit
+    WHERE service_name = 'vectorSearch' AND action_name IN {_VS_DATA_PLANE_ACTIONS}
+      AND event_date >= {{lo}}"""
+VS_AUDIT_SRC = _cached_source("vs_audit", _VS_AUDIT_SQL, USAGE_DAYS, "system.access.audit")
 
 print(f"▸ Querying system.access.audit vectorSearch usage (last {USAGE_DAYS}d) ...")
 vs_usage_raw = _spark_rows(f"""
@@ -1226,6 +1275,7 @@ result = {
     "lakebase_instances": len(lb_instances),
     "kb_billing_rows": len(all_billing_rows),
     "kb_billing_mode": KB_MODE_WRITTEN,
+    "cache_seconds": CACHE_SECONDS,
     "kb_billing_cutoff": KB_CUTOFF,
     "vs_index_usage_rows": _n_vs_usage,
     "vs_index_caller_rows": _n_vs_callers,
@@ -1242,9 +1292,4 @@ result = {
     "discovered_at": now.isoformat(),
 }
 print(json.dumps(result, indent=2))
-if VS_AUDIT_SRC == VS_AUDIT_COPY:
-    try:
-        spark.sql(f"DROP TABLE IF EXISTS {VS_AUDIT_COPY}")
-    except Exception as exc:
-        print(f"  (could not drop {VS_AUDIT_COPY}: {exc})")
 dbutils.notebook.exit(json.dumps(result))
