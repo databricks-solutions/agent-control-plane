@@ -432,7 +432,7 @@ def _execute_sql(sql, strict: bool = False):
     status = resp.get("status", {}).get("state", "")
     sid = resp.get("statement_id", "")
     if status in ("PENDING", "RUNNING") and sid:
-        for _ in range(30):
+        for _ in range(60):  # up to ~50 s + 3 min
             time.sleep(3)
             try:
                 resp = w.api_client.do("GET", f"/api/2.0/sql/statements/{sid}")
@@ -1088,7 +1088,7 @@ _n_lb_health = _write_daily(lb_health_raw, LB_HEALTH_SCHEMA, LB_HEALTH_TABLE, la
 # Lakebase wait events. wait_event_counters rows are per-interval deltas
 # (previous_ts → ts), so SUM over the window is the true total. Top N per workspace.
 print(f"▸ Querying system.lakebase.wait_event_counters (last {WAIT_DAYS}d) ...")
-lb_wait_raw = _spark_rows(f"""
+lb_wait_raw = _warehouse_rows(f"""
     WITH {LB_PROJECT_WS_CTE},
     agg AS (
         SELECT COALESCE(NULLIF(CAST(w.workspace_id AS STRING), ''), pw.workspace_id, '') AS workspace_id,
@@ -1127,7 +1127,7 @@ _n_lb_wait = _write_snapshot(lb_wait_raw, LB_WAIT_SCHEMA, LB_WAIT_TABLE, lambda 
 LB_TOP_QUERIES_PER_WORKSPACE = 25
 LBS_WINDOW = _daily_window(LB_SESSION_TABLE, LB_HEALTH_DAYS)
 print(f"▸ Querying system.lakebase.database_counters + compute_counters ({LBS_WINDOW[0]}, last {LB_HEALTH_DAYS}d) ...")
-lb_session_raw = _spark_rows(f"""
+lb_session_raw = _warehouse_rows(f"""
     WITH {LB_PROJECT_WS_CTE},
     dbc AS (
         SELECT CAST(c.ts AS DATE) AS usage_date, c.project_id, COALESCE(c.branch_id, '') AS branch_id,
@@ -1177,7 +1177,7 @@ _n_lb_session = _write_daily(lb_session_raw, LB_SESSION_SCHEMA, LB_SESSION_TABLE
 # Postgres errors by SQLSTATE (ERROR / FATAL / PANIC). One sample message per group.
 LBE_WINDOW = _daily_window(LB_ERRORS_TABLE, WAIT_DAYS)
 print(f"▸ Querying system.lakebase.postgres_logs errors ({LBE_WINDOW[0]}, last {WAIT_DAYS}d) ...")
-lb_errors_raw = _spark_rows(f"""
+lb_errors_raw = _warehouse_rows(f"""
     WITH {LB_PROJECT_WS_CTE}
     SELECT CAST(CAST(l.ts AS DATE) AS STRING)                                         AS usage_date,
            COALESCE(NULLIF(CAST(l.workspace_id AS STRING), ''), pw.workspace_id, '')  AS workspace_id,
