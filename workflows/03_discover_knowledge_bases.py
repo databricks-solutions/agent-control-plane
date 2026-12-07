@@ -744,6 +744,21 @@ def _spark_rows(sql: str, label: str):
         return None
 
 
+def _warehouse_rows(sql: str, label: str):
+    """Run a heavy system-table scan with a small result on the SQL warehouse (Photon):
+    the same Lakebase health query took ~4 min in this notebook vs ~20 s there. Same
+    contract as _spark_rows (dict rows, [] for empty, None on failure); if the warehouse
+    call fails, the query runs on Spark as before."""
+    import time as _t
+    t0 = _t.time()
+    rows = _execute_sql(sql, strict=True)
+    if rows is None:
+        print(f"  ↺ {label}: warehouse query failed — running it on Spark")
+        return _spark_rows(sql, label)
+    print(f"  ⏱ {label}: {len(rows)} rows from the SQL warehouse in {_t.time() - t0:.1f}s")
+    return rows
+
+
 def _empty_or_keep(schema, table: str, failed: bool) -> None:
     """Failed query + previous snapshot → keep it (one transient error must not
     blank the page). Otherwise overwrite with an empty table (truthful, or first run)."""
@@ -1034,7 +1049,7 @@ LB_PROJECT_WS_CTE = """
 # then take avg/max of that per-sample total over the day.
 LBH_WINDOW = _daily_window(LB_HEALTH_TABLE, LB_HEALTH_DAYS)
 print(f"▸ Querying system.lakebase.database_gauges health ({LBH_WINDOW[0]}, last {LB_HEALTH_DAYS}d) ...")
-lb_health_raw = _spark_rows(f"""
+lb_health_raw = _warehouse_rows(f"""
     WITH {LB_PROJECT_WS_CTE},
     per_sample AS (
         SELECT CAST(g.ts AS DATE)                                                       AS usage_date,
