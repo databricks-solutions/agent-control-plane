@@ -778,10 +778,14 @@ def _daily_window(table: str, full_days: int):
     its window changed or its last full load is a week old; otherwise ('incremental',
     <start of the cutoff day>, cutoff) so only the last DAILY_LOOKBACK_DAYS are re-read."""
     full_lo = f"current_timestamp() - INTERVAL {full_days} DAYS"
+    import time as _t
+    t0 = _t.time()
     try:
         if not spark.catalog.tableExists(table):
             return "full", full_lo, None
+        t1 = _t.time()
         props = {r["key"]: r["value"] for r in spark.sql(f"SHOW TBLPROPERTIES {table}").collect()}
+        print(f"  ⏱ window check {table.split('.')[-1]}: exists {t1 - t0:.1f}s, properties {_t.time() - t1:.1f}s")
         last = props.get("acp.last_full", "")
         age_days = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).days if last else 999
         if props.get("acp.window_days") != str(full_days) or age_days >= DAILY_FULL_EVERY_DAYS:
@@ -811,11 +815,16 @@ def _write_daily(rows, schema, table: str, to_row, window, full_days: int) -> in
         _KEPT_PREVIOUS.append(table.split(".")[-1])
         print(f"  ↺ query failed — keeping previous rows of {table}")
         return 0
+    import time as _t
+    t0 = _t.time()
     data = [to_row(r) for r in rows]
-    (spark.createDataFrame(data, schema).write.mode("overwrite")
-        .option("replaceWhere", f"usage_date >= '{cutoff}'").saveAsTable(table))
+    df = spark.createDataFrame(data, schema)
+    t1 = _t.time()
+    df.write.mode("overwrite").option("replaceWhere", f"usage_date >= '{cutoff}'").saveAsTable(table)
+    t2 = _t.time()
     spark.sql(f"DELETE FROM {table} WHERE usage_date < CAST(current_date() - INTERVAL {full_days} DAYS AS STRING)")
-    print(f"✅ Replaced {len(data)} rows from {cutoff} in {table} (incremental)")
+    print(f"✅ Replaced {len(data)} rows from {cutoff} in {table} (incremental) — "
+          f"dataframe {t1 - t0:.1f}s, write {t2 - t1:.1f}s, trim {_t.time() - t2:.1f}s")
     return len(data)
 
 
