@@ -1612,32 +1612,61 @@ now = datetime.now(timezone.utc)
 print(f"Starting agent discovery at {now.isoformat()}")
 print("=" * 60)
 
-# Run all discovery sources
-all_agents = []
-all_agents.extend(discover_serving_endpoints())
-all_agents.extend(discover_apps())
-# Cross-workspace apps via account-wide audit logs (replaces the per-workspace SP
-# fan-out, which yields ~0 coverage unless the SP is propagated to every workspace).
+# Run all discovery sources. They are independent (each returns its own rows), so they
+# run on a thread pool and the results are combined in the original order (dedup below
+# may break ties by order). Each source is timed (STEP_SECONDS, also in the exit JSON).
+# Cross-workspace apps come from account-wide audit logs (replaces the per-workspace SP
+# fan-out, which yields ~0 coverage unless the SP is propagated to every workspace);
 # discover_apps_cross_workspace() is kept defined for optional propagated-SP use.
-all_agents.extend(discover_apps_from_audit_logs())
-all_agents.extend(discover_genie_spaces())
-all_agents.extend(discover_from_system_tables())
-all_agents.extend(discover_genie_from_audit_logs())
+import time as _time
+from concurrent.futures import ThreadPoolExecutor
+
+STEP_SECONDS: Dict[str, float] = {}
+_get_workspace_id()  # warm the cache on the main thread: the notebook context isn't readable from workers
+
+
+def _timed(label, fn):
+    def run():
+        t0 = _time.time()
+        try:
+            return fn()
+        finally:
+            STEP_SECONDS[label] = round(_time.time() - t0, 1)
+    return run
+
+
+_SOURCES = [
+    ("serving_endpoints", discover_serving_endpoints),
+    ("apps", discover_apps),
+    ("apps_audit", discover_apps_from_audit_logs),
+    ("genie_api", discover_genie_spaces),
+    ("system_tables", discover_from_system_tables),
+    ("genie_audit", discover_genie_from_audit_logs),
+]
+_t_sources = _time.time()
+with ThreadPoolExecutor(max_workers=len(_SOURCES)) as _pool:
+    _futures = [_pool.submit(_timed(name, fn)) for name, fn in _SOURCES]
+    _source_rows = [f.result() for f in _futures]
+all_agents = []
+for rows in _source_rows:
+    all_agents.extend(rows)
+print(f"Sources in {_time.time() - _t_sources:.1f}s (parallel): {STEP_SECONDS}")
 
 print("=" * 60)
 print(f"Total discovered: {len(all_agents)} agents")
 
 # Stage 2: refine empty-task CUSTOM_MODEL `unknown` rows from runtime behavior.
-enrich_unknown_with_behavior(all_agents)
+_timed("stage2_behavior", lambda: enrich_unknown_with_behavior(all_agents))()
 
 # Apps: finalize endpoint-frontend links + app-SP behavioral (after serving
 # classification so the genai_agent set is complete).
-resolve_apps(all_agents)
+_timed("resolve_apps", lambda: resolve_apps(all_agents))()
 
 # Stage 3: upgrade dormant `unknown` serving rows from the unified model_classification
 # side-channel (artifact → name regex → LLM → compute_type). Fail-open, no-op until
 # 12_classify_models has populated it.
-apply_model_classification(all_agents)
+_timed("stage3_classification", lambda: apply_model_classification(all_agents))()
+print(f"Step seconds: {STEP_SECONDS}")
 
 # Pre-filter classification distribution (the Stage-1 flip diff vs the old taxonomy)
 from collections import Counter as _Counter

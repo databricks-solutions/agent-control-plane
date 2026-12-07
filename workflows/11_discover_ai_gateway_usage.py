@@ -827,25 +827,65 @@ _RATE_CTE = f"""
     )"""
 
 
-def _spark_snapshot(sql: str, table: str, empty_schema: str, label: str) -> int:
+STEP_SECONDS: Dict[str, float] = {}
+
+
+def _spark_snapshot(sql: str, table: str, empty_schema: str, label: str, _log: list = None) -> int:
     """Run sql → overwrite `table`. On failure keep the previous snapshot (or, on a first
-    run, create an empty table from `empty_schema` so sync/smoke find it)."""
-    print(f"▸ {label} …")
+    run, create an empty table from `empty_schema` so sync/smoke find it). Timed; log
+    lines go to `_log` when given (parallel runs print them afterwards, in order)."""
+    import time as _time
+    out = _log if _log is not None else []
+    t0 = _time.time()
+    out.append(f"▸ {label} …")
     try:
         df = spark.sql(sql).withColumn("discovered_at", F.lit(now))
         df.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(table)
         n = spark.table(table).count()
-        print(f"  ✅ {n} rows → {table}")
+        out.append(f"  ✅ {n} rows → {table}  ({_time.time() - t0:.1f}s)")
         return n
     except Exception as exc:
-        print(f"  ⚠️  {label} unavailable: {str(exc)[:300]}")
+        out.append(f"  ⚠️  {label} unavailable: {str(exc)[:300]}")
         if spark.catalog.tableExists(table):
             _KEPT_PREVIOUS.append(table.split(".")[-1])
-            print(f"  ↺ keeping previous snapshot of {table}")
+            out.append(f"  ↺ keeping previous snapshot of {table}")
         else:
             spark.createDataFrame([], f"{empty_schema}, discovered_at TIMESTAMP") \
                 .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(table)
         return 0
+    finally:
+        STEP_SECONDS[label] = round(_time.time() - t0, 1)
+        if _log is None:
+            print("\n".join(out))
+
+
+# The roll-ups below are independent (none reads another's table), so they are queued
+# and run together on a small thread pool before parity_counts; each result is then
+# assigned to its n_* variable. Same SQL, same tables, same counts as running in order.
+SNAPSHOT_WORKERS = 6
+_SNAPSHOT_QUEUE: List[tuple] = []
+
+
+def _queue_snapshot(var: str, sql: str, table: str, empty_schema: str, label: str) -> None:
+    _SNAPSHOT_QUEUE.append((var, sql, table, empty_schema, label))
+
+
+def _run_snapshot_queue() -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    import time as _time
+    t0 = _time.time()
+
+    def _one(job):
+        var, sql, table, schema, label = job
+        log: list = []
+        return var, _spark_snapshot(sql, table, schema, label, _log=log), log
+
+    with ThreadPoolExecutor(max_workers=SNAPSHOT_WORKERS) as pool:
+        results = list(pool.map(_one, _SNAPSHOT_QUEUE))
+    for var, n, log in results:
+        globals()[var] = n
+        print("\n".join(log))
+    print(f"▸ {len(results)} roll-ups in {_time.time() - t0:.1f}s on {SNAPSHOT_WORKERS} threads")
 
 
 T = lambda name: f"{CATALOG}.{SCHEMA}.{name}"  # noqa: E731
@@ -887,7 +927,7 @@ _fact_with = f"WITH {_RATE_CTE}" if BILLING_READABLE else ""
 _fact_spend = ("COALESCE(SUM((COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) * r.usd_per_token), 0)"
                if BILLING_READABLE else "CAST(0 AS DOUBLE)")
 _fact_join = "LEFT JOIN rate r ON u.endpoint_id = r.endpoint_id" if BILLING_READABLE else ""
-n_fact = _spark_snapshot(f"""
+_queue_snapshot("n_fact", f"""
     {_fact_with}
     SELECT CAST(CAST(event_time AS DATE) AS STRING)               AS usage_date,
            COALESCE(CAST(workspace_id AS STRING), '')            AS workspace_id,
@@ -918,7 +958,7 @@ n_fact = _spark_snapshot(f"""
     "Usage daily fact (filterable)")
 
 # 2. Service tags (for the service-tag filter + tag spend).
-n_tags = _spark_snapshot(f"""
+_queue_snapshot("n_tags", f"""
     SELECT DISTINCT service_name, k AS tag_key, v AS tag_value
     FROM {UAG_SRC} LATERAL VIEW explode(service_tags) t AS k, v
     WHERE event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
@@ -926,7 +966,7 @@ n_tags = _spark_snapshot(f"""
 """, T("uag_service_tags"), "service_name STRING, tag_key STRING, tag_value STRING", "Service tags")
 
 # 3. Daily activity (non-additive distinct counts the fact can't provide).
-n_activity = _spark_snapshot(f"""
+_queue_snapshot("n_activity", f"""
     SELECT CAST(CAST(event_time AS DATE) AS STRING)                                         AS usage_date,
            COUNT(DISTINCT requester)                                                       AS active_users,
            SUM(CASE WHEN service_type = 'MCP_SERVICE' THEN 1 ELSE 0 END)                   AS mcp_requests,
@@ -941,7 +981,7 @@ n_activity = _spark_snapshot(f"""
     "Daily activity")
 
 # 4. Coding-agent sessions per day × harness × surface (session_metadata).
-n_coding_daily = _spark_snapshot(f"""
+_queue_snapshot("n_coding_daily", f"""
     WITH {_RATE_CTE}
     SELECT CAST(CAST(u.event_time AS DATE) AS STRING)                    AS usage_date,
            COALESCE(u.session_metadata.coding_agent, 'unknown')         AS coding_agent,
@@ -965,7 +1005,7 @@ n_coding_daily = _spark_snapshot(f"""
     "Coding sessions daily")
 
 # 5. Top sessions by estimated spend (session drilldown).
-n_coding_top = _spark_snapshot(f"""
+_queue_snapshot("n_coding_top", f"""
     WITH {_RATE_CTE},
     s AS (
         SELECT u.session_metadata.client_session_id                            AS session_id,
@@ -1013,7 +1053,7 @@ _SVC_COST_CTE = f"""
         FROM ep_svc e LEFT JOIN rate r ON r.endpoint_id = e.endpoint_id
         GROUP BY 1
     )"""
-n_unit = _spark_snapshot(f"""
+_queue_snapshot("n_unit", f"""
     WITH {_SVC_COST_CTE}
     SELECT service_name, service_type, ROUND(cost_usd, 4) AS cost_usd, requests, input_tokens, output_tokens,
            ROUND(cost_usd * 1e6 / NULLIF(input_tokens + output_tokens, 0), 4) AS usd_per_1m_tokens,
@@ -1025,7 +1065,7 @@ n_unit = _spark_snapshot(f"""
     "Service unit cost")
 
 # 7. Spend by service tag (attributed cost of each service, rolled up by its tags).
-n_tag_cost = _spark_snapshot(f"""
+_queue_snapshot("n_tag_cost", f"""
     WITH {_SVC_COST_CTE},
     tags AS (
         SELECT DISTINCT service_name, k AS tag_key, v AS tag_value
@@ -1044,7 +1084,7 @@ n_tag_cost = _spark_snapshot(f"""
 # 8. Performance per model (7d): latency, streaming TTFB, output tokens/sec, cache, errors.
 # Throughput only on streaming responses — non-streaming latency ≈ TTFB and yields
 # meaningless tokens/sec.
-n_perf = _spark_snapshot(f"""
+_queue_snapshot("n_perf", f"""
     SELECT destination_model,
            COUNT(*)                                                                    AS requests,
            SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END)                         AS error_count,
@@ -1079,7 +1119,7 @@ _SKILL_SRC = f"""
     WHERE event_date >= current_date() - INTERVAL {DETAIL_DAYS} DAYS
       AND service_name = 'aiGatewaySkills'
       AND request_params['fully_qualified_name'] IS NOT NULL"""
-n_skills = _spark_snapshot(f"""
+_queue_snapshot("n_skills", f"""
     SELECT request_params['fully_qualified_name']                                       AS skill_name,
            SUM(CASE WHEN action_name = 'skillLoad' THEN 1 ELSE 0 END)                   AS loads,
            SUM(CASE WHEN action_name = 'skillFetchBundleFiles' THEN 1 ELSE 0 END)       AS bundle_fetches,
@@ -1089,7 +1129,7 @@ n_skills = _spark_snapshot(f"""
     GROUP BY 1
 """, T("uag_skill_usage"),
     "skill_name STRING, loads BIGINT, bundle_fetches BIGINT, users BIGINT, last_used STRING", "Skill usage")
-n_skill_users = _spark_snapshot(f"""
+_queue_snapshot("n_skill_users", f"""
     SELECT request_params['fully_qualified_name'] AS skill_name,
            COALESCE(user_identity.email, 'unknown') AS user_name,
            SUM(CASE WHEN action_name = 'skillLoad' THEN 1 ELSE 0 END) AS loads,
@@ -1100,7 +1140,7 @@ n_skill_users = _spark_snapshot(f"""
 
 # 10. Token efficiency per model × coding agent (non-MCP, 30d): reasoning vs output, cache
 # read / write volume, unique users. coding_agent is '' for non-coding-agent traffic.
-n_token_eff = _spark_snapshot(f"""
+_queue_snapshot("n_token_eff", f"""
     SELECT COALESCE(destination_model, '')                                      AS model,
            COALESCE(session_metadata.coding_agent, '')                          AS coding_agent,
            COUNT(*)                                                             AS requests,
@@ -1120,7 +1160,7 @@ n_token_eff = _spark_snapshot(f"""
 # 11. Request-tag coverage per service (30d). request_tags is not yet used elsewhere in this
 # repo; if the column is absent on this metastore the query fails and _spark_snapshot keeps
 # the previous snapshot (or writes an empty table on a first run) without failing the task.
-n_tag_cov = _spark_snapshot(f"""
+_queue_snapshot("n_tag_cov", f"""
     SELECT COALESCE(service_name, '')                                           AS service_name,
            COALESCE(service_type, '')                                           AS service_type,
            COUNT(*)                                                             AS requests,
@@ -1133,7 +1173,7 @@ n_tag_cov = _spark_snapshot(f"""
     "Request-tag coverage")
 
 # 12. Top 10 request-tag keys across all services (30d) — which tags callers actually send.
-n_tag_keys = _spark_snapshot(f"""
+_queue_snapshot("n_tag_keys", f"""
     SELECT k                                                                    AS tag_key,
            COUNT(*)                                                             AS requests,
            COUNT(DISTINCT r.service_name)                                       AS services
@@ -1152,7 +1192,7 @@ n_tag_keys = _spark_snapshot(f"""
 # MCP methods and routing outcomes; per-tool MCP activity; guardrail coverage. Same
 # DETAIL_DAYS window as the usage fact, so the Explorer's date / workspace / service-tag
 # filters apply to them too.
-n_dims = _spark_snapshot(f"""
+_queue_snapshot("n_dims", f"""
     WITH u AS (
         SELECT CAST(CAST(event_time AS DATE) AS STRING)    AS usage_date,
                COALESCE(CAST(workspace_id AS STRING), '') AS workspace_id,
@@ -1178,7 +1218,7 @@ n_dims = _spark_snapshot(f"""
     "usage_date STRING, workspace_id STRING, service_name STRING, dimension STRING, key STRING, request_count BIGINT",
     "Usage dims daily (status / MCP method / routing)")
 
-n_mcp_daily = _spark_snapshot(f"""
+_queue_snapshot("n_mcp_daily", f"""
     SELECT CAST(CAST(event_time AS DATE) AS STRING)              AS usage_date,
            COALESCE(CAST(workspace_id AS STRING), '')           AS workspace_id,
            service_name,
@@ -1195,7 +1235,7 @@ n_mcp_daily = _spark_snapshot(f"""
     "request_count BIGINT, error_count BIGINT, users BIGINT, latency_ms_sum BIGINT",
     "MCP tool usage daily")
 
-n_guard_daily = _spark_snapshot(f"""
+_queue_snapshot("n_guard_daily", f"""
     WITH g AS (
         SELECT request_id, collect_set(destination_model) AS judges
         FROM {_U} AND invocation_metadata.source = 'GUARDRAIL'
@@ -1266,7 +1306,7 @@ _SR_RATE_CTE = _model_rate_cte(SR_DAYS)
 # 13. Daily × workspace × agent × routed × router × model: requests, tokens, est. spend and
 #     the baseline spend (routed rows only; equals est. spend on unrouted rows; NULL when
 #     either rate is unknown, so unpriced tokens never count as savings).
-n_sr_daily = _spark_snapshot(f"""
+_queue_snapshot("n_sr_daily", f"""
     WITH {_SR_RATE_CTE}
     bl AS (SELECT * FROM VALUES {_sr_baselines} AS bl(coding_agent, baseline_model)),
     base AS (
@@ -1303,7 +1343,7 @@ n_sr_daily = _spark_snapshot(f"""
 # 14. Daily sessions / users, all vs routed (exact distinct counts). '*' rows roll up
 #     across workspaces and / or agents, so the unfiltered chart doesn't count a person
 #     once per workspace or agent.
-n_sr_activity = _spark_snapshot(f"""
+_queue_snapshot("n_sr_activity", f"""
     SELECT usage_date,
            CASE WHEN GROUPING(workspace_id) = 1 THEN '*' ELSE workspace_id END AS workspace_id,
            CASE WHEN GROUPING(coding_agent) = 1 THEN '*' ELSE coding_agent END AS coding_agent,
@@ -1338,7 +1378,7 @@ _sr_tot = " UNION ALL ".join(f"""
            COUNT(DISTINCT CASE WHEN routed THEN requester END)    AS routed_users
     FROM sr WHERE event_time >= current_timestamp() - INTERVAL {d} DAYS
     GROUP BY GROUPING SETS ((workspace_id, coding_agent), (workspace_id), (coding_agent), ())""" for d in SR_WINDOWS)
-n_sr_totals = _spark_snapshot(f"""
+_queue_snapshot("n_sr_totals", f"""
     WITH sr AS (
         SELECT event_time, requester, session_metadata.client_session_id AS sid,
                COALESCE(CAST(workspace_id AS STRING), '') AS workspace_id,
@@ -1380,7 +1420,7 @@ _USER_BASE = f"""
 
 # 16. One row per user × workspace, plus '*' (all workspaces) rows so active days stay
 #     exact distinct counts for the account-wide view.
-n_user_spend = _spark_snapshot(f"""
+_queue_snapshot("n_user_spend", f"""
     WITH {_USER_RATE_CTE}
     {_USER_BASE}
     SELECT requester,
@@ -1408,7 +1448,7 @@ n_user_spend = _spark_snapshot(f"""
     "User spend")
 
 # 17. Each user's model and service mix (drill-down, top model / service).
-n_user_mix = _spark_snapshot(f"""
+_queue_snapshot("n_user_mix", f"""
     WITH {_USER_RATE_CTE}
     {_USER_BASE}
     SELECT requester, workspace_id, destination_model, service_name, MAX(service_type) AS service_type,
@@ -1422,6 +1462,8 @@ n_user_mix = _spark_snapshot(f"""
     "requester STRING, workspace_id STRING, destination_model STRING, service_name STRING, service_type STRING, "
     "model_creator STRING, requests BIGINT, tokens BIGINT, est_spend_usd DOUBLE",
     "User model / service mix")
+
+_run_snapshot_queue()
 
 parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_activity": n_activity,
                  "coding_sessions_daily": n_coding_daily, "coding_sessions_top": n_coding_top,
@@ -1444,7 +1486,7 @@ if UAG_SRC == UAG_SNAPSHOT_TABLE:
 
 # COMMAND ----------
 
-result = {"status": "success", "billing_readable": BILLING_READABLE, "parity": parity_counts, "uag_service_rows": len(sv_rows_raw), "uag_endpoint_service_map_rows": len(map_rows_raw), "kept_previous": _KEPT_PREVIOUS, "uag_endpoint_rows": len(rows_raw), "uag_breakdown_rows": len(bd_rows),
+result = {"status": "success", "step_seconds": STEP_SECONDS, "billing_readable": BILLING_READABLE, "parity": parity_counts, "uag_service_rows": len(sv_rows_raw), "uag_endpoint_service_map_rows": len(map_rows_raw), "kept_previous": _KEPT_PREVIOUS, "uag_endpoint_rows": len(rows_raw), "uag_breakdown_rows": len(bd_rows),
           "uag_mcp_tool_rows": len(mcp_rows_raw), "uag_guardrail_rows": len(gr_rows_raw),
           "uag_timeseries_rows": len(ts_rows_raw), "uag_coding_agent_rows": len(ca_rows_raw),
           "uag_throttling_rows": len(th_rows_raw), "uag_fallback_rows": len(fb_rows_raw),

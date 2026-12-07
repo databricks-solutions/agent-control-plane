@@ -782,6 +782,24 @@ def _f(v) -> float:
 
 # Vector Search data-plane usage per (day, workspace, index, action). System audit is
 # account-wide but carries workspace_id, so the app can scope it per caller.
+# The four Vector Search audit roll-ups below (usage, errors, caller classes, top callers)
+# each scanned system.access.audit for the same 30 days (~4.4 min together). Copy that
+# slice once (service vectorSearch: ~1.8M rows) and point all four at the copy; it is
+# dropped at the end. If the copy fails they read system.access.audit as before.
+import time as _time
+_t_copy = _time.time()
+VS_AUDIT_COPY = f"{CATALOG}.{SCHEMA}._vs_audit_recent"
+try:
+    spark.sql(f"""CREATE OR REPLACE TABLE {VS_AUDIT_COPY} AS
+                  SELECT * FROM system.access.audit
+                  WHERE service_name = 'vectorSearch'
+                    AND event_date >= current_date() - INTERVAL {USAGE_DAYS} DAYS""")
+    VS_AUDIT_SRC = VS_AUDIT_COPY
+    print(f"▸ Local copy of vectorSearch audit ({USAGE_DAYS}d) in {_time.time() - _t_copy:.1f}s")
+except Exception as exc:
+    VS_AUDIT_SRC = "system.access.audit"
+    print(f"  ⚠️  vectorSearch audit copy failed, reading the source: {str(exc)[:200]}")
+
 print(f"▸ Querying system.access.audit vectorSearch usage (last {USAGE_DAYS}d) ...")
 vs_usage_raw = _spark_rows(f"""
     SELECT CAST(event_date AS STRING)                                  AS usage_date,
@@ -794,7 +812,7 @@ vs_usage_raw = _spark_rows(f"""
            SUM(CASE WHEN CAST(response.status_code AS INT) = 429
                     THEN 1 ELSE 0 END)                                 AS throttled_count,
            COUNT(DISTINCT user_identity.email)                         AS distinct_callers
-    FROM system.access.audit
+    FROM {VS_AUDIT_SRC}
     WHERE service_name = 'vectorSearch'
       AND action_name IN {_VS_DATA_PLANE_ACTIONS}
       AND event_date >= current_date() - INTERVAL {USAGE_DAYS} DAYS
@@ -818,7 +836,7 @@ vs_errors_raw = _spark_rows(f"""
            action_name                                 AS action,
            CAST(response.status_code AS INT)           AS status_code,
            COUNT(*)                                    AS error_count
-    FROM system.access.audit
+    FROM {VS_AUDIT_SRC}
     WHERE service_name = 'vectorSearch'
       AND action_name IN {_VS_DATA_PLANE_ACTIONS}
       AND event_date >= current_date() - INTERVAL {USAGE_DAYS} DAYS
@@ -849,7 +867,7 @@ vs_cc_raw = _spark_rows(f"""
            SUM(CASE WHEN CAST(response.status_code AS INT) >= 400 THEN 1 ELSE 0 END) AS error_count,
            SUM(CASE WHEN CAST(response.status_code AS INT) = 429 THEN 1 ELSE 0 END) AS throttled_count,
            COUNT(DISTINCT user_identity.email)         AS distinct_callers
-    FROM system.access.audit
+    FROM {VS_AUDIT_SRC}
     WHERE service_name = 'vectorSearch'
       AND action_name IN {_VS_DATA_PLANE_ACTIONS}
       AND event_date >= current_date() - INTERVAL {USAGE_DAYS} DAYS
@@ -874,7 +892,7 @@ vs_callers_raw = _spark_rows(f"""
                SUM(CASE WHEN CAST(response.status_code AS INT) >= 400
                         THEN 1 ELSE 0 END)                             AS error_count,
                CAST(MAX(event_time) AS STRING)                         AS last_seen
-        FROM system.access.audit
+        FROM {VS_AUDIT_SRC}
         WHERE service_name = 'vectorSearch'
           AND action_name IN {_VS_DATA_PLANE_ACTIONS}
           AND event_date >= current_date() - INTERVAL {USAGE_DAYS} DAYS
@@ -1224,4 +1242,9 @@ result = {
     "discovered_at": now.isoformat(),
 }
 print(json.dumps(result, indent=2))
+if VS_AUDIT_SRC == VS_AUDIT_COPY:
+    try:
+        spark.sql(f"DROP TABLE IF EXISTS {VS_AUDIT_COPY}")
+    except Exception as exc:
+        print(f"  (could not drop {VS_AUDIT_COPY}: {exc})")
 dbutils.notebook.exit(json.dumps(result))

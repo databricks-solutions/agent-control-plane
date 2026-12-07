@@ -740,7 +740,32 @@ else:
 _audit_svc_list = ", ".join(f"'{s}'" for s in AI_AUDIT_SERVICES)
 audit_summary_rows = []
 audit_recent_rows = []
-try:
+# The four AI-audit reads below each scan the same slice of system.access.audit (~72M rows
+# over 90 days). They are independent, so they run at the same time on a thread pool
+# (copying a slice that size each run would cost about as much as it saves). Each is timed;
+# failure handling is per output, as before: a failed summary / recent read leaves it
+# empty, a failed daily table keeps its previous snapshot.
+import time as _time
+from concurrent.futures import ThreadPoolExecutor
+AUDIT_STEP_SECONDS: Dict[str, float] = {}
+
+# Daily AI audit activity, so Observability › AI Audit can chart and filter by date:
+#  - per day × workspace × service (the stacked chart; workspace-filterable)
+#  - per day × service × action (the activity table; account-wide)
+# Distinct actors are per day (a person active on two days counts on both).
+AI_AUDIT_DAILY_SERVICE_TABLE = f"{CATALOG}.{SCHEMA}.ai_audit_daily_service"
+AI_AUDIT_DAILY_ACTION_TABLE = f"{CATALOG}.{SCHEMA}.ai_audit_daily_action"
+
+
+def _timed_audit(label, fn):
+    t0 = _time.time()
+    try:
+        return fn()
+    finally:
+        AUDIT_STEP_SECONDS[label] = round(_time.time() - t0, 1)
+
+
+def _audit_summary():
     # SUMMARY: per (service, action) over the window. audit is date-partitioned on
     # event_date, so filter on it (not event_time) for partition pruning.
     _sum = spark.sql(f"""
@@ -757,13 +782,14 @@ try:
         GROUP BY service_name, COALESCE(action_name, '')
         ORDER BY event_count DESC
     """).collect()
-    audit_summary_rows = [
+    return [
         (r["service_name"], r["action_name"], int(r["event_count"] or 0), int(r["actor_count"] or 0),
          int(r["error_count"] or 0), int(r["workspace_count"] or 0), r["last_seen"], NOW)
         for r in _sum
     ]
-    print(f"  ✅ audit summary: {len(audit_summary_rows)} (service,action) rows")
 
+
+def _audit_recent():
     # RECENT: capped feed of the most recent AI audit events for a live activity
     # view. LIMIT matches the backend read cap (no over-fetch). source_ip is
     # deliberately NOT selected — it's account-wide PII with no UI consumer.
@@ -779,32 +805,24 @@ try:
         ORDER BY event_time DESC
         LIMIT 500
     """).collect()
-    audit_recent_rows = [
+    return [
         (r["event_time"], r["service_name"], r["action_name"], r["actor"],
          int(r["status_code"]) if r["status_code"] is not None else None,
          r["workspace_id"], NOW)
         for r in _recent
     ]
-    print(f"  ✅ audit recent: {len(audit_recent_rows)} events")
-except Exception as exc:
-    if _classify_perm_error(str(exc)):
-        per_table_stats.append({"table": "system.access.audit", "shape": "ai_audit", "skipped": "no audit grants"})
-        print("  ℹ️  system.access.audit not readable at this scope — skipping AI audit trail")
-    else:
-        per_table_stats.append({"table": "system.access.audit", "shape": "ai_audit", "error": str(exc)[:200]})
-        print(f"  ⚠️  AI audit query failed: {exc}")
 
-spark.createDataFrame(audit_summary_rows, AI_AUDIT_SUMMARY_SCHEMA).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(AI_AUDIT_SUMMARY_TABLE)
 
-# Daily AI audit activity, so Observability › AI Audit can chart and filter by date:
-#  - per day × workspace × service (the stacked chart; workspace-filterable)
-#  - per day × service × action (the activity table; account-wide)
-# Distinct actors are per day (a person active on two days counts on both).
-AI_AUDIT_DAILY_SERVICE_TABLE = f"{CATALOG}.{SCHEMA}.ai_audit_daily_service"
-AI_AUDIT_DAILY_ACTION_TABLE = f"{CATALOG}.{SCHEMA}.ai_audit_daily_action"
-audit_daily_counts = {}
-for _tbl, _sql in (
-    (AI_AUDIT_DAILY_SERVICE_TABLE, f"""
+def _audit_daily(tbl, sql_text):
+    spark.sql(sql_text).withColumn("discovered_at", F.lit(NOW)) \
+        .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(tbl)
+    return spark.table(tbl).count()
+
+
+_audit_jobs = {
+    "summary": _audit_summary,
+    "recent": _audit_recent,
+    "daily_service": lambda: _audit_daily(AI_AUDIT_DAILY_SERVICE_TABLE, f"""
         SELECT CAST(event_date AS STRING) AS usage_date, COALESCE(CAST(workspace_id AS STRING), '') AS workspace_id,
                service_name, COUNT(*) AS events,
                SUM(CASE WHEN response.status_code >= 400 THEN 1 ELSE 0 END) AS errors,
@@ -812,7 +830,7 @@ for _tbl, _sql in (
         FROM system.access.audit
         WHERE event_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS AND service_name IN ({_audit_svc_list})
         GROUP BY 1, 2, 3"""),
-    (AI_AUDIT_DAILY_ACTION_TABLE, f"""
+    "daily_action": lambda: _audit_daily(AI_AUDIT_DAILY_ACTION_TABLE, f"""
         SELECT CAST(event_date AS STRING) AS usage_date, service_name, COALESCE(action_name, '') AS action_name,
                COUNT(*) AS events,
                SUM(CASE WHEN response.status_code >= 400 THEN 1 ELSE 0 END) AS errors,
@@ -821,17 +839,46 @@ for _tbl, _sql in (
         FROM system.access.audit
         WHERE event_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS AND service_name IN ({_audit_svc_list})
         GROUP BY 1, 2, 3"""),
-):
+}
+_t_audit = _time.time()
+with ThreadPoolExecutor(max_workers=len(_audit_jobs)) as _pool:
+    _audit_futures = {k: _pool.submit(_timed_audit, k, fn) for k, fn in _audit_jobs.items()}
+_audit_out, _audit_err = {}, {}
+for k, f in _audit_futures.items():
     try:
-        spark.sql(_sql).withColumn("discovered_at", F.lit(NOW)) \
-            .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(_tbl)
-        audit_daily_counts[_tbl.split(".")[-1]] = spark.table(_tbl).count()
-        print(f"✅ Wrote {audit_daily_counts[_tbl.split('.')[-1]]} rows to {_tbl}")
+        _audit_out[k] = f.result()
     except Exception as exc:
-        audit_daily_counts[_tbl.split(".")[-1]] = None
-        print(f"  ⚠️  {_tbl} unavailable (previous snapshot kept): {str(exc)[:200]}")
+        _audit_err[k] = exc
+
+audit_summary_rows = _audit_out.get("summary", [])
+audit_recent_rows = _audit_out.get("recent", [])
+if "summary" in _audit_out:
+    print(f"  ✅ audit summary: {len(audit_summary_rows)} (service,action) rows")
+if "recent" in _audit_out:
+    print(f"  ✅ audit recent: {len(audit_recent_rows)} events")
+_first_err = _audit_err.get("summary") or _audit_err.get("recent")
+if _first_err is not None:
+    if _classify_perm_error(str(_first_err)):
+        per_table_stats.append({"table": "system.access.audit", "shape": "ai_audit", "skipped": "no audit grants"})
+        print("  ℹ️  system.access.audit not readable at this scope — skipping AI audit trail")
+    else:
+        per_table_stats.append({"table": "system.access.audit", "shape": "ai_audit", "error": str(_first_err)[:200]})
+        print(f"  ⚠️  AI audit query failed: {_first_err}")
+
+spark.createDataFrame(audit_summary_rows, AI_AUDIT_SUMMARY_SCHEMA).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(AI_AUDIT_SUMMARY_TABLE)
+
+audit_daily_counts = {}
+for _key, _tbl in (("daily_service", AI_AUDIT_DAILY_SERVICE_TABLE), ("daily_action", AI_AUDIT_DAILY_ACTION_TABLE)):
+    _name = _tbl.split(".")[-1]
+    if _key in _audit_out:
+        audit_daily_counts[_name] = _audit_out[_key]
+        print(f"✅ Wrote {audit_daily_counts[_name]} rows to {_tbl}")
+    else:
+        audit_daily_counts[_name] = None
+        print(f"  ⚠️  {_tbl} unavailable (previous snapshot kept): {str(_audit_err.get(_key))[:200]}")
 spark.createDataFrame(audit_recent_rows, AI_AUDIT_RECENT_SCHEMA).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(AI_AUDIT_RECENT_TABLE)
 print(f"✅ Wrote {len(audit_summary_rows)} summary + {len(audit_recent_rows)} recent rows to AI audit tables")
+print(f"▸ AI audit reads in {_time.time() - _t_audit:.1f}s (parallel): {AUDIT_STEP_SECONDS}")
 
 # COMMAND ----------
 
