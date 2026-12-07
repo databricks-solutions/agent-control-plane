@@ -31,8 +31,9 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install databricks-sdk --upgrade --quiet
-# MAGIC dbutils.library.restartPython()
+# Dependencies come from the job's `default` environment (databricks.yml): databricks-sdk>=0.172,
+# httpx, psycopg2-binary, requests, mlflow. Installing them here again (%pip + restartPython)
+# cost ~1 min per task. For an interactive run, attach that environment or %pip install them.
 
 # COMMAND ----------
 
@@ -256,7 +257,17 @@ def _classify_perm_error(msg: str) -> bool:
     ))
 
 
-for cat, sch, tbl in otel_tables:
+# One Spark query per OTel table. They used to run one after another (~6.5 s each, 76
+# tables → ~8 min, most returning 0 new traces); they are independent, so run them on a
+# small thread pool (Spark accepts concurrent queries from threads) and merge the results
+# in the original table order — same rows, same output as the sequential loop.
+OTEL_WORKERS = 8
+
+
+def _process_otel_table(cat: str, sch: str, tbl: str):
+    """Rows for one OTel spans table: (trace rows, detail rows, stats, log line)."""
+    _traces: List[tuple] = []
+    _details: List[tuple] = []
     full = f"`{cat}`.`{sch}`.`{tbl}`"
     label = f"{cat}.{sch}.{tbl}"
     prefix = tbl[:-len("_otel_spans")] if tbl.endswith("_otel_spans") else tbl
@@ -309,11 +320,9 @@ for cat, sch, tbl in otel_tables:
         """).collect()
     except Exception as exc:
         if _classify_perm_error(str(exc)):
-            per_table_stats.append({"table": label, "shape": "otel_spans", "skipped": "no UC grants"})
+            return _traces, _details, {"table": label, "shape": "otel_spans", "skipped": "no UC grants"}, None
         else:
-            per_table_stats.append({"table": label, "shape": "otel_spans", "error": str(exc)[:200]})
-            print(f"  ⚠️  {label}: {str(exc)[:100]}")
-        continue
+            return _traces, _details, {"table": label, "shape": "otel_spans", "error": str(exc)[:200]}, f"  ⚠️  {label}: {str(exc)[:100]}"
 
     n = 0
     for row in traces_df:
@@ -343,7 +352,7 @@ for cat, sch, tbl in otel_tables:
         end_ms   = int(row["root_end_ns"]) // 1_000_000 if row["root_end_ns"] else 0
         duration_ms = max(0, end_ms - start_ms) if (start_ms and end_ms) else None
 
-        all_trace_rows.append((
+        _traces.append((
             request_id, "", "", row["root_name"] or "", state,
             str(start_ms) if start_ms else "", duration_ms,
             "", "", "", "",
@@ -363,14 +372,25 @@ for cat, sch, tbl in otel_tables:
                          "start_time_unix_nano": int(row["root_start_ns"]) if row["root_start_ns"] else 0,
                          "end_time_unix_nano": int(row["root_end_ns"]) if row["root_end_ns"] else 0,
                          "span_count": int(row["span_count"]), "state": state})
-        all_detail_rows.append((
+        _details.append((
             "", request_id, "", ti, td, request_raw, response_raw,
             len(ti) + len(td), "uc_otel", NOW,
         ))
         n += 1
 
-    print(f"  ✅ otel_spans  {label}: {n} trace(s)")
-    per_table_stats.append({"table": label, "shape": "otel_spans", "traces": n})
+    return _traces, _details, {"table": label, "shape": "otel_spans", "traces": n}, f"  ✅ otel_spans  {label}: {n} trace(s)"
+
+
+from concurrent.futures import ThreadPoolExecutor
+
+with ThreadPoolExecutor(max_workers=OTEL_WORKERS) as _pool:
+    _otel_results = list(_pool.map(lambda t: _process_otel_table(*t), otel_tables))
+for _traces, _details, _stat, _msg in _otel_results:
+    all_trace_rows.extend(_traces)
+    all_detail_rows.extend(_details)
+    per_table_stats.append(_stat)
+    if _msg:
+        print(_msg)
 
 # COMMAND ----------
 

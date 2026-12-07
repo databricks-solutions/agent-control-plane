@@ -298,10 +298,13 @@ resources:
         - environment_key: default
           spec:
             client: "1"
+            # Pinned minimums: unpinned, the image's databricks-sdk 0.20.0 satisfied the spec and
+            # every notebook re-installed the current SDK with %pip (~1 min per task).
             dependencies:
-              - databricks-sdk
+              - databricks-sdk>=0.172.0
+              - httpx>=0.29.0
               - psycopg2-binary
-              - requests
+              - requests>=2.32
               - mlflow
 
       email_notifications:

@@ -10,8 +10,9 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install httpx
-# MAGIC dbutils.library.restartPython()
+# Dependencies come from the job's `default` environment (databricks.yml): databricks-sdk>=0.172,
+# httpx, psycopg2-binary, requests, mlflow. Installing them here again (%pip + restartPython)
+# cost ~1 min per task. For an interactive run, attach that environment or %pip install them.
 
 # COMMAND ----------
 

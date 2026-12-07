@@ -16,8 +16,9 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install databricks-sdk --upgrade
-# MAGIC dbutils.library.restartPython()
+# Dependencies come from the job's `default` environment (databricks.yml): databricks-sdk>=0.172,
+# httpx, psycopg2-binary, requests, mlflow. Installing them here again (%pip + restartPython)
+# cost ~1 min per task. For an interactive run, attach that environment or %pip install them.
 
 # COMMAND ----------
 
@@ -301,6 +302,30 @@ def _empty_or_keep(schema, table: str) -> None:
 
 # COMMAND ----------
 
+# One local copy of the recent slice of system.ai_gateway.usage. The source is served
+# over Delta Sharing, and ~25 queries below each re-read it (~12 s per 30-day scan on a
+# warehouse vs ~2 s against a local copy; the copy itself takes ~17 s for ~17M rows).
+# Every query with a window <= UAG_SNAPSHOT_DAYS reads UAG_SRC; the 90-day ones (smart
+# routing, model rates) still read the source. If the copy fails, UAG_SRC is the source.
+UAG_SNAPSHOT_DAYS = max(30, RETENTION_DAYS)
+UAG_SNAPSHOT_TABLE = f"{CATALOG}.{SCHEMA}._uag_usage_recent"
+try:
+    spark.sql(f"""CREATE OR REPLACE TABLE {UAG_SNAPSHOT_TABLE} AS
+                  SELECT * FROM system.ai_gateway.usage
+                  WHERE event_time >= current_timestamp() - INTERVAL {UAG_SNAPSHOT_DAYS} DAYS""")
+    UAG_SRC = UAG_SNAPSHOT_TABLE
+    print(f"▸ Local copy of system.ai_gateway.usage ({UAG_SNAPSHOT_DAYS}d) → {UAG_SNAPSHOT_TABLE}")
+except Exception as exc:
+    UAG_SRC = "system.ai_gateway.usage"
+    print(f"  ⚠️  local copy failed, reading the source directly: {str(exc)[:200]}")
+
+
+def _uag_src(days: int) -> str:
+    """The table to read for a `days` window: the local copy when it covers it."""
+    return UAG_SRC if int(days) <= UAG_SNAPSHOT_DAYS else "system.ai_gateway.usage"
+
+# COMMAND ----------
+
 print(f"▸ Querying system.ai_gateway.usage (v2 UAG, {RETENTION_DAYS}d) …")
 try:
     rows_raw = _execute_sql(f"""
@@ -319,7 +344,7 @@ try:
             SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END)        AS error_count,
             COUNT(DISTINCT requester)                                  AS unique_users,
             CAST(MAX(event_time) AS STRING)                            AS max_event_time
-        FROM system.ai_gateway.usage
+        FROM {UAG_SRC}
         WHERE event_time >= current_timestamp() - INTERVAL {RETENTION_DAYS} DAYS
           AND endpoint_name IS NOT NULL
         GROUP BY endpoint_name
@@ -370,7 +395,7 @@ try:
                    CAST(status_code AS STRING) AS status_code, input_tokens, output_tokens,
                    COALESCE(token_details.cache_read_input_tokens, 0)
                  + COALESCE(token_details.cache_creation_input_tokens, 0) AS cached
-            FROM system.ai_gateway.usage
+            FROM {UAG_SRC}
             WHERE event_time >= current_timestamp() - INTERVAL {RETENTION_DAYS} DAYS
         )
         SELECT 'requester_type' AS dimension, COALESCE(requester_type, 'unknown') AS key,
@@ -438,7 +463,7 @@ try:
         -- Tokens N/A (explode fans out rows).
         SELECT 'route_action', COALESCE(a.action, 'unknown'),
                COUNT(*), 0, 0, 0
-        FROM system.ai_gateway.usage
+        FROM {UAG_SRC}
              LATERAL VIEW explode(routing_information.attempts) t AS a
         WHERE event_time >= current_timestamp() - INTERVAL {RETENTION_DAYS} DAYS
         GROUP BY a.action
@@ -467,7 +492,7 @@ try:
                COUNT(*)                                                 AS request_count,
                COALESCE(SUM(input_tokens), 0)                           AS input_tokens,
                COALESCE(SUM(output_tokens), 0)                          AS output_tokens
-        FROM system.ai_gateway.usage
+        FROM {UAG_SRC}
         WHERE event_time >= current_timestamp() - INTERVAL {RETENTION_DAYS} DAYS
           AND endpoint_name IS NOT NULL   -- match the summary/KPI population so the trend reconciles
         GROUP BY CAST(event_time AS DATE)
@@ -505,7 +530,7 @@ try:
                COUNT(DISTINCT CAST(event_time AS DATE))               AS active_days,
                COALESCE(SUM(total_tokens), 0)                         AS total_tokens,
                CAST(MAX(event_time) AS STRING)                        AS max_event_time
-        FROM system.ai_gateway.usage
+        FROM {UAG_SRC}
         WHERE event_time >= current_timestamp() - INTERVAL {RETENTION_DAYS} DAYS
         GROUP BY 1
         HAVING coding_agent IS NOT NULL
@@ -540,7 +565,7 @@ try:
             SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS error_count,
             COUNT(DISTINCT requester)                           AS unique_users,
             CAST(MAX(event_time) AS STRING)                     AS max_event_time
-        FROM system.ai_gateway.usage
+        FROM {UAG_SRC}
         WHERE event_time >= current_timestamp() - INTERVAL {RETENTION_DAYS} DAYS
           AND service_type = 'MCP_SERVICE'
           AND service_name IS NOT NULL
@@ -578,7 +603,7 @@ try:
         -- guarded requests (a request_id can span multiple primary invocation rows).
         WITH g AS (
             SELECT request_id, collect_set(destination_model) AS judges
-            FROM system.ai_gateway.usage
+            FROM {UAG_SRC}
             WHERE invocation_metadata.source = 'GUARDRAIL'
               AND event_time >= current_timestamp() - INTERVAL {RETENTION_DAYS} DAYS
             GROUP BY request_id
@@ -588,7 +613,7 @@ try:
                COUNT(DISTINCT p.requester)                       AS unique_users,
                concat_ws(', ', array_sort(array_distinct(flatten(collect_list(g.judges))))) AS judge_models,
                CAST(MAX(p.event_time) AS STRING)                 AS max_event_time
-        FROM system.ai_gateway.usage p
+        FROM {UAG_SRC} p
              JOIN g ON p.request_id = g.request_id
         WHERE p.invocation_metadata.source != 'GUARDRAIL'
           AND p.event_time >= current_timestamp() - INTERVAL {RETENTION_DAYS} DAYS
@@ -622,7 +647,7 @@ try:
                SUM(CASE WHEN status_code >= 500 AND status_code < 600
                         THEN 1 ELSE 0 END)                               AS server_error_count,
                CAST(MAX(event_time) AS STRING)                          AS max_event_time
-        FROM system.ai_gateway.usage
+        FROM {UAG_SRC}
         WHERE event_time >= current_timestamp() - INTERVAL {RETENTION_DAYS} DAYS
           AND endpoint_name IS NOT NULL
         GROUP BY endpoint_name
@@ -666,7 +691,7 @@ try:
                         THEN array(element_at(routing_information.attempts, -1).destination)
                         END))))) AS fallback_destinations,
                CAST(MAX(event_time) AS STRING)                                AS max_event_time
-        FROM system.ai_gateway.usage
+        FROM {UAG_SRC}
         WHERE event_time >= current_timestamp() - INTERVAL {RETENTION_DAYS} DAYS
           AND routing_information IS NOT NULL
           AND endpoint_name IS NOT NULL
@@ -707,7 +732,7 @@ try:
                CAST(PERCENTILE_APPROX(latency_ms, 0.5) AS LONG)           AS p50_latency_ms,
                CAST(PERCENTILE_APPROX(latency_ms, 0.95) AS LONG)          AS p95_latency_ms,
                CAST(MAX(event_time) AS STRING)                            AS max_event_time
-        FROM system.ai_gateway.usage
+        FROM {UAG_SRC}
         WHERE event_time >= current_timestamp() - INTERVAL {RETENTION_DAYS} DAYS
           AND service_name IS NOT NULL AND service_name != ''
         GROUP BY service_name
@@ -774,7 +799,7 @@ from pyspark.sql import functions as F
 
 DETAIL_DAYS = 30  # window for the filterable fact, sessions, unit cost, tag spend, skills
 
-_U = f"system.ai_gateway.usage WHERE event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS"
+_U = f"{UAG_SRC} WHERE event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS"
 
 # $/token per gateway endpoint from attributed billing (blended in+out).
 _RATE_CTE = f"""
@@ -895,7 +920,7 @@ n_fact = _spark_snapshot(f"""
 # 2. Service tags (for the service-tag filter + tag spend).
 n_tags = _spark_snapshot(f"""
     SELECT DISTINCT service_name, k AS tag_key, v AS tag_value
-    FROM system.ai_gateway.usage LATERAL VIEW explode(service_tags) t AS k, v
+    FROM {UAG_SRC} LATERAL VIEW explode(service_tags) t AS k, v
     WHERE event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
       AND service_name IS NOT NULL AND service_name != ''
 """, T("uag_service_tags"), "service_name STRING, tag_key STRING, tag_value STRING", "Service tags")
@@ -929,7 +954,7 @@ n_coding_daily = _spark_snapshot(f"""
            COALESCE(SUM(u.output_tokens), 0)                            AS output_tokens,
            COALESCE(SUM(u.token_details.output_reasoning_tokens), 0)    AS reasoning_tokens,
            ROUND(COALESCE(SUM((COALESCE(u.input_tokens, 0) + COALESCE(u.output_tokens, 0)) * r.usd_per_token), 0), 4) AS est_cost_usd
-    FROM system.ai_gateway.usage u
+    FROM {UAG_SRC} u
     LEFT JOIN rate r ON r.endpoint_id = u.endpoint_id
     WHERE u.event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
       AND u.session_metadata.client_session_id IS NOT NULL
@@ -958,7 +983,7 @@ n_coding_top = _spark_snapshot(f"""
                COALESCE(SUM(u.output_tokens), 0)                               AS output_tokens,
                COALESCE(SUM(u.token_details.output_reasoning_tokens), 0)       AS reasoning_tokens,
                ROUND(COALESCE(SUM((COALESCE(u.input_tokens, 0) + COALESCE(u.output_tokens, 0)) * r.usd_per_token), 0), 4) AS est_cost_usd
-        FROM system.ai_gateway.usage u
+        FROM {UAG_SRC} u
         LEFT JOIN rate r ON r.endpoint_id = u.endpoint_id
         WHERE u.event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
           AND u.session_metadata.client_session_id IS NOT NULL
@@ -1004,7 +1029,7 @@ n_tag_cost = _spark_snapshot(f"""
     WITH {_SVC_COST_CTE},
     tags AS (
         SELECT DISTINCT service_name, k AS tag_key, v AS tag_value
-        FROM system.ai_gateway.usage LATERAL VIEW explode(service_tags) t AS k, v
+        FROM {UAG_SRC} LATERAL VIEW explode(service_tags) t AS k, v
         WHERE event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS AND service_name IS NOT NULL
     )
     SELECT t.tag_key, t.tag_value, ROUND(SUM(s.cost_usd), 4) AS cost_usd,
@@ -1038,7 +1063,7 @@ n_perf = _spark_snapshot(f"""
            COALESCE(SUM(input_tokens), 0)                                              AS input_tokens,
            COALESCE(SUM(token_details.cache_read_input_tokens), 0)                     AS cache_read_tokens,
            COALESCE(SUM(token_details.output_reasoning_tokens), 0)                     AS reasoning_tokens
-    FROM system.ai_gateway.usage
+    FROM {UAG_SRC}
     WHERE event_time >= current_timestamp() - INTERVAL {RETENTION_DAYS} DAYS
       AND destination_model IS NOT NULL AND destination_model != ''
     GROUP BY 1
@@ -1226,7 +1251,7 @@ def _model_rate_cte(days: int) -> str:
     ),
     mtoks AS (
         SELECT destination_model AS model, SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) AS tokens
-        FROM system.ai_gateway.usage
+        FROM {_uag_src(days)}
         WHERE event_time >= current_timestamp() - INTERVAL {days} DAYS AND destination_model IS NOT NULL
         GROUP BY 1
     ),
@@ -1347,7 +1372,7 @@ _USER_BASE = f"""
                COALESCE(u.output_tokens, 0)                                        AS output_tokens,
                COALESCE(u.token_details.cache_read_input_tokens, 0)                AS cache_read_tokens,
                (COALESCE(u.input_tokens, 0) + COALESCE(u.output_tokens, 0)) * r.usd_per_token AS spend
-        FROM system.ai_gateway.usage u
+        FROM {UAG_SRC} u
         LEFT JOIN mrate r ON r.model = u.destination_model
         WHERE u.event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
           AND u.requester IS NOT NULL AND u.requester != ''
@@ -1408,6 +1433,14 @@ parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_acti
                  "user_spend": n_user_spend, "user_mix": n_user_mix,
                  "usage_dims_daily": n_dims, "mcp_tool_usage_daily": n_mcp_daily,
                  "guardrail_usage_daily": n_guard_daily}
+
+# COMMAND ----------
+
+if UAG_SRC == UAG_SNAPSHOT_TABLE:
+    try:
+        spark.sql(f"DROP TABLE IF EXISTS {UAG_SNAPSHOT_TABLE}")
+    except Exception as exc:
+        print(f"  (could not drop {UAG_SNAPSHOT_TABLE}: {exc})")
 
 # COMMAND ----------
 
