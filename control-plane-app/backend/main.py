@@ -169,6 +169,13 @@ async def lifespan(app: FastAPI):
         _init_gateway()
         _init_observability()
         _init_vector_search()
+        # Last: hand the tables this identity created (above or earlier) to the shared
+        # owner role, so the discovery job can alter them too (no-op until it exists).
+        try:
+            from backend.services.db_ownership import ensure_shared_owner_for_app
+            ensure_shared_owner_for_app()
+        except Exception as exc:
+            logger.warning("Lakebase shared-owner handover skipped: %s", exc)
 
     t = threading.Thread(target=_run_all_inits, daemon=True)
     t.start()
