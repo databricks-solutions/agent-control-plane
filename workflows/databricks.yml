@@ -312,6 +312,9 @@ resources:
           - ${workspace.current_user.userName}
 
       max_concurrent_runs: 1
+      # Serverless performance-optimized mode: faster task startup (~4 min per task was spent
+      # before the first notebook cell in standard mode), at a higher compute cost.
+      performance_target: PERFORMANCE_OPTIMIZED
 
       tags:
         project: ai-control-plane
