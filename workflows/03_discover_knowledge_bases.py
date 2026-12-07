@@ -754,6 +754,56 @@ def _empty_or_keep(schema, table: str, failed: bool) -> None:
     spark.createDataFrame([], schema).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(table)
 
 
+DAILY_LOOKBACK_DAYS = 3
+DAILY_FULL_EVERY_DAYS = 7
+
+
+def _daily_window(table: str, full_days: int):
+    """For a table of daily rows: ('full', <lo timestamp expr>, None) when it is missing,
+    its window changed or its last full load is a week old; otherwise ('incremental',
+    <start of the cutoff day>, cutoff) so only the last DAILY_LOOKBACK_DAYS are re-read."""
+    full_lo = f"current_timestamp() - INTERVAL {full_days} DAYS"
+    try:
+        if not spark.catalog.tableExists(table):
+            return "full", full_lo, None
+        props = {r["key"]: r["value"] for r in spark.sql(f"SHOW TBLPROPERTIES {table}").collect()}
+        last = props.get("acp.last_full", "")
+        age_days = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).days if last else 999
+        if props.get("acp.window_days") != str(full_days) or age_days >= DAILY_FULL_EVERY_DAYS:
+            return "full", full_lo, None
+        cutoff = spark.sql(f"SELECT CAST(current_date() - INTERVAL {DAILY_LOOKBACK_DAYS} DAYS AS STRING)").collect()[0][0]
+        return "incremental", f"TIMESTAMP'{cutoff} 00:00:00'", cutoff
+    except Exception:
+        return "full", full_lo, None
+
+
+def _write_daily(rows, schema, table: str, to_row, window, full_days: int) -> int:
+    """_write_snapshot for daily tables: a full window overwrites and stamps the table;
+    an incremental one replaces only usage_date >= cutoff (an empty result clears those
+    days, which is the truth), then trims days past the window. A failed query keeps
+    the previous rows."""
+    mode, _lo, cutoff = window
+    if mode == "full":
+        n = _write_snapshot(rows, schema, table, to_row)
+        if rows is not None:
+            try:
+                spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('acp.window_days' = '{full_days}', "
+                          f"'acp.last_full' = '{datetime.now(timezone.utc).isoformat()}')")
+            except Exception as exc:
+                print(f"  (could not stamp {table}: {exc})")
+        return n
+    if rows is None:
+        _KEPT_PREVIOUS.append(table.split(".")[-1])
+        print(f"  ↺ query failed — keeping previous rows of {table}")
+        return 0
+    data = [to_row(r) for r in rows]
+    (spark.createDataFrame(data, schema).write.mode("overwrite")
+        .option("replaceWhere", f"usage_date >= '{cutoff}'").saveAsTable(table))
+    spark.sql(f"DELETE FROM {table} WHERE usage_date < CAST(current_date() - INTERVAL {full_days} DAYS AS STRING)")
+    print(f"✅ Replaced {len(data)} rows from {cutoff} in {table} (incremental)")
+    return len(data)
+
+
 def _write_snapshot(rows, schema, table: str, to_row) -> int:
     """Write a query result to Delta, or fall back to _empty_or_keep."""
     if rows:
@@ -982,7 +1032,8 @@ LB_PROJECT_WS_CTE = """
 # Lakebase connections + database size, per project/branch/endpoint per day.
 # gauges are sampled per compute; sum across databases and computes per sample,
 # then take avg/max of that per-sample total over the day.
-print(f"▸ Querying system.lakebase.database_gauges health (last {LB_HEALTH_DAYS}d) ...")
+LBH_WINDOW = _daily_window(LB_HEALTH_TABLE, LB_HEALTH_DAYS)
+print(f"▸ Querying system.lakebase.database_gauges health ({LBH_WINDOW[0]}, last {LB_HEALTH_DAYS}d) ...")
 lb_health_raw = _spark_rows(f"""
     WITH {LB_PROJECT_WS_CTE},
     per_sample AS (
@@ -999,7 +1050,7 @@ lb_health_raw = _spark_rows(f"""
                SUM(COALESCE(g.size, 0))                                                 AS db_bytes
         FROM system.lakebase.database_gauges g
         LEFT JOIN project_ws pw ON pw.project_id = g.project_id
-        WHERE g.ts >= current_timestamp() - INTERVAL {LB_HEALTH_DAYS} DAYS
+        WHERE g.ts >= {LBH_WINDOW[1]}
         GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
     )
     SELECT CAST(usage_date AS STRING)     AS usage_date,
@@ -1011,11 +1062,11 @@ lb_health_raw = _spark_rows(f"""
     FROM per_sample
     GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
 """, "Lakebase health gauges")
-_n_lb_health = _write_snapshot(lb_health_raw, LB_HEALTH_SCHEMA, LB_HEALTH_TABLE, lambda r: (
+_n_lb_health = _write_daily(lb_health_raw, LB_HEALTH_SCHEMA, LB_HEALTH_TABLE, lambda r: (
     _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
     _s(r["branch_id"]), _s(r["branch_name"]), _s(r["endpoint_id"]), _s(r["endpoint_name"]),
     _f(r["avg_connections"]), _n(r["max_connections"]), _n(r["max_db_size_bytes"]), now,
-))
+), LBH_WINDOW, LB_HEALTH_DAYS)
 
 # COMMAND ----------
 
@@ -1059,7 +1110,8 @@ _n_lb_wait = _write_snapshot(lb_wait_raw, LB_WAIT_SCHEMA, LB_WAIT_TABLE, lambda 
 # Session and transaction health. database_counters / compute_counters rows are
 # per-interval deltas (previous_ts → ts, ~30 s), so SUM per day is the day's total.
 LB_TOP_QUERIES_PER_WORKSPACE = 25
-print(f"▸ Querying system.lakebase.database_counters + compute_counters (last {LB_HEALTH_DAYS}d) ...")
+LBS_WINDOW = _daily_window(LB_SESSION_TABLE, LB_HEALTH_DAYS)
+print(f"▸ Querying system.lakebase.database_counters + compute_counters ({LBS_WINDOW[0]}, last {LB_HEALTH_DAYS}d) ...")
 lb_session_raw = _spark_rows(f"""
     WITH {LB_PROJECT_WS_CTE},
     dbc AS (
@@ -1074,7 +1126,7 @@ lb_session_raw = _spark_rows(f"""
                SUM(COALESCE(c.sessions_killed, 0))      AS sessions_killed,
                SUM(COALESCE(c.sessions_abandoned, 0))   AS sessions_abandoned
         FROM system.lakebase.database_counters c
-        WHERE c.ts >= current_timestamp() - INTERVAL {LB_HEALTH_DAYS} DAYS
+        WHERE c.ts >= {LBS_WINDOW[1]}
         GROUP BY 1, 2, 3
     ),
     cc AS (
@@ -1082,7 +1134,7 @@ lb_session_raw = _spark_rows(f"""
                SUM(COALESCE(k.host_cpu_seconds, 0))                AS cpu_seconds,
                SUM(COALESCE(k.backpressure_throttling_seconds, 0)) AS backpressure_seconds
         FROM system.lakebase.compute_counters k
-        WHERE k.ts >= current_timestamp() - INTERVAL {LB_HEALTH_DAYS} DAYS
+        WHERE k.ts >= {LBS_WINDOW[1]}
         GROUP BY 1, 2, 3
     )
     SELECT CAST(d.usage_date AS STRING) AS usage_date,
@@ -1097,18 +1149,19 @@ lb_session_raw = _spark_rows(f"""
     LEFT JOIN cc ON cc.usage_date = d.usage_date AND cc.project_id = d.project_id AND cc.branch_id = d.branch_id
     LEFT JOIN project_ws pw ON pw.project_id = d.project_id
 """, "Lakebase session health")
-_n_lb_session = _write_snapshot(lb_session_raw, LB_SESSION_SCHEMA, LB_SESSION_TABLE, lambda r: (
+_n_lb_session = _write_daily(lb_session_raw, LB_SESSION_SCHEMA, LB_SESSION_TABLE, lambda r: (
     _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
     _s(r["branch_id"]), _s(r["branch_name"]),
     _n(r["xact_commit"]), _n(r["xact_rollback"]), _n(r["deadlocks"]), _n(r["sessions_established"]),
     _n(r["sessions_fatal"]), _n(r["sessions_killed"]), _n(r["sessions_abandoned"]),
     _f(r["cpu_seconds"]), _f(r["backpressure_seconds"]), now,
-))
+), LBS_WINDOW, LB_HEALTH_DAYS)
 
 # COMMAND ----------
 
 # Postgres errors by SQLSTATE (ERROR / FATAL / PANIC). One sample message per group.
-print(f"▸ Querying system.lakebase.postgres_logs errors (last {WAIT_DAYS}d) ...")
+LBE_WINDOW = _daily_window(LB_ERRORS_TABLE, WAIT_DAYS)
+print(f"▸ Querying system.lakebase.postgres_logs errors ({LBE_WINDOW[0]}, last {WAIT_DAYS}d) ...")
 lb_errors_raw = _spark_rows(f"""
     WITH {LB_PROJECT_WS_CTE}
     SELECT CAST(CAST(l.ts AS DATE) AS STRING)                                         AS usage_date,
@@ -1122,15 +1175,15 @@ lb_errors_raw = _spark_rows(f"""
            SUBSTRING(MAX(l.message), 1, 300)                                          AS sample_message
     FROM system.lakebase.postgres_logs l
     LEFT JOIN project_ws pw ON pw.project_id = l.project_id
-    WHERE l.ts >= current_timestamp() - INTERVAL {WAIT_DAYS} DAYS
+    WHERE l.ts >= {LBE_WINDOW[1]}
       AND l.severity IN ('ERROR', 'FATAL', 'PANIC')
     GROUP BY 1, 2, 3, 5, 6, 7
 """, "Lakebase postgres errors")
-_n_lb_errors = _write_snapshot(lb_errors_raw, LB_ERRORS_SCHEMA, LB_ERRORS_TABLE, lambda r: (
+_n_lb_errors = _write_daily(lb_errors_raw, LB_ERRORS_SCHEMA, LB_ERRORS_TABLE, lambda r: (
     _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
     _s(r["branch_name"]), _s(r["severity"]), _s(r["sqlstate"]), _n(r["error_count"]),
     _s(r["sample_message"]), now,
-))
+), LBE_WINDOW, WAIT_DAYS)
 
 # COMMAND ----------
 

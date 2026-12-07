@@ -328,6 +328,21 @@ _APPS_AUDIT_SQL = """
     FROM system.access.audit
     WHERE service_name = 'apps' AND action_name IN ('createApp', 'createUpdate', 'updateApp', 'deleteApp')
       AND event_date >= {lo}"""
+# Experiment ids with agent runtime activity per day (agentEvaluation monitoring + mlflowTrace
+# search), the same two expressions as _agent_runtime_experiments().
+_RUNTIME_EXPS_SQL = """
+    SELECT event_date, experiment_id FROM (
+        SELECT event_date, COALESCE(request_params['experiment_id'],
+                                    get_json_object(request_params['review_app'], '$.experiment_id')) AS experiment_id
+        FROM system.access.audit
+        WHERE service_name = 'agentEvaluation' AND event_date >= {lo}
+        UNION ALL
+        SELECT event_date, get_json_object(request_params['locations'], '$[0].mlflow_experiment.experiment_id')
+        FROM system.access.audit
+        WHERE service_name = 'mlflowTrace' AND action_name IN ('searchUCTraces', 'searchUCTracesLongRunning')
+          AND event_date >= {lo}
+    ) WHERE experiment_id IS NOT NULL
+    GROUP BY event_date, experiment_id"""
 # Tokens per requester per day (resolve_apps only asks "did this app SP use tokens?").
 _REQUESTER_TOKENS_SQL = """
     SELECT CAST(request_time AS DATE) AS event_date, requester,
@@ -575,6 +590,16 @@ def _agent_runtime_experiments(window_days=90):
     agent (Tier 1). Fail-open → empty set. (Trace-search experiments overlap the
     eval set heavily; the union is a cheap superset, never smaller.)"""
     exps = set()
+    # Fast path: experiment ids per day from a small incremental cache (both sources below,
+    # 90 days). These two 90-day audit scans were ~7.5 of resolve_apps' ~8 minutes.
+    _src = _cached_source("agent_runtime_experiments", _RUNTIME_EXPS_SQL, 90, "")
+    if _src and int(window_days) <= 90:
+        try:
+            rows = spark.sql(f"""SELECT DISTINCT experiment_id FROM {_src}
+                                 WHERE event_date >= CURRENT_DATE - {int(window_days)}""").collect()
+            return {str(r.experiment_id) for r in rows if r.experiment_id}
+        except Exception as e:
+            print(f"  runtime-experiments cache read failed, scanning audit: {e}")
     try:
         rows = spark.sql(f"""
             SELECT DISTINCT COALESCE(
