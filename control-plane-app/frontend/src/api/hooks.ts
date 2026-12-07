@@ -1674,11 +1674,6 @@ export interface UserAnalyticsPageData {
   daily_active_users: Array<{ day: string; active_users: number; requests: number }>
   user_agent_matrix: Array<{ user_id: string; agent_id: string; request_count: number }>
   distribution: Array<{ bucket: string; user_count: number }>
-  principals: Array<{
-    principal: string
-    principal_type: string
-    resources: Array<{ resource_type: string; resource_name: string; permission: string }>
-  }>
 }
 
 export function useUserAnalyticsPageData(days = 30, range?: DateRangeParams) {

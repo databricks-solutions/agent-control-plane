@@ -110,7 +110,7 @@ export default function AdminPage() {
 
 
   /* ── user analytics hook ────────────────────────────────────── */
-  const { data: analyticsData } = useUserAnalyticsPageData(analyticsDays, { start: time.range.start, end: time.range.end })
+  const { data: analyticsData, isLoading: analyticsLoading } = useUserAnalyticsPageData(analyticsDays, { start: time.range.start, end: time.range.end })
   const uaKpis = analyticsData?.kpis
   const topUsers = analyticsData?.top_users || []
   const heatmap = analyticsData?.heatmap || []
@@ -267,7 +267,8 @@ export default function AdminPage() {
   }, [topUsers, uaUserSearch])
 
   /* ── RBAC matrix data ───────────────────────────────────────── */
-  const analyticsPrincipals = analyticsData?.principals || []
+  // The principal inventory comes from /admin/principals (page-data no longer repeats it).
+  const analyticsPrincipals = useMemo(() => principals ?? [], [principals])
   const { rbacResources, filteredPrincipals, rbacMap } = useMemo(() => {
     const resSet = new Map<string, string>()
     const rbacMap = new Map<string, Map<string, string[]>>()
@@ -975,11 +976,11 @@ export default function AdminPage() {
                 <CardTitle className="text-base">Top Users by Request Volume</CardTitle>
                 <p className="text-[11px] text-gray-400 dark:text-gray-500">Unity Gateway requests (account-wide)</p>
               </CardHeader>
-              <CardContent>{barData.length > 0 ? <BarChart data={barData} dataKey="requests" nameKey="name" multiColor height={320} /> : <div className="py-12 text-center text-gray-400">No user activity data</div>}</CardContent>
+              <CardContent>{barData.length > 0 ? <BarChart data={barData} dataKey="requests" nameKey="name" multiColor height={320} /> : analyticsLoading ? <div className="py-12 text-center text-gray-400">Loading…</div> : <div className="py-12 text-center text-gray-400">No user activity data</div>}</CardContent>
             </Card>
             <Card>
               <CardHeader><CardTitle className="text-base">User Distribution</CardTitle></CardHeader>
-              <CardContent>{distBarData.length > 0 ? <BarChart data={distBarData} dataKey="value" nameKey="name" color={DB_CHART.primary} height={320} /> : <div className="py-12 text-center text-gray-400">No data</div>}</CardContent>
+              <CardContent>{distBarData.length > 0 ? <BarChart data={distBarData} dataKey="value" nameKey="name" color={DB_CHART.primary} height={320} /> : analyticsLoading ? <div className="py-12 text-center text-gray-400">Loading…</div> : <div className="py-12 text-center text-gray-400">No data</div>}</CardContent>
             </Card>
           </div>
           <Card>
@@ -993,7 +994,7 @@ export default function AdminPage() {
                 <LineChart data={dauChartData} dataKey="value" name={grain === 'day' ? 'Active users' : 'Active users (peak day)'} color={DB_CHART.primary} height={240} grain={grain} valueFormatter={(v) => fmtCount(Number(v))} />
                 <LineChart data={dauChartData.map((d) => ({ timestamp: d.timestamp, value: d.requests }))} name="Requests" color={DB_CHART.secondary} height={240} grain={grain} valueFormatter={(v) => fmtCount(Number(v))} />
               </div>
-            ) : <div className="py-12 text-center text-gray-400">No trend data</div>}</CardContent>
+            ) : analyticsLoading ? <div className="py-12 text-center text-gray-400">Loading…</div> : <div className="py-12 text-center text-gray-400">No trend data</div>}</CardContent>
           </Card>
           <Card>
             <CardHeader className="flex flex-row items-center justify-between space-y-0">
@@ -1024,7 +1025,7 @@ export default function AdminPage() {
                         <td className="py-2.5"><div className="flex flex-wrap gap-1">{u.agent_list.slice(0, 3).map((a: string) => (<Badge key={a} variant="default" className="text-xs">{a}</Badge>))}{u.agent_list.length > 3 && (<Badge variant="info" className="text-xs">+{u.agent_list.length - 3}</Badge>)}</div></td>
                       </tr>
                     ))}
-                    {sortedUaUsers.length === 0 && (<tr><td colSpan={7} className="py-8 text-center text-gray-400">No user data available</td></tr>)}
+                    {sortedUaUsers.length === 0 && (<tr><td colSpan={7} className="py-8 text-center text-gray-400">{analyticsLoading ? 'Loading…' : 'No user data available'}</td></tr>)}
                   </tbody>
                 </table>
               </div>
@@ -1058,7 +1059,7 @@ export default function AdminPage() {
                         <span>More</span>
                       </div>
                     </div></div>
-                  ) : (<div className="py-12 text-center text-gray-400">No heatmap data available</div>)}
+                  ) : analyticsLoading ? (<div className="py-12 text-center text-gray-400">Loading…</div>) : (<div className="py-12 text-center text-gray-400">No heatmap data available</div>)}
                 </CardContent>
               </Card>
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">

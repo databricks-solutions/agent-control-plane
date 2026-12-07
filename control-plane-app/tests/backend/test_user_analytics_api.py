@@ -47,12 +47,12 @@ class TestUserAnalyticsPageDataScope:
              patch("backend.api.user_analytics._get_daily_active_users", return_value=[]), \
              patch("backend.api.user_analytics._get_user_agent_matrix", return_value=[]), \
              patch("backend.api.user_analytics._get_requests_per_user_distribution", return_value=[]), \
-             patch("backend.api.user_analytics.get_all_principals", return_value=[{"principal": "p"}]):
+             patch("backend.services.access_service.get_all_principals", return_value=[{"principal": "p"}]):
             result = user_analytics_page_data(days=30, user=user)
 
         assert result["kpis"] == {"active_users_24h": 5}
         assert result["top_users"] == [{"user_id": "a"}]
-        assert result["principals"] == [{"principal": "p"}]
+        assert "principals" not in result
 
     def test_workspace_admin_gets_suppressed_empty_data(self):
         """Scoped to specific workspaces — but this data can't be split by
@@ -62,14 +62,14 @@ class TestUserAnalyticsPageDataScope:
         user = _user(username="wsadmin@databricks.com")
         with patch("backend.services.workspace_admins_service.get_admin_workspace_ids", return_value=["111"]), \
              patch("backend.api.user_analytics._get_user_kpis") as mock_kpis, \
-             patch("backend.api.user_analytics.get_all_principals") as mock_principals:
+             patch("backend.services.access_service.get_all_principals") as mock_principals:
             result = user_analytics_page_data(days=30, user=user)
 
         mock_kpis.assert_not_called()
         mock_principals.assert_not_called()
         assert result["kpis"]["active_users_24h"] == 0
         assert result["top_users"] == []
-        assert result["principals"] == []
+        assert "principals" not in result
 
     def test_no_access_user_gets_suppressed_empty_data(self):
         from backend.api.user_analytics import user_analytics_page_data
@@ -80,7 +80,7 @@ class TestUserAnalyticsPageDataScope:
             result = user_analytics_page_data(days=30, user=user)
 
         mock_kpis.assert_not_called()
-        assert result["principals"] == []
+        assert "principals" not in result
 
 
 class TestUserAnalyticsNoFakeZeros:
