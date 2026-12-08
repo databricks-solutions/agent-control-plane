@@ -229,8 +229,33 @@ def update_cached_acl_for_endpoint(endpoint_name: str, workspace_id: str = ""):
             logger.warning("Failed to update cached ACL for %s: %s", agent_id, exc)
 
 
-def _fetch_remote_acl(workspace_id: str, endpoint_name: str, resource_type: str, agent_type: str) -> list:
-    """Fetch ACL from a remote workspace using SP M2M OAuth."""
+def _remote_token(host: str, client_id: str, client_secret: str, tokens: Optional[Dict[str, str]]) -> str:
+    """SP M2M token for ``host``; '' when the workspace refuses it. ``tokens`` memoises
+    the answer (refusals too) for one refresh: without it every agent re-ran the
+    exchange, ~14k token requests per refresh on a large account, nearly all refused."""
+    if tokens is not None and host in tokens:
+        return tokens[host]
+    token = ""
+    try:
+        resp = httpx.post(
+            f"{host}/oidc/v1/token",
+            data={"grant_type": "client_credentials", "client_id": client_id,
+                  "client_secret": client_secret, "scope": "all-apis"},
+            timeout=30,
+        )
+        if resp.status_code == 200:
+            token = resp.json().get("access_token", "") or ""
+    except Exception:
+        token = ""
+    if tokens is not None:
+        tokens[host] = token
+    return token
+
+
+def _fetch_remote_acl(workspace_id: str, endpoint_name: str, resource_type: str, agent_type: str,
+                      tokens: Optional[Dict[str, str]] = None) -> list:
+    """Fetch ACL from a remote workspace using SP M2M OAuth (one token per workspace
+    per refresh when ``tokens`` is passed)."""
     import os
     from backend.services.workspace_registry import get_workspace_host, is_valid_workspace_host
 
@@ -249,19 +274,8 @@ def _fetch_remote_acl(workspace_id: str, endpoint_name: str, resource_type: str,
     if not (client_id and client_secret):
         return []
 
-    try:
-        resp = httpx.post(
-            f"{host}/oidc/v1/token",
-            data={"grant_type": "client_credentials", "client_id": client_id,
-                  "client_secret": client_secret, "scope": "all-apis"},
-            timeout=30,
-        )
-        if resp.status_code != 200:
-            return []
-        token = resp.json().get("access_token", "")
-        if not token:
-            return []
-    except Exception:
+    token = _remote_token(host, client_id, client_secret, tokens)
+    if not token:
         return []
 
     if resource_type == "serving_endpoint" or (not resource_type and agent_type not in ("genie_space", "custom_app")):
@@ -330,6 +344,8 @@ def refresh_agent_permissions(user_token: Optional[str] = None):
         logger.warning("   Could not merge agent_registry: %s", exc)
 
     rows: List[Dict[str, Any]] = []
+    tokens: Dict[str, str] = {}  # remote host → SP token ('' = refused), this refresh only
+    t0 = time.time()
 
     logger.info("Refreshing agent permissions cache for %s agents …", len(agents))
 
@@ -382,7 +398,7 @@ def refresh_agent_permissions(user_token: Optional[str] = None):
                 resource_type = "app"
             else:
                 resource_type = "serving_endpoint"
-            acl = _fetch_remote_acl(agent_ws, ep_name, resource_type, agent_type)
+            acl = _fetch_remote_acl(agent_ws, ep_name, resource_type, agent_type, tokens)
 
         rows.append({
             "agent_id": agent.get("agent_id", ""),
@@ -400,26 +416,43 @@ def refresh_agent_permissions(user_token: Optional[str] = None):
             "acl": acl,
         })
 
-    # Write to Lakebase (truncate + insert for clean rebuild)
+    # Replace the cache in ONE transaction: readers keep the previous rows until it
+    # commits. (It was TRUNCATE then one autocommitted INSERT per agent, so for minutes
+    # the page saw a partial list, and an empty table made the next page load run this
+    # whole refresh inside its request.)
+    from psycopg2.extras import execute_values
+    from backend.database import DatabasePool
+    # One row per agent_id (the primary key; a duplicate would fail the whole insert).
+    rows = list({r["agent_id"]: r for r in rows}.values())
+    values = [(
+        r["agent_id"], r["name"], r["type"], r["endpoint_name"],
+        r["endpoint_status"], r["created_by"], r["is_active"],
+        r["has_endpoint"], r["resource_type"], r["workspace_id"],
+        r["is_cross_workspace"], r["workspace_active"], json.dumps(r["acl"]),
+    ) for r in rows]
     try:
-        execute_update("TRUNCATE TABLE agent_permissions_cache")
-        for r in rows:
-            execute_update(
-                """INSERT INTO agent_permissions_cache
-                   (agent_id, name, type, endpoint_name, endpoint_status, created_by,
-                    is_active, has_endpoint, resource_type, workspace_id, is_cross_workspace,
-                    workspace_active, acl, last_refreshed)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())""",
-                (
-                    r["agent_id"], r["name"], r["type"], r["endpoint_name"],
-                    r["endpoint_status"], r["created_by"], r["is_active"],
-                    r["has_endpoint"], r["resource_type"], r["workspace_id"],
-                    r["is_cross_workspace"], r["workspace_active"], json.dumps(r["acl"]),
-                ),
-            )
-        logger.info("Agent permissions cache refreshed: %s agents", len(rows))
+        with DatabasePool.get_connection() as conn:
+            try:
+                with conn.cursor() as cur:
+                    cur.execute("DELETE FROM agent_permissions_cache")
+                    if values:
+                        execute_values(cur,
+                            """INSERT INTO agent_permissions_cache
+                               (agent_id, name, type, endpoint_name, endpoint_status, created_by,
+                                is_active, has_endpoint, resource_type, workspace_id, is_cross_workspace,
+                                workspace_active, acl, last_refreshed)
+                               VALUES %s""",
+                            values,
+                            template="(%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())",
+                            page_size=1000)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+        logger.info("Agent permissions cache refreshed: %s agents in %.0fs (%d remote workspaces, %d refused a token)",
+                    len(rows), time.time() - t0, len(tokens), sum(1 for t in tokens.values() if not t))
     except Exception as exc:
-        logger.warning("Failed to write agent_permissions_cache: %s", exc, exc_info=True)
+        logger.warning("Failed to write agent_permissions_cache (previous copy kept): %s", exc, exc_info=True)
 
 
 # ── Remote permission helpers (same as agents.py but reusable) ──

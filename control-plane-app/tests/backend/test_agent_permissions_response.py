@@ -1,0 +1,93 @@
+"""/agents/with-permissions — large lists come back gzipped and unchanged."""
+from unittest.mock import patch
+
+CACHE = "backend.services.agent_permissions_cache"
+
+
+def _rows(n):
+    return [{"agent_id": str(i), "name": f"Agent {i}", "type": "genie_space", "endpoint_name": f"ep-{i}",
+             "is_cross_workspace": True, "workspace_active": True, "workspace_id": "123",
+             "acl": [{"principal": "ana@example.com", "permissions": [{"permission_level": "CAN_RUN"}]}] if i == 0 else [],
+             "last_refreshed": "2026-12-08T10:00:00+00:00"} for i in range(n)]
+
+
+def test_with_permissions_list_is_gzipped_and_intact(app_client):
+    rows = _rows(2000)
+    with patch("backend.api.agents.get_allowed_workspace_ids", return_value=None), \
+         patch(f"{CACHE}.get_cache_status", return_value={"total": 2000, "last_refreshed": None}), \
+         patch(f"{CACHE}.get_cached_agent_permissions", return_value=rows) as cached:
+        r = app_client.get("/api/v1/agents/with-permissions", headers={"Accept-Encoding": "gzip"})
+    assert r.status_code == 200
+    assert r.headers.get("content-encoding") == "gzip"
+    assert r.json() == rows  # the client decompresses; content is unchanged
+    cached.assert_called_once_with(allowed_workspace_ids=None)
+
+
+def test_responses_are_plain_for_clients_without_gzip(app_client):
+    r = app_client.get("/api/v1", headers={"Accept-Encoding": "identity"})
+    assert r.status_code == 200 and "content-encoding" not in r.headers
+    assert r.json()["message"] == "AI Control Plane API"
+
+
+def test_remote_token_is_exchanged_once_per_workspace_and_refusals_are_remembered():
+    from unittest.mock import MagicMock
+    from backend.services import agent_permissions_cache as apc
+    refused = MagicMock(status_code=403)
+    tokens = {}
+    with patch.object(apc.httpx, "post", return_value=refused) as post, \
+         patch("backend.services.workspace_registry.get_workspace_host", return_value="https://a.cloud.databricks.com"), \
+         patch("backend.services.workspace_registry.is_valid_workspace_host", return_value=True), \
+         patch.dict("os.environ", {"DATABRICKS_CLIENT_ID": "id", "DATABRICKS_CLIENT_SECRET": "s"}):
+        for i in range(50):
+            assert apc._fetch_remote_acl("111", f"ep-{i}", "serving_endpoint", "llm", tokens) == []
+    assert post.call_count == 1
+    assert tokens == {"https://a.cloud.databricks.com": ""}
+
+
+def _fake_pool(cursor):
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+    conn = MagicMock()
+    conn.cursor.return_value.__enter__.return_value = cursor
+
+    @contextmanager
+    def get_connection():
+        yield conn
+    return conn, get_connection
+
+
+def _refresh_with(agents, conn_ctx, execute_values):
+    from backend.services import agent_permissions_cache as apc
+    with patch("backend.services.discovery_service.get_all_agents_merged", return_value=agents), \
+         patch("backend.services.discovery_service._get_current_workspace_id", return_value="1"), \
+         patch.object(apc, "execute_query", return_value=[]), \
+         patch("backend.services.workspace_registry.get_workspace_host", return_value=""), \
+         patch("backend.database.DatabasePool.get_connection", conn_ctx), \
+         patch("psycopg2.extras.execute_values", execute_values):
+        apc.refresh_agent_permissions()
+
+
+def test_refresh_replaces_the_cache_in_one_transaction_one_row_per_agent():
+    from unittest.mock import MagicMock
+    cur = MagicMock()
+    conn, ctx = _fake_pool(cur)
+    ev = MagicMock()
+    agents = [{"agent_id": "a", "name": "A", "workspace_id": "2"},
+              {"agent_id": "a", "name": "A again", "workspace_id": "2"},
+              {"agent_id": "b", "name": "B", "workspace_id": "2"}]
+    _refresh_with(agents, ctx, ev)
+    cur.execute.assert_called_once_with("DELETE FROM agent_permissions_cache")
+    values = ev.call_args.args[2]
+    assert [v[0] for v in values] == ["a", "b"] and values[0][1] == "A again"
+    conn.commit.assert_called_once()
+    conn.rollback.assert_not_called()
+
+
+def test_a_failed_write_rolls_back_and_keeps_the_previous_cache():
+    from unittest.mock import MagicMock
+    cur = MagicMock()
+    conn, ctx = _fake_pool(cur)
+    _refresh_with([{"agent_id": "a", "name": "A", "workspace_id": "2"}], ctx,
+                  MagicMock(side_effect=Exception("statement timeout")))
+    conn.rollback.assert_called_once()
+    conn.commit.assert_not_called()
