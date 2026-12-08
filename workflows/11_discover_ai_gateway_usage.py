@@ -1463,6 +1463,25 @@ _queue_snapshot("n_user_mix", f"""
     "model_creator STRING, requests BIGINT, tokens BIGINT, est_spend_usd DOUBLE",
     "User model / service mix")
 
+# 18. Requesters per service per day (90d, Admin › Identity & Access). Per day and per
+#     service so the app can sum any 7–90 day window and still count distinct services
+#     exactly; this replaces a live system-table scan on every Admin page load.
+REQUESTER_DAYS = 90
+_queue_snapshot("n_requester_daily", f"""
+    SELECT CAST(event_time AS DATE)  AS usage_date,
+           requester,
+           service_name,
+           COUNT(*)                  AS requests,
+           MAX(event_time)           AS last_active
+    FROM {_uag_src(REQUESTER_DAYS)}
+    WHERE event_time >= date_sub(current_date(), {REQUESTER_DAYS})
+      AND requester IS NOT NULL AND requester != ''
+      AND service_name IS NOT NULL AND service_name != ''
+    GROUP BY 1, 2, 3
+""", T("uag_requester_service_daily"),
+    "usage_date DATE, requester STRING, service_name STRING, requests BIGINT, last_active TIMESTAMP",
+    "Requesters per service per day")
+
 _run_snapshot_queue()
 
 parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_activity": n_activity,
@@ -1473,6 +1492,7 @@ parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_acti
                  "request_tag_keys": n_tag_keys, "smart_routing_daily": n_sr_daily,
                  "smart_routing_activity": n_sr_activity, "smart_routing_totals": n_sr_totals,
                  "user_spend": n_user_spend, "user_mix": n_user_mix,
+                 "requester_service_daily": n_requester_daily,
                  "usage_dims_daily": n_dims, "mcp_tool_usage_daily": n_mcp_daily,
                  "guardrail_usage_daily": n_guard_daily}
 

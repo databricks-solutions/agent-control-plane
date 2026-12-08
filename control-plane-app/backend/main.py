@@ -176,6 +176,13 @@ async def lifespan(app: FastAPI):
             ensure_shared_owner_for_app()
         except Exception as exc:
             logger.warning("Lakebase shared-owner handover skipped: %s", exc)
+        # Admin › Identity & Access: read service grants now (~15 s) in their own thread,
+        # so the first visit finds them ready and startup doesn't wait for them.
+        try:
+            from backend.services.access_service import prewarm_principal_grants
+            threading.Thread(target=prewarm_principal_grants, daemon=True, name="principal-grants").start()
+        except Exception as exc:
+            logger.warning("Principal grants warm-up skipped: %s", exc)
 
     t = threading.Thread(target=_run_all_inits, daemon=True)
     t.start()

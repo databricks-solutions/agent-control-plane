@@ -96,8 +96,10 @@ def unauth_client():
 
 @pytest.fixture(autouse=True)
 def _clear_principals_cache():
-    """get_all_principals caches for ~10 min; tests must not see each other's results."""
+    """get_all_principals caches grants and requesters; tests must not see each other's results."""
     from backend.services import access_service
-    access_service._all_principals_cache.clear()
+    access_service._grants_cache = None
+    access_service._requesters_cache.clear()
     yield
-    access_service._all_principals_cache.clear()
+    access_service._grants_cache = None
+    access_service._requesters_cache.clear()

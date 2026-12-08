@@ -8,6 +8,7 @@ Uses WorkspaceClient to interact with the UC Grants API for:
 from __future__ import annotations
 
 import re
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from backend.config import _get_workspace_client
@@ -520,10 +521,46 @@ def _ug_service_targets(limit: int = _PRINCIPAL_SERVICE_LIMIT) -> List[Tuple[str
     ]
 
 
+# Days the discovery job keeps in uag_requester_service_daily (workflow 11).
+_REQUESTER_TABLE_DAYS = 90
+
+
+def _ug_requesters_from_lakebase(days: int) -> Optional[List[Dict[str, Any]]]:
+    """Requesters over ``days`` summed from ``uag_requester_service_daily`` (one row per
+    day, requester and service, written by the discovery job). None when the table is
+    missing or not synced yet, so the caller reads the system table instead."""
+    from backend.database import execute_query
+    if days > _REQUESTER_TABLE_DAYS:
+        return None
+    try:
+        rows = execute_query(
+            """SELECT requester,
+                      COUNT(DISTINCT service_name) AS services_used,
+                      SUM(requests)                AS request_count,
+                      MAX(last_active)             AS last_active
+               FROM uag_requester_service_daily
+               WHERE usage_date >= CURRENT_DATE - %s
+               GROUP BY requester""",
+            (int(days),),
+        )
+        if not rows and not execute_query("SELECT 1 FROM uag_requester_service_daily LIMIT 1"):
+            return None  # not synced yet (an empty window on a synced table is a real answer)
+    except Exception as exc:
+        logger.info("uag_requester_service_daily unavailable, reading system.ai_gateway.usage: %s", exc)
+        return None
+    for r in rows:
+        la = r.get("last_active")
+        r["last_active"] = la.isoformat() if hasattr(la, "isoformat") else (la or "")
+    return rows
+
+
 def _ug_requesters(days: int) -> List[Dict[str, Any]]:
-    """Distinct requesters of Unity Gateway traffic (``system.ai_gateway.usage``,
-    gateway-routed only), with how many services they used. Live system-table read
-    (the Lakebase usage tables carry no per-requester column); [] on failure."""
+    """Distinct requesters of Unity Gateway traffic (gateway-routed only), with how many
+    services they used. From the job's daily table in Lakebase; a live
+    ``system.ai_gateway.usage`` scan (~7 s) only when that table isn't there. [] on failure."""
+    rows = _ug_requesters_from_lakebase(days)
+    if rows is not None:
+        return rows
     from backend.services.gateway_service import _execute_system_sql
     try:
         return _execute_system_sql(f"""
@@ -542,38 +579,24 @@ def _ug_requesters(days: int) -> List[Dict[str, Any]]:
         return []
 
 
-# get_all_principals fans out to one SHOW GRANTS per service plus a live system-table
-# scan, and two pages call it — cache the result briefly and read grants in parallel.
-_ALL_PRINCIPALS_TTL_S = 600
-_ALL_PRINCIPALS_WORKERS = 8
-_all_principals_cache: Dict[int, Tuple[float, List[Dict[str, Any]]]] = {}
+# Grants on the busiest services take one SHOW GRANTS each (~2 s, 50 of them), so they
+# are read off the request path: at app start, then again in the background whenever a
+# page finds them older than the TTL (that page still gets the previous read at once).
+# Only the very first read after a start, if a page beats the warm-up, waits for it.
+_GRANTS_TTL_S = 600
+_GRANTS_WORKERS = 8
+_grants_lock = threading.Lock()          # one read at a time
+_grants_cache: Optional[Tuple[float, List[Tuple[str, str, Dict[str, Any]]]]] = None
+# Requesters: from Lakebase (fast) or, before the first sync, a live scan, so cache briefly.
+_REQUESTERS_TTL_S = 300
+_requesters_cache: Dict[int, Tuple[float, List[Dict[str, Any]]]] = {}
 
 
-def get_all_principals(days: int = 30) -> List[Dict[str, Any]]:
-    """Principals with access to, or usage of, Unity Gateway resources (cached ~10 min).
-
-    Combines two sources (both v3; legacy serving-endpoint ACLs are shown on the
-    Agent Permissions card and the Legacy tab, not here):
-      1. UC grants on Unity Gateway services (model / MCP / provider), read as the
-         app SP through ``grants_service`` for the busiest services.
-      2. Distinct requesters of gateway-routed traffic over ``days`` (live
-         ``system.ai_gateway.usage``), account-wide across workspaces.
-    """
-    cached = _all_principals_cache.get(days)
-    if cached and time.time() - cached[0] < _ALL_PRINCIPALS_TTL_S:
-        return cached[1]
+def _read_service_grants() -> List[Tuple[str, str, Dict[str, Any]]]:
+    """UC grants on the busiest Unity Gateway services, read concurrently as the app SP."""
     from concurrent.futures import ThreadPoolExecutor
     from backend.services import grants_service
-    principals: Dict[str, Dict[str, Any]] = {}
 
-    def _entry(name: str) -> Dict[str, Any]:
-        return principals.setdefault(name, {
-            "principal": name,
-            "principal_type": _classify_principal_type(name),
-            "resources": [],
-        })
-
-    # 1. UC grants on Unity Gateway services (read concurrently; each is a SQL statement).
     def _read(target: Tuple[str, str]) -> Tuple[str, str, Dict[str, Any]]:
         full_name, kind = target
         try:
@@ -583,8 +606,77 @@ def get_all_principals(days: int = 30) -> List[Dict[str, Any]]:
             return full_name, kind, {}
 
     targets = _ug_service_targets()
-    with ThreadPoolExecutor(max_workers=_ALL_PRINCIPALS_WORKERS) as pool:
-        results = list(pool.map(_read, targets)) if targets else []
+    if not targets:
+        return []
+    with ThreadPoolExecutor(max_workers=_GRANTS_WORKERS) as pool:
+        return list(pool.map(_read, targets))
+
+
+def refresh_service_grants() -> List[Tuple[str, str, Dict[str, Any]]]:
+    """Read the grants now and cache them. Concurrent callers wait for the read in
+    progress instead of starting another."""
+    global _grants_cache
+    started = time.time()
+    with _grants_lock:
+        if _grants_cache and _grants_cache[0] >= started:
+            return _grants_cache[1]  # another caller finished a read while we waited
+        t0 = time.time()
+        results = _read_service_grants()
+        # An empty read (Lakebase not reachable yet, say) is not cached over a good one.
+        if results or not _grants_cache:
+            _grants_cache = (time.time(), results)
+        logger.info("principals: grants for %d services read in %.1fs", len(results), time.time() - t0)
+        return _grants_cache[1]
+
+
+def _service_grants() -> List[Tuple[str, str, Dict[str, Any]]]:
+    cached = _grants_cache
+    if cached is None:
+        return refresh_service_grants()
+    ttl = _GRANTS_TTL_S if cached[1] else 60  # retry an empty read sooner
+    if time.time() - cached[0] >= ttl and not _grants_lock.locked():
+        threading.Thread(target=refresh_service_grants, daemon=True, name="principal-grants").start()
+    return cached[1]
+
+
+def prewarm_principal_grants() -> None:
+    """Read the grants at app start, so the first Admin visit doesn't wait for them."""
+    try:
+        refresh_service_grants()
+    except Exception as exc:
+        logger.warning("principals: grants warm-up failed: %s", exc)
+
+
+def _requesters(days: int) -> List[Dict[str, Any]]:
+    cached = _requesters_cache.get(days)
+    if cached and time.time() - cached[0] < _REQUESTERS_TTL_S:
+        return cached[1]
+    rows = _ug_requesters(days)
+    _requesters_cache[days] = (time.time(), rows)
+    return rows
+
+
+def get_all_principals(days: int = 30) -> List[Dict[str, Any]]:
+    """Principals with access to, or usage of, Unity Gateway resources.
+
+    Combines two sources (both v3; legacy serving-endpoint ACLs are shown on the
+    Agent Permissions card and the Legacy tab, not here):
+      1. UC grants on Unity Gateway services (model / MCP / provider), read as the
+         app SP through ``grants_service`` for the busiest services (kept warm, above).
+      2. Distinct requesters of gateway-routed traffic over ``days``, account-wide
+         across workspaces (the job's daily table; see ``_ug_requesters``).
+    """
+    principals: Dict[str, Dict[str, Any]] = {}
+
+    def _entry(name: str) -> Dict[str, Any]:
+        return principals.setdefault(name, {
+            "principal": name,
+            "principal_type": _classify_principal_type(name),
+            "resources": [],
+        })
+
+    # 1. UC grants on Unity Gateway services.
+    results = _service_grants()
     for full_name, kind, body in results:
         for g in body.get("grants") or []:
             name = g.get("principal") or ""
@@ -606,7 +698,7 @@ def get_all_principals(days: int = 30) -> List[Dict[str, Any]]:
                 })
 
     # 2. Requesters of gateway-routed traffic.
-    for r in _ug_requesters(days):
+    for r in _requesters(days):
         name = r.get("requester", "")
         if not name:
             continue
@@ -621,6 +713,4 @@ def get_all_principals(days: int = 30) -> List[Dict[str, Any]]:
         entry["last_active"] = r.get("last_active", "")
         entry["request_count"] = request_count
 
-    out = list(principals.values())
-    _all_principals_cache[days] = (time.time(), out)
-    return out
+    return list(principals.values())

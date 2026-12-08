@@ -2832,6 +2832,21 @@ ai_user_cost_count = _sync_window(
 )
 if _AI_MODE == "full":
     _stamp_full_sync(uag_conn, "billing_ai_user_daily", ai_user_cost_count)
+
+# Requesters per service per day, 90d (Admin › Identity & Access sums any window) — workflow 11.
+# ~170k rows on a large account → staging swap, so the page never reads a half-loaded copy.
+requester_daily_count = _mirror_swap(
+    f"{CATALOG}.{SCHEMA}.uag_requester_service_daily", "uag_requester_service_daily",
+    """usage_date    DATE NOT NULL,
+       requester     TEXT NOT NULL,
+       service_name  TEXT NOT NULL,
+       requests      BIGINT DEFAULT 0,
+       last_active   TIMESTAMP WITH TIME ZONE,
+       discovered_at TIMESTAMP WITH TIME ZONE,
+       last_synced   TIMESTAMP WITH TIME ZONE DEFAULT NOW()""",
+    ["usage_date", "requester", "service_name", "requests", "last_active", "discovered_at"],
+    indexes=(("uag_requester_service_daily_date_idx", "(usage_date)"),),
+)
 try:
     with uag_conn.cursor() as cur:
         cur.execute("DROP TABLE IF EXISTS billing_ai_user_cost")  # replaced by billing_ai_user_daily
