@@ -298,17 +298,24 @@ resources:
         - environment_key: default
           spec:
             client: "1"
+            # Pinned minimums: unpinned, the image's databricks-sdk 0.20.0 satisfied the spec and
+            # every notebook re-installed the current SDK with %pip (~1 min per task).
             dependencies:
-              - databricks-sdk
+              - databricks-sdk>=0.172.0
+              - httpx>=0.29.0
               - psycopg2-binary
-              - requests
-              - mlflow
+              - requests>=2.32
+              # mlflow is NOT here: only 12_classify_models imports it, and it installs it
+              # itself. In the shared environment it was installed at every task's startup.
 
       email_notifications:
         on_failure:
           - ${workspace.current_user.userName}
 
       max_concurrent_runs: 1
+      # Serverless performance-optimized mode: faster task startup (~4 min per task was spent
+      # before the first notebook cell in standard mode), at a higher compute cost.
+      performance_target: PERFORMANCE_OPTIMIZED
 
       tags:
         project: ai-control-plane

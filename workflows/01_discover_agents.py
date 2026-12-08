@@ -10,8 +10,9 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install httpx
-# MAGIC dbutils.library.restartPython()
+# Dependencies come from the job's `default` environment (databricks.yml): databricks-sdk>=0.172,
+# httpx, psycopg2-binary, requests, mlflow. Installing them here again (%pip + restartPython)
+# cost ~1 min per task. For an interactive run, attach that environment or %pip install them.
 
 # COMMAND ----------
 
@@ -22,6 +23,7 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from datetime import timedelta as _timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from pyspark.sql import SparkSession
@@ -249,6 +251,106 @@ def _get_host() -> str:
 
 
 _workspace_id_cache: Optional[str] = None
+
+
+# ── Incremental local caches of the system tables these sources scan ─────────────
+# Each run used to re-read 30–90 days of system.access.audit / system.serving.endpoint_usage
+# (Genie audit ~5.6 min, apps audit ~3.7 min, app-SP token usage ~8 min). A cache keeps
+# only the rows and columns the queries read (same names and nesting, so the queries are
+# unchanged apart from the table name). Normal runs replace only the last
+# CACHE_LOOKBACK_DAYS (late-arriving rows included); a full reload runs when the cache is
+# missing, its window changed, or weekly. The window and last full load are table
+# properties on the cache itself (tasks run in parallel; no shared state table). Any
+# failure returns the source table, so the queries read it exactly as before.
+# Keep in sync with the copy in 03_discover_knowledge_bases.py.
+CACHE_LOOKBACK_DAYS = 3
+CACHE_FULL_EVERY_DAYS = 7
+CACHE_SECONDS: Dict[str, float] = {}
+
+
+def _cached_source(name: str, select_sql: str, window_days: int, source: str) -> str:
+    """Refresh `_cache_<name>` from `select_sql` (with a `{lo}` DATE placeholder and an
+    `event_date` column) and return its name, or `source` on any failure."""
+    import time as _t
+    tbl = f"{CATALOG}.{SCHEMA}._cache_{name}"
+    t0 = _t.time()
+    try:
+        full = True
+        if spark.catalog.tableExists(tbl):
+            props = {r["key"]: r["value"] for r in spark.sql(f"SHOW TBLPROPERTIES {tbl}").collect()}
+            last = props.get("acp.last_full", "")
+            fresh = False
+            if last:
+                try:
+                    fresh = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).days < CACHE_FULL_EVERY_DAYS
+                except ValueError:
+                    fresh = False
+            full = not (props.get("acp.window_days") == str(window_days) and fresh)
+        if full:
+            spark.sql(f"CREATE OR REPLACE TABLE {tbl} AS "
+                      + select_sql.format(lo=f"current_date() - INTERVAL {window_days} DAYS"))
+            spark.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('acp.window_days' = '{window_days}', "
+                      f"'acp.last_full' = '{datetime.now(timezone.utc).isoformat()}')")
+            mode = "full"
+        else:
+            cutoff = (datetime.now(timezone.utc).date() - _timedelta(days=CACHE_LOOKBACK_DAYS)).isoformat()  # no Spark job: avoids waiting for executors after warehouse work
+            (spark.sql(select_sql.format(lo=f"DATE'{cutoff}'")).write.mode("overwrite")
+                .option("replaceWhere", f"event_date >= '{cutoff}'").option("mergeSchema", "true")
+                .saveAsTable(tbl))
+            spark.sql(f"DELETE FROM {tbl} WHERE event_date < current_date() - INTERVAL {window_days} DAYS")
+            mode = f"incremental from {cutoff}"
+        CACHE_SECONDS[name] = round(_t.time() - t0, 1)
+        print(f"  ▸ cache {name}: {mode} in {CACHE_SECONDS[name]}s")
+        return tbl
+    except Exception as exc:
+        CACHE_SECONDS[name] = round(_t.time() - t0, 1)
+        print(f"  ⚠️ cache {name} unavailable, reading {source}: {str(exc)[:200]}")
+        return source
+
+
+_GENIE_ACTIONS = ("'createSpace', 'genieCreateSpace', 'updateSpace', 'genieUpdateSpace', "
+                  "'createConversation', 'createConversationMessage', 'genieCreateConversationMessage', "
+                  "'genieTrashSpace', 'trashSpace'")
+_GENIE_AUDIT_SQL = f"""
+    SELECT event_date, event_time, service_name, action_name, workspace_id,
+           named_struct('email', user_identity.email) AS user_identity,
+           map_filter(request_params, (k, v) -> k IN ('space_id', 'display_name', 'table_identifiers', 'warehouse_id')) AS request_params,
+           named_struct('status_code', response.status_code,
+                        'result', CASE WHEN action_name IN ('createSpace', 'genieCreateSpace', 'updateSpace', 'genieUpdateSpace')
+                                       THEN response.result END) AS response
+    FROM system.access.audit
+    WHERE service_name IN ('aibiGenie', 'genie') AND action_name IN ({_GENIE_ACTIONS})
+      AND event_date >= {{lo}}"""
+_APPS_AUDIT_SQL = """
+    SELECT event_date, event_time, service_name, action_name, workspace_id,
+           named_struct('email', user_identity.email) AS user_identity,
+           map_filter(request_params, (k, v) -> k IN ('app', 'name')) AS request_params,
+           named_struct('status_code', response.status_code) AS response
+    FROM system.access.audit
+    WHERE service_name = 'apps' AND action_name IN ('createApp', 'createUpdate', 'updateApp', 'deleteApp')
+      AND event_date >= {lo}"""
+# Experiment ids with agent runtime activity per day (agentEvaluation monitoring + mlflowTrace
+# search), the same two expressions as _agent_runtime_experiments().
+_RUNTIME_EXPS_SQL = """
+    SELECT event_date, experiment_id FROM (
+        SELECT event_date, COALESCE(request_params['experiment_id'],
+                                    get_json_object(request_params['review_app'], '$.experiment_id')) AS experiment_id
+        FROM system.access.audit
+        WHERE service_name = 'agentEvaluation' AND event_date >= {lo}
+        UNION ALL
+        SELECT event_date, get_json_object(request_params['locations'], '$[0].mlflow_experiment.experiment_id')
+        FROM system.access.audit
+        WHERE service_name = 'mlflowTrace' AND action_name IN ('searchUCTraces', 'searchUCTracesLongRunning')
+          AND event_date >= {lo}
+    ) WHERE experiment_id IS NOT NULL
+    GROUP BY event_date, experiment_id"""
+# Tokens per requester per day (resolve_apps only asks "did this app SP use tokens?").
+_REQUESTER_TOKENS_SQL = """
+    SELECT CAST(request_time AS DATE) AS event_date, requester,
+           SUM(COALESCE(input_token_count, 0) + COALESCE(output_token_count, 0)) AS toks
+    FROM system.serving.endpoint_usage
+    WHERE request_time >= CAST({lo} AS TIMESTAMP) AND requester IS NOT NULL
+    GROUP BY 1, 2"""
 
 
 def _get_workspace_id() -> str:
@@ -489,6 +591,16 @@ def _agent_runtime_experiments(window_days=90):
     agent (Tier 1). Fail-open → empty set. (Trace-search experiments overlap the
     eval set heavily; the union is a cheap superset, never smaller.)"""
     exps = set()
+    # Fast path: experiment ids per day from a small incremental cache (both sources below,
+    # 90 days). These two 90-day audit scans were ~7.5 of resolve_apps' ~8 minutes.
+    _src = _cached_source("agent_runtime_experiments", _RUNTIME_EXPS_SQL, 90, "")
+    if _src and int(window_days) <= 90:
+        try:
+            rows = spark.sql(f"""SELECT DISTINCT experiment_id FROM {_src}
+                                 WHERE event_date >= CURRENT_DATE - {int(window_days)}""").collect()
+            return {str(r.experiment_id) for r in rows if r.experiment_id}
+        except Exception as e:
+            print(f"  runtime-experiments cache read failed, scanning audit: {e}")
     try:
         rows = spark.sql(f"""
             SELECT DISTINCT COALESCE(
@@ -932,14 +1044,25 @@ def resolve_apps(agents, window_days=30):
     if sp_ids:
         try:
             in_list = ",".join("'" + s.replace("'", "") + "'" for s in sp_ids)
-            rows = spark.sql(f"""
-                SELECT requester,
-                       SUM(COALESCE(input_token_count, 0) + COALESCE(output_token_count, 0)) AS toks
-                FROM system.serving.endpoint_usage
-                WHERE requester IN ({in_list})
-                  AND request_time >= current_timestamp() - INTERVAL {int(window_days)} DAYS
-                GROUP BY requester
-            """).collect()
+            _tok_src = _cached_source("requester_tokens_daily", _REQUESTER_TOKENS_SQL, 30,
+                                      "system.serving.endpoint_usage")
+            if _tok_src != "system.serving.endpoint_usage" and int(window_days) <= 30:
+                rows = spark.sql(f"""
+                    SELECT requester, SUM(toks) AS toks
+                    FROM {_tok_src}
+                    WHERE requester IN ({in_list})
+                      AND event_date >= current_date() - INTERVAL {int(window_days)} DAYS
+                    GROUP BY requester
+                """).collect()
+            else:
+                rows = spark.sql(f"""
+                    SELECT requester,
+                           SUM(COALESCE(input_token_count, 0) + COALESCE(output_token_count, 0)) AS toks
+                    FROM system.serving.endpoint_usage
+                    WHERE requester IN ({in_list})
+                      AND request_time >= current_timestamp() - INTERVAL {int(window_days)} DAYS
+                    GROUP BY requester
+                """).collect()
             llm_sps = {r.requester for r in rows if int(r.toks or 0) > 0}
         except Exception as e:
             print(f"  App-SP behavioral unavailable (fail-open): {e}")
@@ -1127,8 +1250,9 @@ def discover_genie_from_audit_logs() -> List[Dict[str, Any]]:
     conversations (created but unused, yet live) are intentionally kept. Bounded
     to the last 90 days of create/update activity (same window as before)."""
     agents = []
+    src = _cached_source("genie_audit", _GENIE_AUDIT_SQL, 90, "system.access.audit")
     try:
-        rows = spark.sql("""
+        rows = spark.sql(f"""
             WITH space_meta AS (
                 SELECT
                     COALESCE(
@@ -1158,7 +1282,7 @@ def discover_genie_from_audit_logs() -> List[Dict[str, Any]]:
                             CASE WHEN request_params['display_name'] IS NOT NULL THEN 0 ELSE 1 END,
                             event_time DESC
                     ) AS rn
-                FROM system.access.audit
+                FROM {src}
                 WHERE service_name IN ('aibiGenie', 'genie')
                   AND action_name IN ('createSpace', 'genieCreateSpace', 'updateSpace', 'genieUpdateSpace')
                   AND event_date >= CURRENT_DATE - 90
@@ -1170,7 +1294,7 @@ def discover_genie_from_audit_logs() -> List[Dict[str, Any]]:
                     COUNT(*) AS conversation_count,
                     COUNT(DISTINCT user_identity.email) AS unique_users,
                     MAX(event_time) AS last_active
-                FROM system.access.audit
+                FROM {src}
                 WHERE service_name IN ('aibiGenie', 'genie')
                   AND action_name IN ('createConversation', 'createConversationMessage', 'genieCreateConversationMessage')
                   AND event_date >= CURRENT_DATE - 90
@@ -1184,7 +1308,7 @@ def discover_genie_from_audit_logs() -> List[Dict[str, Any]]:
                 SELECT
                     request_params['space_id'] AS space_id,
                     MAX(event_time) AS last_trash
-                FROM system.access.audit
+                FROM {src}
                 WHERE service_name IN ('aibiGenie', 'genie')
                   AND action_name IN ('genieTrashSpace', 'trashSpace')
                   AND event_date >= CURRENT_DATE - 90
@@ -1283,8 +1407,9 @@ def discover_apps_from_audit_logs() -> List[Dict[str, Any]]:
     live via `GET /api/2.0/apps` every run.
     """
     agents = []
+    src = _cached_source("apps_audit", _APPS_AUDIT_SQL, 90, "system.access.audit")
     try:
-        rows = spark.sql("""
+        rows = spark.sql(f"""
             WITH app_spec AS (
                 SELECT
                     workspace_id,
@@ -1301,7 +1426,7 @@ def discover_apps_from_audit_logs() -> List[Dict[str, Any]]:
                         PARTITION BY workspace_id, get_json_object(request_params['app'], '$.name')
                         ORDER BY event_time DESC
                     ) AS rn
-                FROM system.access.audit
+                FROM {src}
                 WHERE service_name = 'apps'
                   AND action_name IN ('createApp', 'createUpdate', 'updateApp')
                   AND event_date >= CURRENT_DATE - 90
@@ -1321,7 +1446,7 @@ def discover_apps_from_audit_logs() -> List[Dict[str, Any]]:
                     workspace_id,
                     request_params['name'] AS app_name,
                     MAX(event_time) AS last_trash
-                FROM system.access.audit
+                FROM {src}
                 WHERE service_name = 'apps'
                   AND action_name = 'deleteApp'
                   AND event_date >= CURRENT_DATE - 90
@@ -1611,32 +1736,62 @@ now = datetime.now(timezone.utc)
 print(f"Starting agent discovery at {now.isoformat()}")
 print("=" * 60)
 
-# Run all discovery sources
-all_agents = []
-all_agents.extend(discover_serving_endpoints())
-all_agents.extend(discover_apps())
-# Cross-workspace apps via account-wide audit logs (replaces the per-workspace SP
-# fan-out, which yields ~0 coverage unless the SP is propagated to every workspace).
+# Run all discovery sources. They are independent (each returns its own rows), so they
+# run on a thread pool and the results are combined in the original order (dedup below
+# may break ties by order). Each source is timed (STEP_SECONDS, also in the exit JSON).
+# Cross-workspace apps come from account-wide audit logs (replaces the per-workspace SP
+# fan-out, which yields ~0 coverage unless the SP is propagated to every workspace);
 # discover_apps_cross_workspace() is kept defined for optional propagated-SP use.
-all_agents.extend(discover_apps_from_audit_logs())
-all_agents.extend(discover_genie_spaces())
-all_agents.extend(discover_from_system_tables())
-all_agents.extend(discover_genie_from_audit_logs())
+import time as _time
+from concurrent.futures import ThreadPoolExecutor
+
+STEP_SECONDS: Dict[str, float] = {}
+_get_workspace_id()  # warm the cache on the main thread: the notebook context isn't readable from workers
+
+
+def _timed(label, fn):
+    def run():
+        t0 = _time.time()
+        try:
+            return fn()
+        finally:
+            STEP_SECONDS[label] = round(_time.time() - t0, 1)
+    return run
+
+
+_SOURCES = [
+    ("serving_endpoints", discover_serving_endpoints),
+    ("apps", discover_apps),
+    ("apps_audit", discover_apps_from_audit_logs),
+    ("genie_api", discover_genie_spaces),
+    ("system_tables", discover_from_system_tables),
+    ("genie_audit", discover_genie_from_audit_logs),
+]
+_t_sources = _time.time()
+with ThreadPoolExecutor(max_workers=len(_SOURCES)) as _pool:
+    _futures = [_pool.submit(_timed(name, fn)) for name, fn in _SOURCES]
+    _source_rows = [f.result() for f in _futures]
+all_agents = []
+for rows in _source_rows:
+    all_agents.extend(rows)
+print(f"Sources in {_time.time() - _t_sources:.1f}s (parallel): {STEP_SECONDS}")
 
 print("=" * 60)
 print(f"Total discovered: {len(all_agents)} agents")
 
 # Stage 2: refine empty-task CUSTOM_MODEL `unknown` rows from runtime behavior.
-enrich_unknown_with_behavior(all_agents)
+_timed("stage2_behavior", lambda: enrich_unknown_with_behavior(all_agents))()
 
 # Apps: finalize endpoint-frontend links + app-SP behavioral (after serving
 # classification so the genai_agent set is complete).
-resolve_apps(all_agents)
+_timed("resolve_apps", lambda: resolve_apps(all_agents))()
 
 # Stage 3: upgrade dormant `unknown` serving rows from the unified model_classification
 # side-channel (artifact → name regex → LLM → compute_type). Fail-open, no-op until
 # 12_classify_models has populated it.
-apply_model_classification(all_agents)
+_timed("stage3_classification", lambda: apply_model_classification(all_agents))()
+print(f"Step seconds: {STEP_SECONDS}")
+print(f"Cache seconds: {CACHE_SECONDS}")
 
 # Pre-filter classification distribution (the Stage-1 flip diff vs the old taxonomy)
 from collections import Counter as _Counter

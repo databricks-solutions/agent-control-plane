@@ -11,14 +11,16 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install databricks-sdk --upgrade
-# MAGIC dbutils.library.restartPython()
+# Dependencies come from the job's `default` environment (databricks.yml): databricks-sdk>=0.172,
+# httpx, psycopg2-binary, requests, mlflow. Installing them here again (%pip + restartPython)
+# cost ~1 min per task. For an interactive run, attach that environment or %pip install them.
 
 # COMMAND ----------
 
 import json
 import os
 from datetime import datetime, timezone
+from datetime import timedelta as _timedelta
 from typing import Any, Dict, List
 from urllib.parse import quote
 
@@ -431,7 +433,7 @@ def _execute_sql(sql, strict: bool = False):
     status = resp.get("status", {}).get("state", "")
     sid = resp.get("statement_id", "")
     if status in ("PENDING", "RUNNING") and sid:
-        for _ in range(30):
+        for _ in range(60):  # up to ~50 s + 3 min
             time.sleep(3)
             try:
                 resp = w.api_client.do("GET", f"/api/2.0/sql/statements/{sid}")
@@ -743,6 +745,21 @@ def _spark_rows(sql: str, label: str):
         return None
 
 
+def _warehouse_rows(sql: str, label: str):
+    """Run a heavy system-table scan with a small result on the SQL warehouse (Photon):
+    the same Lakebase health query took ~4 min in this notebook vs ~20 s there. Same
+    contract as _spark_rows (dict rows, [] for empty, None on failure); if the warehouse
+    call fails, the query runs on Spark as before."""
+    import time as _t
+    t0 = _t.time()
+    rows = _execute_sql(sql, strict=True)
+    if rows is None:
+        print(f"  ↺ {label}: warehouse query failed — running it on Spark")
+        return _spark_rows(sql, label)
+    print(f"  ⏱ {label}: {len(rows)} rows from the SQL warehouse in {_t.time() - t0:.1f}s")
+    return rows
+
+
 def _empty_or_keep(schema, table: str, failed: bool) -> None:
     """Failed query + previous snapshot → keep it (one transient error must not
     blank the page). Otherwise overwrite with an empty table (truthful, or first run)."""
@@ -751,6 +768,131 @@ def _empty_or_keep(schema, table: str, failed: bool) -> None:
         print(f"  ↺ query failed — keeping previous snapshot of {table}")
         return
     spark.createDataFrame([], schema).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(table)
+
+
+DAILY_LOOKBACK_DAYS = 3
+DAILY_FULL_EVERY_DAYS = 7
+
+
+def _daily_window(table: str, full_days: int):
+    """For a table of daily rows: ('full', <lo timestamp expr>, None) when it is missing,
+    its window changed or its last full load is a week old; otherwise ('incremental',
+    <start of the cutoff day>, cutoff) so only the last DAILY_LOOKBACK_DAYS are re-read."""
+    full_lo = f"current_timestamp() - INTERVAL {full_days} DAYS"
+    import time as _t
+    t0 = _t.time()
+    try:
+        if not spark.catalog.tableExists(table):
+            return "full", full_lo, None
+        t1 = _t.time()
+        props = {r["key"]: r["value"] for r in spark.sql(f"SHOW TBLPROPERTIES {table}").collect()}
+        print(f"  ⏱ window check {table.split('.')[-1]}: exists {t1 - t0:.1f}s, properties {_t.time() - t1:.1f}s")
+        last = props.get("acp.last_full", "")
+        age_days = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).days if last else 999
+        if props.get("acp.window_days") != str(full_days) or age_days >= DAILY_FULL_EVERY_DAYS:
+            return "full", full_lo, None
+        cutoff = (datetime.now(timezone.utc).date() - _timedelta(days=DAILY_LOOKBACK_DAYS)).isoformat()  # no Spark job: avoids waiting for executors after warehouse work
+        return "incremental", f"TIMESTAMP'{cutoff} 00:00:00'", cutoff
+    except Exception:
+        return "full", full_lo, None
+
+
+def _write_daily(rows, schema, table: str, to_row, window, full_days: int) -> int:
+    """_write_snapshot for daily tables: a full window overwrites and stamps the table;
+    an incremental one replaces only usage_date >= cutoff (an empty result clears those
+    days, which is the truth), then trims days past the window. A failed query keeps
+    the previous rows."""
+    mode, _lo, cutoff = window
+    if mode == "full":
+        n = _write_snapshot(rows, schema, table, to_row)
+        if rows is not None:
+            try:
+                spark.sql(f"ALTER TABLE {table} SET TBLPROPERTIES ('acp.window_days' = '{full_days}', "
+                          f"'acp.last_full' = '{datetime.now(timezone.utc).isoformat()}')")
+            except Exception as exc:
+                print(f"  (could not stamp {table}: {exc})")
+        return n
+    if rows is None:
+        _KEPT_PREVIOUS.append(table.split(".")[-1])
+        print(f"  ↺ query failed — keeping previous rows of {table}")
+        return 0
+    import time as _t
+    t0 = _t.time()
+    data = [to_row(r) for r in rows]
+    df = spark.createDataFrame(data, schema)
+    t1 = _t.time()
+    df.write.mode("overwrite").option("replaceWhere", f"usage_date >= '{cutoff}'").saveAsTable(table)
+    t2 = _t.time()
+    spark.sql(f"DELETE FROM {table} WHERE usage_date < CAST(current_date() - INTERVAL {full_days} DAYS AS STRING)")
+    print(f"✅ Replaced {len(data)} rows from {cutoff} in {table} (incremental) — "
+          f"dataframe {t1 - t0:.1f}s, write {t2 - t1:.1f}s, trim {_t.time() - t2:.1f}s")
+    return len(data)
+
+
+def _schema_select(schema):
+    """SELECT list casting a query's columns to `schema` in order, with the notebook
+    path's null handling (strings '', numbers 0); None for an unmapped type."""
+    cols = []
+    for f in schema.fields:
+        if f.name == "discovered_at":
+            cols.append("current_timestamp() AS discovered_at")
+        elif isinstance(f.dataType, StringType):
+            cols.append(f"COALESCE(CAST({f.name} AS STRING), '') AS {f.name}")
+        elif isinstance(f.dataType, DoubleType):
+            cols.append(f"COALESCE(CAST({f.name} AS DOUBLE), 0.0) AS {f.name}")
+        elif isinstance(f.dataType, (LongType, IntegerType)):
+            cols.append(f"COALESCE(CAST({f.name} AS BIGINT), 0) AS {f.name}")
+        else:
+            return None
+    return cols
+
+
+def _warehouse_overwrite(table: str, schema, query_sql: str, label: str):
+    """Full snapshot in ONE warehouse statement (INSERT OVERWRITE ... SELECT), so no rows
+    pass through the notebook. None → caller uses the notebook path (missing table,
+    unmapped type, or failure)."""
+    import time as _t
+    cols = _schema_select(schema)
+    if cols is None or not spark.catalog.tableExists(table):
+        return None
+    t0 = _t.time()
+    res = _execute_sql(f"INSERT OVERWRITE {table} SELECT {', '.join(cols)} FROM ({query_sql}) q", strict=True)
+    if res is None:
+        print(f"  ↺ {label}: warehouse write failed — using the notebook path")
+        return None
+    n = int((res[0] if res else {}).get("num_inserted_rows") or 0)
+    print(f"✅ Wrote {n} rows to {table} on the SQL warehouse in {_t.time() - t0:.1f}s")
+    return n
+
+
+def _warehouse_write_daily(table: str, schema, query_sql: str, window, full_days: int, label: str):
+    """3-day refresh of a daily table in ONE warehouse statement:
+    INSERT INTO <table> REPLACE WHERE usage_date >= cutoff SELECT <the query>, then the
+    trim. No rows pass through the notebook: writing them from here stalled ~100 s on
+    roughly one table per run (in the notebook's write job, before the commit).
+    Columns are cast to the table's schema in order, with the same null handling as
+    the notebook path (strings '' , numbers 0). Returns the rows written, or None when
+    the caller should use the notebook path instead (full reload, or any failure)."""
+    import time as _t
+    mode, _lo, cutoff = window
+    if mode != "incremental":
+        return None
+    cols = _schema_select(schema)
+    if cols is None:
+        return None   # a type this mapping doesn't cover: use the notebook path
+    t0 = _t.time()
+    res = _execute_sql(f"""INSERT INTO {table} REPLACE WHERE usage_date >= '{cutoff}'
+                           SELECT {', '.join(cols)} FROM ({query_sql}) q""", strict=True)
+    if res is None:
+        print(f"  ↺ {label}: warehouse write failed — using the notebook path")
+        return None
+    n = int((res[0] if res else {}).get("num_inserted_rows") or 0)
+    t1 = _t.time()
+    _execute_sql(f"DELETE FROM {table} WHERE usage_date < CAST(current_date() - INTERVAL {full_days} DAYS AS STRING)",
+                 strict=True)
+    print(f"✅ Replaced {n} rows from {cutoff} in {table} on the SQL warehouse — "
+          f"query + write {t1 - t0:.1f}s, trim {_t.time() - t1:.1f}s")
+    return n
 
 
 def _write_snapshot(rows, schema, table: str, to_row) -> int:
@@ -781,6 +923,73 @@ def _f(v) -> float:
 
 # Vector Search data-plane usage per (day, workspace, index, action). System audit is
 # account-wide but carries workspace_id, so the app can scope it per caller.
+# ── Incremental local caches of the system tables these sources scan ─────────────
+# The four Vector Search audit roll-ups below each re-read 30 days of system.access.audit
+# (~4.4 min together). A cache keeps
+# only the rows and columns the queries read (same names and nesting, so the queries are
+# unchanged apart from the table name). Normal runs replace only the last
+# CACHE_LOOKBACK_DAYS (late-arriving rows included); a full reload runs when the cache is
+# missing, its window changed, or weekly. The window and last full load are table
+# properties on the cache itself (tasks run in parallel; no shared state table). Any
+# failure returns the source table, so the queries read it exactly as before.
+# Copy of the helper in 01_discover_agents.py — keep in sync.
+CACHE_LOOKBACK_DAYS = 3
+CACHE_FULL_EVERY_DAYS = 7
+CACHE_SECONDS: Dict[str, float] = {}
+
+
+def _cached_source(name: str, select_sql: str, window_days: int, source: str) -> str:
+    """Refresh `_cache_<name>` from `select_sql` (with a `{lo}` DATE placeholder and an
+    `event_date` column) and return its name, or `source` on any failure."""
+    import time as _t
+    tbl = f"{CATALOG}.{SCHEMA}._cache_{name}"
+    t0 = _t.time()
+    try:
+        full = True
+        if spark.catalog.tableExists(tbl):
+            props = {r["key"]: r["value"] for r in spark.sql(f"SHOW TBLPROPERTIES {tbl}").collect()}
+            last = props.get("acp.last_full", "")
+            fresh = False
+            if last:
+                try:
+                    fresh = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).days < CACHE_FULL_EVERY_DAYS
+                except ValueError:
+                    fresh = False
+            full = not (props.get("acp.window_days") == str(window_days) and fresh)
+        if full:
+            spark.sql(f"CREATE OR REPLACE TABLE {tbl} AS "
+                      + select_sql.format(lo=f"current_date() - INTERVAL {window_days} DAYS"))
+            spark.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('acp.window_days' = '{window_days}', "
+                      f"'acp.last_full' = '{datetime.now(timezone.utc).isoformat()}')")
+            mode = "full"
+        else:
+            cutoff = (datetime.now(timezone.utc).date() - _timedelta(days=CACHE_LOOKBACK_DAYS)).isoformat()  # no Spark job: avoids waiting for executors after warehouse work
+            (spark.sql(select_sql.format(lo=f"DATE'{cutoff}'")).write.mode("overwrite")
+                .option("replaceWhere", f"event_date >= '{cutoff}'").option("mergeSchema", "true")
+                .saveAsTable(tbl))
+            spark.sql(f"DELETE FROM {tbl} WHERE event_date < current_date() - INTERVAL {window_days} DAYS")
+            mode = f"incremental from {cutoff}"
+        CACHE_SECONDS[name] = round(_t.time() - t0, 1)
+        print(f"  ▸ cache {name}: {mode} in {CACHE_SECONDS[name]}s")
+        return tbl
+    except Exception as exc:
+        CACHE_SECONDS[name] = round(_t.time() - t0, 1)
+        print(f"  ⚠️ cache {name} unavailable, reading {source}: {str(exc)[:200]}")
+        return source
+
+
+
+_VS_AUDIT_SQL = f"""
+    SELECT event_date, event_time, service_name, action_name, workspace_id,
+           named_struct('email', user_identity.email) AS user_identity,
+           named_struct('acting_resource_type', identity_metadata.acting_resource_type) AS identity_metadata,
+           map_filter(request_params, (k, v) -> k = 'name') AS request_params,
+           named_struct('status_code', response.status_code) AS response
+    FROM system.access.audit
+    WHERE service_name = 'vectorSearch' AND action_name IN {_VS_DATA_PLANE_ACTIONS}
+      AND event_date >= {{lo}}"""
+VS_AUDIT_SRC = _cached_source("vs_audit", _VS_AUDIT_SQL, USAGE_DAYS, "system.access.audit")
+
 print(f"▸ Querying system.access.audit vectorSearch usage (last {USAGE_DAYS}d) ...")
 vs_usage_raw = _spark_rows(f"""
     SELECT CAST(event_date AS STRING)                                  AS usage_date,
@@ -793,7 +1002,7 @@ vs_usage_raw = _spark_rows(f"""
            SUM(CASE WHEN CAST(response.status_code AS INT) = 429
                     THEN 1 ELSE 0 END)                                 AS throttled_count,
            COUNT(DISTINCT user_identity.email)                         AS distinct_callers
-    FROM system.access.audit
+    FROM {VS_AUDIT_SRC}
     WHERE service_name = 'vectorSearch'
       AND action_name IN {_VS_DATA_PLANE_ACTIONS}
       AND event_date >= current_date() - INTERVAL {USAGE_DAYS} DAYS
@@ -817,7 +1026,7 @@ vs_errors_raw = _spark_rows(f"""
            action_name                                 AS action,
            CAST(response.status_code AS INT)           AS status_code,
            COUNT(*)                                    AS error_count
-    FROM system.access.audit
+    FROM {VS_AUDIT_SRC}
     WHERE service_name = 'vectorSearch'
       AND action_name IN {_VS_DATA_PLANE_ACTIONS}
       AND event_date >= current_date() - INTERVAL {USAGE_DAYS} DAYS
@@ -848,7 +1057,7 @@ vs_cc_raw = _spark_rows(f"""
            SUM(CASE WHEN CAST(response.status_code AS INT) >= 400 THEN 1 ELSE 0 END) AS error_count,
            SUM(CASE WHEN CAST(response.status_code AS INT) = 429 THEN 1 ELSE 0 END) AS throttled_count,
            COUNT(DISTINCT user_identity.email)         AS distinct_callers
-    FROM system.access.audit
+    FROM {VS_AUDIT_SRC}
     WHERE service_name = 'vectorSearch'
       AND action_name IN {_VS_DATA_PLANE_ACTIONS}
       AND event_date >= current_date() - INTERVAL {USAGE_DAYS} DAYS
@@ -873,7 +1082,7 @@ vs_callers_raw = _spark_rows(f"""
                SUM(CASE WHEN CAST(response.status_code AS INT) >= 400
                         THEN 1 ELSE 0 END)                             AS error_count,
                CAST(MAX(event_time) AS STRING)                         AS last_seen
-        FROM system.access.audit
+        FROM {VS_AUDIT_SRC}
         WHERE service_name = 'vectorSearch'
           AND action_name IN {_VS_DATA_PLANE_ACTIONS}
           AND event_date >= current_date() - INTERVAL {USAGE_DAYS} DAYS
@@ -911,158 +1120,7 @@ LB_PROJECT_WS_CTE = """
         GROUP BY usage_metadata.project_id
     )"""
 
-# Lakebase connections + database size, per project/branch/endpoint per day.
-# gauges are sampled per compute; sum across databases and computes per sample,
-# then take avg/max of that per-sample total over the day.
-print(f"▸ Querying system.lakebase.database_gauges health (last {LB_HEALTH_DAYS}d) ...")
-lb_health_raw = _spark_rows(f"""
-    WITH {LB_PROJECT_WS_CTE},
-    per_sample AS (
-        SELECT CAST(g.ts AS DATE)                                                       AS usage_date,
-               COALESCE(NULLIF(CAST(g.workspace_id AS STRING), ''), pw.workspace_id, '') AS workspace_id,
-               COALESCE(g.project_id, '')                                               AS project_id,
-               COALESCE(g.project_name, '')                                             AS project_name,
-               COALESCE(g.branch_id, '')                                                AS branch_id,
-               COALESCE(g.branch_name, '')                                              AS branch_name,
-               COALESCE(g.endpoint_id, '')                                              AS endpoint_id,
-               COALESCE(g.endpoint_name, '')                                            AS endpoint_name,
-               g.ts                                                                     AS ts,
-               SUM(COALESCE(g.numbackends, 0))                                          AS conns,
-               SUM(COALESCE(g.size, 0))                                                 AS db_bytes
-        FROM system.lakebase.database_gauges g
-        LEFT JOIN project_ws pw ON pw.project_id = g.project_id
-        WHERE g.ts >= current_timestamp() - INTERVAL {LB_HEALTH_DAYS} DAYS
-        GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
-    )
-    SELECT CAST(usage_date AS STRING)     AS usage_date,
-           workspace_id, project_id, project_name, branch_id, branch_name,
-           endpoint_id, endpoint_name,
-           ROUND(AVG(conns), 2)           AS avg_connections,
-           MAX(conns)                     AS max_connections,
-           MAX(db_bytes)                  AS max_db_size_bytes
-    FROM per_sample
-    GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
-""", "Lakebase health gauges")
-_n_lb_health = _write_snapshot(lb_health_raw, LB_HEALTH_SCHEMA, LB_HEALTH_TABLE, lambda r: (
-    _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
-    _s(r["branch_id"]), _s(r["branch_name"]), _s(r["endpoint_id"]), _s(r["endpoint_name"]),
-    _f(r["avg_connections"]), _n(r["max_connections"]), _n(r["max_db_size_bytes"]), now,
-))
-
-# COMMAND ----------
-
-# Lakebase wait events. wait_event_counters rows are per-interval deltas
-# (previous_ts → ts), so SUM over the window is the true total. Top N per workspace.
-print(f"▸ Querying system.lakebase.wait_event_counters (last {WAIT_DAYS}d) ...")
-lb_wait_raw = _spark_rows(f"""
-    WITH {LB_PROJECT_WS_CTE},
-    agg AS (
-        SELECT COALESCE(NULLIF(CAST(w.workspace_id AS STRING), ''), pw.workspace_id, '') AS workspace_id,
-               COALESCE(w.project_id, '')                   AS project_id,
-               COALESCE(w.project_name, '')                 AS project_name,
-               COALESCE(w.branch_name, '')                  AS branch_name,
-               COALESCE(w.wait_class_name, 'unknown')       AS wait_class_name,
-               COALESCE(w.wait_event_name, 'unknown')       AS wait_event_name,
-               SUM(COALESCE(w.wait_event_count, 0))         AS wait_event_count,
-               SUM(COALESCE(w.wait_event_time, 0))          AS wait_event_time
-        FROM system.lakebase.wait_event_counters w
-        LEFT JOIN project_ws pw ON pw.project_id = w.project_id
-        WHERE w.ts >= current_timestamp() - INTERVAL {WAIT_DAYS} DAYS
-        GROUP BY 1, 2, 3, 4, 5, 6
-    )
-    SELECT workspace_id, project_id, project_name, branch_name, wait_class_name,
-           wait_event_name, wait_event_count, wait_event_time
-    FROM (
-        SELECT agg.*,
-               ROW_NUMBER() OVER (PARTITION BY workspace_id
-                                  ORDER BY wait_event_time DESC) AS rn
-        FROM agg
-    ) ranked
-    WHERE rn <= {LB_WAITS_PER_WORKSPACE}
-""", "Lakebase wait events")
-_n_lb_wait = _write_snapshot(lb_wait_raw, LB_WAIT_SCHEMA, LB_WAIT_TABLE, lambda r: (
-    _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]), _s(r["branch_name"]),
-    _s(r["wait_class_name"]), _s(r["wait_event_name"]),
-    _n(r["wait_event_count"]), _f(r["wait_event_time"]), now,
-))
-
-# COMMAND ----------
-
-# Session and transaction health. database_counters / compute_counters rows are
-# per-interval deltas (previous_ts → ts, ~30 s), so SUM per day is the day's total.
 LB_TOP_QUERIES_PER_WORKSPACE = 25
-print(f"▸ Querying system.lakebase.database_counters + compute_counters (last {LB_HEALTH_DAYS}d) ...")
-lb_session_raw = _spark_rows(f"""
-    WITH {LB_PROJECT_WS_CTE},
-    dbc AS (
-        SELECT CAST(c.ts AS DATE) AS usage_date, c.project_id, COALESCE(c.branch_id, '') AS branch_id,
-               MAX(NULLIF(CAST(c.workspace_id AS STRING), '')) AS workspace_id,
-               MAX(c.project_name) AS project_name, MAX(c.branch_name) AS branch_name,
-               SUM(COALESCE(c.xact_commit, 0))          AS xact_commit,
-               SUM(COALESCE(c.xact_rollback, 0))        AS xact_rollback,
-               SUM(COALESCE(c.deadlocks, 0))            AS deadlocks,
-               SUM(COALESCE(c.sessions_established, 0)) AS sessions_established,
-               SUM(COALESCE(c.sessions_fatal, 0))       AS sessions_fatal,
-               SUM(COALESCE(c.sessions_killed, 0))      AS sessions_killed,
-               SUM(COALESCE(c.sessions_abandoned, 0))   AS sessions_abandoned
-        FROM system.lakebase.database_counters c
-        WHERE c.ts >= current_timestamp() - INTERVAL {LB_HEALTH_DAYS} DAYS
-        GROUP BY 1, 2, 3
-    ),
-    cc AS (
-        SELECT CAST(k.ts AS DATE) AS usage_date, k.project_id, COALESCE(k.branch_id, '') AS branch_id,
-               SUM(COALESCE(k.host_cpu_seconds, 0))                AS cpu_seconds,
-               SUM(COALESCE(k.backpressure_throttling_seconds, 0)) AS backpressure_seconds
-        FROM system.lakebase.compute_counters k
-        WHERE k.ts >= current_timestamp() - INTERVAL {LB_HEALTH_DAYS} DAYS
-        GROUP BY 1, 2, 3
-    )
-    SELECT CAST(d.usage_date AS STRING) AS usage_date,
-           COALESCE(d.workspace_id, pw.workspace_id, '') AS workspace_id,
-           COALESCE(d.project_id, '') AS project_id, COALESCE(d.project_name, '') AS project_name,
-           d.branch_id, COALESCE(d.branch_name, '') AS branch_name,
-           d.xact_commit, d.xact_rollback, d.deadlocks, d.sessions_established, d.sessions_fatal,
-           d.sessions_killed, d.sessions_abandoned,
-           ROUND(COALESCE(cc.cpu_seconds, 0), 2) AS cpu_seconds,
-           ROUND(COALESCE(cc.backpressure_seconds, 0), 2) AS backpressure_seconds
-    FROM dbc d
-    LEFT JOIN cc ON cc.usage_date = d.usage_date AND cc.project_id = d.project_id AND cc.branch_id = d.branch_id
-    LEFT JOIN project_ws pw ON pw.project_id = d.project_id
-""", "Lakebase session health")
-_n_lb_session = _write_snapshot(lb_session_raw, LB_SESSION_SCHEMA, LB_SESSION_TABLE, lambda r: (
-    _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
-    _s(r["branch_id"]), _s(r["branch_name"]),
-    _n(r["xact_commit"]), _n(r["xact_rollback"]), _n(r["deadlocks"]), _n(r["sessions_established"]),
-    _n(r["sessions_fatal"]), _n(r["sessions_killed"]), _n(r["sessions_abandoned"]),
-    _f(r["cpu_seconds"]), _f(r["backpressure_seconds"]), now,
-))
-
-# COMMAND ----------
-
-# Postgres errors by SQLSTATE (ERROR / FATAL / PANIC). One sample message per group.
-print(f"▸ Querying system.lakebase.postgres_logs errors (last {WAIT_DAYS}d) ...")
-lb_errors_raw = _spark_rows(f"""
-    WITH {LB_PROJECT_WS_CTE}
-    SELECT CAST(CAST(l.ts AS DATE) AS STRING)                                         AS usage_date,
-           COALESCE(NULLIF(CAST(l.workspace_id AS STRING), ''), pw.workspace_id, '')  AS workspace_id,
-           COALESCE(l.project_id, '')                                                 AS project_id,
-           COALESCE(MAX(l.project_name), '')                                          AS project_name,
-           COALESCE(l.branch_name, '')                                                AS branch_name,
-           l.severity                                                                 AS severity,
-           COALESCE(l.sqlstate, '')                                                   AS sqlstate,
-           COUNT(*)                                                                   AS error_count,
-           SUBSTRING(MAX(l.message), 1, 300)                                          AS sample_message
-    FROM system.lakebase.postgres_logs l
-    LEFT JOIN project_ws pw ON pw.project_id = l.project_id
-    WHERE l.ts >= current_timestamp() - INTERVAL {WAIT_DAYS} DAYS
-      AND l.severity IN ('ERROR', 'FATAL', 'PANIC')
-    GROUP BY 1, 2, 3, 5, 6, 7
-""", "Lakebase postgres errors")
-_n_lb_errors = _write_snapshot(lb_errors_raw, LB_ERRORS_SCHEMA, LB_ERRORS_TABLE, lambda r: (
-    _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
-    _s(r["branch_name"]), _s(r["severity"]), _s(r["sqlstate"]), _n(r["error_count"]),
-    _s(r["sample_message"]), now,
-))
 
 # COMMAND ----------
 
@@ -1195,6 +1253,181 @@ _n_lb_uc = _write_snapshot(_lb_uc, LB_UC_CATALOGS_SCHEMA, LB_UC_CATALOGS_TABLE, 
 
 # COMMAND ----------
 
+# The Lakebase daily roll-ups run LAST, on the SQL warehouse. While the notebook waits
+# on the warehouse its serverless compute releases idle executors, and the next Spark
+# step that needs them waited 1-3 min to get them back (that stall hit the health
+# write, the errors write, a trivial SELECT, then the top-queries scan as each one was
+# moved). With all Spark work done before this block, nothing waits for executors.
+
+# Lakebase connections + database size, per project/branch/endpoint per day.
+# gauges are sampled per compute; sum across databases and computes per sample,
+# then take avg/max of that per-sample total over the day.
+LBH_WINDOW = _daily_window(LB_HEALTH_TABLE, LB_HEALTH_DAYS)
+print(f"▸ Querying system.lakebase.database_gauges health ({LBH_WINDOW[0]}, last {LB_HEALTH_DAYS}d) ...")
+_LBH_SQL = f"""
+    WITH {LB_PROJECT_WS_CTE},
+    per_sample AS (
+        SELECT CAST(g.ts AS DATE)                                                       AS usage_date,
+               COALESCE(NULLIF(CAST(g.workspace_id AS STRING), ''), pw.workspace_id, '') AS workspace_id,
+               COALESCE(g.project_id, '')                                               AS project_id,
+               COALESCE(g.project_name, '')                                             AS project_name,
+               COALESCE(g.branch_id, '')                                                AS branch_id,
+               COALESCE(g.branch_name, '')                                              AS branch_name,
+               COALESCE(g.endpoint_id, '')                                              AS endpoint_id,
+               COALESCE(g.endpoint_name, '')                                            AS endpoint_name,
+               g.ts                                                                     AS ts,
+               SUM(COALESCE(g.numbackends, 0))                                          AS conns,
+               SUM(COALESCE(g.size, 0))                                                 AS db_bytes
+        FROM system.lakebase.database_gauges g
+        LEFT JOIN project_ws pw ON pw.project_id = g.project_id
+        WHERE g.ts >= {LBH_WINDOW[1]}
+        GROUP BY 1, 2, 3, 4, 5, 6, 7, 8, 9
+    )
+    SELECT CAST(usage_date AS STRING)     AS usage_date,
+           workspace_id, project_id, project_name, branch_id, branch_name,
+           endpoint_id, endpoint_name,
+           ROUND(AVG(conns), 2)           AS avg_connections,
+           MAX(conns)                     AS max_connections,
+           MAX(db_bytes)                  AS max_db_size_bytes
+    FROM per_sample
+    GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
+"""
+_n_lb_health = _warehouse_write_daily(LB_HEALTH_TABLE, LB_HEALTH_SCHEMA, _LBH_SQL, LBH_WINDOW, LB_HEALTH_DAYS, "Lakebase health gauges")
+if _n_lb_health is None:
+    lb_health_raw = _warehouse_rows(_LBH_SQL, "Lakebase health gauges")
+    _n_lb_health = _write_daily(lb_health_raw, LB_HEALTH_SCHEMA, LB_HEALTH_TABLE, lambda r: (
+        _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
+        _s(r["branch_id"]), _s(r["branch_name"]), _s(r["endpoint_id"]), _s(r["endpoint_name"]),
+        _f(r["avg_connections"]), _n(r["max_connections"]), _n(r["max_db_size_bytes"]), now,
+    ), LBH_WINDOW, LB_HEALTH_DAYS)
+
+# COMMAND ----------
+
+# Lakebase wait events. wait_event_counters rows are per-interval deltas
+# (previous_ts → ts), so SUM over the window is the true total. Top N per workspace.
+print(f"▸ Querying system.lakebase.wait_event_counters (last {WAIT_DAYS}d) ...")
+_LBW_SQL = f"""
+    WITH {LB_PROJECT_WS_CTE},
+    agg AS (
+        SELECT COALESCE(NULLIF(CAST(w.workspace_id AS STRING), ''), pw.workspace_id, '') AS workspace_id,
+               COALESCE(w.project_id, '')                   AS project_id,
+               COALESCE(w.project_name, '')                 AS project_name,
+               COALESCE(w.branch_name, '')                  AS branch_name,
+               COALESCE(w.wait_class_name, 'unknown')       AS wait_class_name,
+               COALESCE(w.wait_event_name, 'unknown')       AS wait_event_name,
+               SUM(COALESCE(w.wait_event_count, 0))         AS wait_event_count,
+               SUM(COALESCE(w.wait_event_time, 0))          AS wait_event_time
+        FROM system.lakebase.wait_event_counters w
+        LEFT JOIN project_ws pw ON pw.project_id = w.project_id
+        WHERE w.ts >= current_timestamp() - INTERVAL {WAIT_DAYS} DAYS
+        GROUP BY 1, 2, 3, 4, 5, 6
+    )
+    SELECT workspace_id, project_id, project_name, branch_name, wait_class_name,
+           wait_event_name, wait_event_count, wait_event_time
+    FROM (
+        SELECT agg.*,
+               ROW_NUMBER() OVER (PARTITION BY workspace_id
+                                  ORDER BY wait_event_time DESC) AS rn
+        FROM agg
+    ) ranked
+    WHERE rn <= {LB_WAITS_PER_WORKSPACE}
+"""
+_n_lb_wait = _warehouse_overwrite(LB_WAIT_TABLE, LB_WAIT_SCHEMA, _LBW_SQL, "Lakebase wait events")
+if _n_lb_wait is None:
+    lb_wait_raw = _warehouse_rows(_LBW_SQL, "Lakebase wait events")
+    _n_lb_wait = _write_snapshot(lb_wait_raw, LB_WAIT_SCHEMA, LB_WAIT_TABLE, lambda r: (
+        _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]), _s(r["branch_name"]),
+        _s(r["wait_class_name"]), _s(r["wait_event_name"]),
+        _n(r["wait_event_count"]), _f(r["wait_event_time"]), now,
+    ))
+
+# COMMAND ----------
+
+# Session and transaction health. database_counters / compute_counters rows are
+# per-interval deltas (previous_ts → ts, ~30 s), so SUM per day is the day's total.
+LBS_WINDOW = _daily_window(LB_SESSION_TABLE, LB_HEALTH_DAYS)
+print(f"▸ Querying system.lakebase.database_counters + compute_counters ({LBS_WINDOW[0]}, last {LB_HEALTH_DAYS}d) ...")
+_LBS_SQL = f"""
+    WITH {LB_PROJECT_WS_CTE},
+    dbc AS (
+        SELECT CAST(c.ts AS DATE) AS usage_date, c.project_id, COALESCE(c.branch_id, '') AS branch_id,
+               MAX(NULLIF(CAST(c.workspace_id AS STRING), '')) AS workspace_id,
+               MAX(c.project_name) AS project_name, MAX(c.branch_name) AS branch_name,
+               SUM(COALESCE(c.xact_commit, 0))          AS xact_commit,
+               SUM(COALESCE(c.xact_rollback, 0))        AS xact_rollback,
+               SUM(COALESCE(c.deadlocks, 0))            AS deadlocks,
+               SUM(COALESCE(c.sessions_established, 0)) AS sessions_established,
+               SUM(COALESCE(c.sessions_fatal, 0))       AS sessions_fatal,
+               SUM(COALESCE(c.sessions_killed, 0))      AS sessions_killed,
+               SUM(COALESCE(c.sessions_abandoned, 0))   AS sessions_abandoned
+        FROM system.lakebase.database_counters c
+        WHERE c.ts >= {LBS_WINDOW[1]}
+        GROUP BY 1, 2, 3
+    ),
+    cc AS (
+        SELECT CAST(k.ts AS DATE) AS usage_date, k.project_id, COALESCE(k.branch_id, '') AS branch_id,
+               SUM(COALESCE(k.host_cpu_seconds, 0))                AS cpu_seconds,
+               SUM(COALESCE(k.backpressure_throttling_seconds, 0)) AS backpressure_seconds
+        FROM system.lakebase.compute_counters k
+        WHERE k.ts >= {LBS_WINDOW[1]}
+        GROUP BY 1, 2, 3
+    )
+    SELECT CAST(d.usage_date AS STRING) AS usage_date,
+           COALESCE(d.workspace_id, pw.workspace_id, '') AS workspace_id,
+           COALESCE(d.project_id, '') AS project_id, COALESCE(d.project_name, '') AS project_name,
+           d.branch_id, COALESCE(d.branch_name, '') AS branch_name,
+           d.xact_commit, d.xact_rollback, d.deadlocks, d.sessions_established, d.sessions_fatal,
+           d.sessions_killed, d.sessions_abandoned,
+           ROUND(COALESCE(cc.cpu_seconds, 0), 2) AS cpu_seconds,
+           ROUND(COALESCE(cc.backpressure_seconds, 0), 2) AS backpressure_seconds
+    FROM dbc d
+    LEFT JOIN cc ON cc.usage_date = d.usage_date AND cc.project_id = d.project_id AND cc.branch_id = d.branch_id
+    LEFT JOIN project_ws pw ON pw.project_id = d.project_id
+"""
+_n_lb_session = _warehouse_write_daily(LB_SESSION_TABLE, LB_SESSION_SCHEMA, _LBS_SQL, LBS_WINDOW, LB_HEALTH_DAYS, "Lakebase session health")
+if _n_lb_session is None:
+    lb_session_raw = _warehouse_rows(_LBS_SQL, "Lakebase session health")
+    _n_lb_session = _write_daily(lb_session_raw, LB_SESSION_SCHEMA, LB_SESSION_TABLE, lambda r: (
+        _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
+        _s(r["branch_id"]), _s(r["branch_name"]),
+        _n(r["xact_commit"]), _n(r["xact_rollback"]), _n(r["deadlocks"]), _n(r["sessions_established"]),
+        _n(r["sessions_fatal"]), _n(r["sessions_killed"]), _n(r["sessions_abandoned"]),
+        _f(r["cpu_seconds"]), _f(r["backpressure_seconds"]), now,
+    ), LBS_WINDOW, LB_HEALTH_DAYS)
+
+# COMMAND ----------
+
+# Postgres errors by SQLSTATE (ERROR / FATAL / PANIC). One sample message per group.
+LBE_WINDOW = _daily_window(LB_ERRORS_TABLE, WAIT_DAYS)
+print(f"▸ Querying system.lakebase.postgres_logs errors ({LBE_WINDOW[0]}, last {WAIT_DAYS}d) ...")
+_LBE_SQL = f"""
+    WITH {LB_PROJECT_WS_CTE}
+    SELECT CAST(CAST(l.ts AS DATE) AS STRING)                                         AS usage_date,
+           COALESCE(NULLIF(CAST(l.workspace_id AS STRING), ''), pw.workspace_id, '')  AS workspace_id,
+           COALESCE(l.project_id, '')                                                 AS project_id,
+           COALESCE(MAX(l.project_name), '')                                          AS project_name,
+           COALESCE(l.branch_name, '')                                                AS branch_name,
+           l.severity                                                                 AS severity,
+           COALESCE(l.sqlstate, '')                                                   AS sqlstate,
+           COUNT(*)                                                                   AS error_count,
+           SUBSTRING(MAX(l.message), 1, 300)                                          AS sample_message
+    FROM system.lakebase.postgres_logs l
+    LEFT JOIN project_ws pw ON pw.project_id = l.project_id
+    WHERE l.ts >= {LBE_WINDOW[1]}
+      AND l.severity IN ('ERROR', 'FATAL', 'PANIC')
+    GROUP BY 1, 2, 3, 5, 6, 7
+"""
+_n_lb_errors = _warehouse_write_daily(LB_ERRORS_TABLE, LB_ERRORS_SCHEMA, _LBE_SQL, LBE_WINDOW, WAIT_DAYS, "Lakebase postgres errors")
+if _n_lb_errors is None:
+    lb_errors_raw = _warehouse_rows(_LBE_SQL, "Lakebase postgres errors")
+    _n_lb_errors = _write_daily(lb_errors_raw, LB_ERRORS_SCHEMA, LB_ERRORS_TABLE, lambda r: (
+        _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
+        _s(r["branch_name"]), _s(r["severity"]), _s(r["sqlstate"]), _n(r["error_count"]),
+        _s(r["sample_message"]), now,
+    ), LBE_WINDOW, WAIT_DAYS)
+
+# COMMAND ----------
+
 # MAGIC %md
 # MAGIC ## Summary
 
@@ -1207,6 +1440,7 @@ result = {
     "lakebase_instances": len(lb_instances),
     "kb_billing_rows": len(all_billing_rows),
     "kb_billing_mode": KB_MODE_WRITTEN,
+    "cache_seconds": CACHE_SECONDS,
     "kb_billing_cutoff": KB_CUTOFF,
     "vs_index_usage_rows": _n_vs_usage,
     "vs_index_caller_rows": _n_vs_callers,
