@@ -45,7 +45,8 @@ def test_principals_combine_service_grants_and_gateway_requesters():
 
 def test_requesters_query_is_gateway_only_and_windowed():
     from backend.services import access_service as svc
-    with patch("backend.services.gateway_service._execute_system_sql", return_value=[]) as sql:
+    with patch.object(svc, "_ug_requesters_from_lakebase", return_value=None), \
+         patch("backend.services.gateway_service._execute_system_sql", return_value=[]) as sql:
         assert svc._ug_requesters(14) == []
     text = sql.call_args.args[0]
     assert "system.ai_gateway.usage" in text
@@ -56,8 +57,80 @@ def test_requesters_query_is_gateway_only_and_windowed():
 def test_requester_failure_degrades_to_grants_only():
     from backend.services import access_service as svc
     with patch.object(svc, "_ug_service_targets", return_value=[]), \
+         patch.object(svc, "_ug_requesters_from_lakebase", return_value=None), \
          patch("backend.services.gateway_service._execute_system_sql", side_effect=Exception("no access")):
         assert svc.get_all_principals() == []
+
+
+def test_requesters_summed_from_the_job_table_for_the_window():
+    import datetime as dt
+    from backend.services import access_service as svc
+    rows = [{"requester": "ana@example.com", "services_used": 3, "request_count": 40,
+             "last_active": dt.datetime(2026, 12, 8, 9, 30, tzinfo=dt.timezone.utc)}]
+    with patch("backend.database.execute_query", return_value=rows) as q, \
+         patch("backend.services.gateway_service._execute_system_sql") as live:
+        out = svc._ug_requesters(28)
+    live.assert_not_called()
+    sql, params = q.call_args.args
+    assert "FROM uag_requester_service_daily" in sql and "COUNT(DISTINCT service_name)" in sql
+    assert "usage_date >= CURRENT_DATE - %s" in sql and params == (28,)
+    assert out[0]["last_active"] == "2026-12-08T09:30:00+00:00"
+
+
+def test_requesters_fall_back_to_live_when_table_missing_unsynced_or_window_too_long():
+    from backend.services import access_service as svc
+    live_rows = [{"requester": "bo@example.com", "services_used": 1, "request_count": 2, "last_active": ""}]
+    with patch("backend.services.gateway_service._execute_system_sql", return_value=live_rows) as live:
+        with patch("backend.database.execute_query", side_effect=Exception("relation missing")):
+            assert svc._ug_requesters(28) == live_rows
+        with patch("backend.database.execute_query", return_value=[]):  # empty table: not synced yet
+            assert svc._ug_requesters(28) == live_rows
+        with patch("backend.database.execute_query") as q:  # longer than the table keeps
+            assert svc._ug_requesters(120) == live_rows
+            q.assert_not_called()
+    assert live.call_count == 3
+
+
+def test_requesters_empty_window_on_a_synced_table_is_not_a_fallback():
+    from backend.services import access_service as svc
+    with patch("backend.database.execute_query", side_effect=[[], [{"?column?": 1}]]), \
+         patch("backend.services.gateway_service._execute_system_sql") as live:
+        assert svc._ug_requesters(7) == []
+    live.assert_not_called()
+
+
+def test_stale_grants_are_served_while_a_background_read_refreshes_them():
+    import time
+    from backend.services import access_service as svc
+    old = [("c.s.m", "model_service", {"grants": [{"principal": "old", "privileges": ["EXECUTE"]}]})]
+    new = [("c.s.m", "model_service", {"grants": [{"principal": "new", "privileges": ["EXECUTE"]}]})]
+    svc._grants_cache = (time.time() - svc._GRANTS_TTL_S - 1, old)
+    started = []
+    with patch.object(svc, "_read_service_grants", return_value=new), \
+         patch.object(svc.threading, "Thread") as th:
+        th.return_value.start.side_effect = lambda: started.append(1)
+        assert svc._service_grants() is old          # no wait on the page
+        assert started == [1]                        # refresh kicked off
+        th.call_args.kwargs["target"]()              # run the refresh
+    assert svc._grants_cache[1] == new
+
+
+def test_fresh_grants_are_not_reread_and_first_read_is_cached():
+    from backend.services import access_service as svc
+    res = [("c.s.m", "model_service", {"grants": []})]
+    with patch.object(svc, "_read_service_grants", return_value=res) as rd:
+        assert svc._service_grants() == res
+        assert svc._service_grants() == res
+    rd.assert_called_once()
+
+
+def test_an_empty_grants_read_does_not_replace_a_good_one():
+    import time
+    from backend.services import access_service as svc
+    good = [("c.s.m", "model_service", {"grants": []})]
+    svc._grants_cache = (time.time() - 1000, good)
+    with patch.object(svc, "_read_service_grants", return_value=[]):
+        assert svc.refresh_service_grants() == good
 
 
 def test_service_targets_busiest_first_and_map_kinds():
