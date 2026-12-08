@@ -828,6 +828,45 @@ def _write_daily(rows, schema, table: str, to_row, window, full_days: int) -> in
     return len(data)
 
 
+def _warehouse_write_daily(table: str, schema, query_sql: str, window, full_days: int, label: str):
+    """3-day refresh of a daily table in ONE warehouse statement:
+    INSERT INTO <table> REPLACE WHERE usage_date >= cutoff SELECT <the query>, then the
+    trim. No rows pass through the notebook: writing them from here stalled ~100 s on
+    roughly one table per run (in the notebook's write job, before the commit).
+    Columns are cast to the table's schema in order, with the same null handling as
+    the notebook path (strings '' , numbers 0). Returns the rows written, or None when
+    the caller should use the notebook path instead (full reload, or any failure)."""
+    import time as _t
+    mode, _lo, cutoff = window
+    if mode != "incremental":
+        return None
+    cols = []
+    for f in schema.fields:
+        if f.name == "discovered_at":
+            cols.append("current_timestamp() AS discovered_at")
+        elif isinstance(f.dataType, StringType):
+            cols.append(f"COALESCE(CAST({f.name} AS STRING), '') AS {f.name}")
+        elif isinstance(f.dataType, DoubleType):
+            cols.append(f"COALESCE(CAST({f.name} AS DOUBLE), 0.0) AS {f.name}")
+        elif isinstance(f.dataType, (LongType, IntegerType)):
+            cols.append(f"COALESCE(CAST({f.name} AS BIGINT), 0) AS {f.name}")
+        else:
+            return None   # a type this mapping doesn't cover: use the notebook path
+    t0 = _t.time()
+    res = _execute_sql(f"""INSERT INTO {table} REPLACE WHERE usage_date >= '{cutoff}'
+                           SELECT {', '.join(cols)} FROM ({query_sql}) q""", strict=True)
+    if res is None:
+        print(f"  ↺ {label}: warehouse write failed — using the notebook path")
+        return None
+    n = int((res[0] if res else {}).get("num_inserted_rows") or 0)
+    t1 = _t.time()
+    _execute_sql(f"DELETE FROM {table} WHERE usage_date < CAST(current_date() - INTERVAL {full_days} DAYS AS STRING)",
+                 strict=True)
+    print(f"✅ Replaced {n} rows from {cutoff} in {table} on the SQL warehouse — "
+          f"query + write {t1 - t0:.1f}s, trim {_t.time() - t1:.1f}s")
+    return n
+
+
 def _write_snapshot(rows, schema, table: str, to_row) -> int:
     """Write a query result to Delta, or fall back to _empty_or_keep."""
     if rows:
@@ -1058,7 +1097,7 @@ LB_PROJECT_WS_CTE = """
 # then take avg/max of that per-sample total over the day.
 LBH_WINDOW = _daily_window(LB_HEALTH_TABLE, LB_HEALTH_DAYS)
 print(f"▸ Querying system.lakebase.database_gauges health ({LBH_WINDOW[0]}, last {LB_HEALTH_DAYS}d) ...")
-lb_health_raw = _warehouse_rows(f"""
+_LBH_SQL = f"""
     WITH {LB_PROJECT_WS_CTE},
     per_sample AS (
         SELECT CAST(g.ts AS DATE)                                                       AS usage_date,
@@ -1085,12 +1124,15 @@ lb_health_raw = _warehouse_rows(f"""
            MAX(db_bytes)                  AS max_db_size_bytes
     FROM per_sample
     GROUP BY 1, 2, 3, 4, 5, 6, 7, 8
-""", "Lakebase health gauges")
-_n_lb_health = _write_daily(lb_health_raw, LB_HEALTH_SCHEMA, LB_HEALTH_TABLE, lambda r: (
-    _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
-    _s(r["branch_id"]), _s(r["branch_name"]), _s(r["endpoint_id"]), _s(r["endpoint_name"]),
-    _f(r["avg_connections"]), _n(r["max_connections"]), _n(r["max_db_size_bytes"]), now,
-), LBH_WINDOW, LB_HEALTH_DAYS)
+"""
+_n_lb_health = _warehouse_write_daily(LB_HEALTH_TABLE, LB_HEALTH_SCHEMA, _LBH_SQL, LBH_WINDOW, LB_HEALTH_DAYS, "Lakebase health gauges")
+if _n_lb_health is None:
+    lb_health_raw = _warehouse_rows(_LBH_SQL, "Lakebase health gauges")
+    _n_lb_health = _write_daily(lb_health_raw, LB_HEALTH_SCHEMA, LB_HEALTH_TABLE, lambda r: (
+        _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
+        _s(r["branch_id"]), _s(r["branch_name"]), _s(r["endpoint_id"]), _s(r["endpoint_name"]),
+        _f(r["avg_connections"]), _n(r["max_connections"]), _n(r["max_db_size_bytes"]), now,
+    ), LBH_WINDOW, LB_HEALTH_DAYS)
 
 # COMMAND ----------
 
@@ -1136,7 +1178,7 @@ _n_lb_wait = _write_snapshot(lb_wait_raw, LB_WAIT_SCHEMA, LB_WAIT_TABLE, lambda 
 LB_TOP_QUERIES_PER_WORKSPACE = 25
 LBS_WINDOW = _daily_window(LB_SESSION_TABLE, LB_HEALTH_DAYS)
 print(f"▸ Querying system.lakebase.database_counters + compute_counters ({LBS_WINDOW[0]}, last {LB_HEALTH_DAYS}d) ...")
-lb_session_raw = _warehouse_rows(f"""
+_LBS_SQL = f"""
     WITH {LB_PROJECT_WS_CTE},
     dbc AS (
         SELECT CAST(c.ts AS DATE) AS usage_date, c.project_id, COALESCE(c.branch_id, '') AS branch_id,
@@ -1172,21 +1214,24 @@ lb_session_raw = _warehouse_rows(f"""
     FROM dbc d
     LEFT JOIN cc ON cc.usage_date = d.usage_date AND cc.project_id = d.project_id AND cc.branch_id = d.branch_id
     LEFT JOIN project_ws pw ON pw.project_id = d.project_id
-""", "Lakebase session health")
-_n_lb_session = _write_daily(lb_session_raw, LB_SESSION_SCHEMA, LB_SESSION_TABLE, lambda r: (
-    _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
-    _s(r["branch_id"]), _s(r["branch_name"]),
-    _n(r["xact_commit"]), _n(r["xact_rollback"]), _n(r["deadlocks"]), _n(r["sessions_established"]),
-    _n(r["sessions_fatal"]), _n(r["sessions_killed"]), _n(r["sessions_abandoned"]),
-    _f(r["cpu_seconds"]), _f(r["backpressure_seconds"]), now,
-), LBS_WINDOW, LB_HEALTH_DAYS)
+"""
+_n_lb_session = _warehouse_write_daily(LB_SESSION_TABLE, LB_SESSION_SCHEMA, _LBS_SQL, LBS_WINDOW, LB_HEALTH_DAYS, "Lakebase session health")
+if _n_lb_session is None:
+    lb_session_raw = _warehouse_rows(_LBS_SQL, "Lakebase session health")
+    _n_lb_session = _write_daily(lb_session_raw, LB_SESSION_SCHEMA, LB_SESSION_TABLE, lambda r: (
+        _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
+        _s(r["branch_id"]), _s(r["branch_name"]),
+        _n(r["xact_commit"]), _n(r["xact_rollback"]), _n(r["deadlocks"]), _n(r["sessions_established"]),
+        _n(r["sessions_fatal"]), _n(r["sessions_killed"]), _n(r["sessions_abandoned"]),
+        _f(r["cpu_seconds"]), _f(r["backpressure_seconds"]), now,
+    ), LBS_WINDOW, LB_HEALTH_DAYS)
 
 # COMMAND ----------
 
 # Postgres errors by SQLSTATE (ERROR / FATAL / PANIC). One sample message per group.
 LBE_WINDOW = _daily_window(LB_ERRORS_TABLE, WAIT_DAYS)
 print(f"▸ Querying system.lakebase.postgres_logs errors ({LBE_WINDOW[0]}, last {WAIT_DAYS}d) ...")
-lb_errors_raw = _warehouse_rows(f"""
+_LBE_SQL = f"""
     WITH {LB_PROJECT_WS_CTE}
     SELECT CAST(CAST(l.ts AS DATE) AS STRING)                                         AS usage_date,
            COALESCE(NULLIF(CAST(l.workspace_id AS STRING), ''), pw.workspace_id, '')  AS workspace_id,
@@ -1202,12 +1247,15 @@ lb_errors_raw = _warehouse_rows(f"""
     WHERE l.ts >= {LBE_WINDOW[1]}
       AND l.severity IN ('ERROR', 'FATAL', 'PANIC')
     GROUP BY 1, 2, 3, 5, 6, 7
-""", "Lakebase postgres errors")
-_n_lb_errors = _write_daily(lb_errors_raw, LB_ERRORS_SCHEMA, LB_ERRORS_TABLE, lambda r: (
-    _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
-    _s(r["branch_name"]), _s(r["severity"]), _s(r["sqlstate"]), _n(r["error_count"]),
-    _s(r["sample_message"]), now,
-), LBE_WINDOW, WAIT_DAYS)
+"""
+_n_lb_errors = _warehouse_write_daily(LB_ERRORS_TABLE, LB_ERRORS_SCHEMA, _LBE_SQL, LBE_WINDOW, WAIT_DAYS, "Lakebase postgres errors")
+if _n_lb_errors is None:
+    lb_errors_raw = _warehouse_rows(_LBE_SQL, "Lakebase postgres errors")
+    _n_lb_errors = _write_daily(lb_errors_raw, LB_ERRORS_SCHEMA, LB_ERRORS_TABLE, lambda r: (
+        _s(r["usage_date"]), _s(r["workspace_id"]), _s(r["project_id"]), _s(r["project_name"]),
+        _s(r["branch_name"]), _s(r["severity"]), _s(r["sqlstate"]), _n(r["error_count"]),
+        _s(r["sample_message"]), now,
+    ), LBE_WINDOW, WAIT_DAYS)
 
 # COMMAND ----------
 
