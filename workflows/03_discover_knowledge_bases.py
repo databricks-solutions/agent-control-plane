@@ -56,6 +56,16 @@ LB_HEALTH_DAYS = int(dbutils.widgets.get("lakebase_window_days") or "14")
 WAIT_DAYS = int(dbutils.widgets.get("wait_window_days") or "7")
 LB_COST_DAYS = int(dbutils.widgets.get("lakebase_cost_window_days") or "90")
 
+# Incremental refresh for kb_billing_daily (same model as 09_discover_billing): billing
+# settles within a few days, so most runs re-read only the last KB_INCREMENTAL_DAYS and
+# replace those days (Delta replaceWhere; the sync deletes and re-inserts the same days).
+# A full KB_RETENTION_DAYS reload runs when the last one is older than
+# KB_FULL_REFRESH_EVERY_HOURS, when the table is missing, or with kb_refresh_mode = full.
+dbutils.widgets.text("kb_refresh_mode", "auto", "auto | full")
+KB_RETENTION_DAYS = 90
+KB_INCREMENTAL_DAYS = 3
+KB_FULL_REFRESH_EVERY_HOURS = 20
+
 if not CATALOG or not SCHEMA:
     raise ValueError(f"catalog and schema required (got {CATALOG!r}, {SCHEMA!r})")
 
@@ -65,6 +75,7 @@ VS_ENDPOINTS_TABLE = f"{CATALOG}.{SCHEMA}.vector_search_endpoints"
 VS_INDEXES_TABLE = f"{CATALOG}.{SCHEMA}.vector_search_indexes"
 LAKEBASE_INSTANCES_TABLE = f"{CATALOG}.{SCHEMA}.lakebase_instances"
 KB_BILLING_TABLE = f"{CATALOG}.{SCHEMA}.kb_billing_daily"
+KB_REFRESH_STATE_TABLE = f"{CATALOG}.{SCHEMA}.kb_refresh_state"
 VS_USAGE_TABLE = f"{CATALOG}.{SCHEMA}.vs_index_usage_daily"
 VS_CALLERS_TABLE = f"{CATALOG}.{SCHEMA}.vs_index_callers"
 VS_ERRORS_TABLE = f"{CATALOG}.{SCHEMA}.vs_errors_daily"
@@ -403,18 +414,20 @@ def _all_chunks(resp: dict) -> list:
     return rows
 
 
-def _execute_sql(sql):
-    """Execute via SQL Statements API."""
+def _execute_sql(sql, strict: bool = False):
+    """Execute via SQL Statements API. Returns [] on failure, or None when strict=True
+    (a failed or truncated result must not be mistaken for "no rows")."""
+    fail = None if strict else []
     if not WAREHOUSE_ID:
         print("  No warehouse ID — cannot query billing")
-        return []
+        return fail
     try:
         resp = w.api_client.do("POST", "/api/2.0/sql/statements", body={
             "warehouse_id": WAREHOUSE_ID, "statement": sql,
             "wait_timeout": "50s", "disposition": "INLINE", "format": "JSON_ARRAY"})
     except Exception as exc:
         print(f"  SQL failed: {exc}")
-        return []
+        return fail
     status = resp.get("status", {}).get("state", "")
     sid = resp.get("statement_id", "")
     if status in ("PENDING", "RUNNING") and sid:
@@ -430,9 +443,11 @@ def _execute_sql(sql):
     if status != "SUCCEEDED":
         err = resp.get("status", {}).get("error", {})
         print(f"  SQL {status}: {err.get('message', '')[:300]}")
-        return []
+        return fail
     if resp.get("manifest", {}).get("truncated"):
         print("  ⚠️ result TRUNCATED at the 25 MiB inline limit — narrow the query window")
+        if strict:
+            return None
     cols = [c["name"] for c in resp.get("manifest", {}).get("schema", {}).get("columns", [])]
     return [dict(zip(cols, row)) for row in _all_chunks(resp)]
 
@@ -451,20 +466,50 @@ KB_BILLING_SCHEMA = StructType([
     StructField("discovered_at", TimestampType(), False),
 ])
 
+def _decide_kb_refresh_mode() -> str:
+    if (dbutils.widgets.get("kb_refresh_mode") or "auto").strip().lower() == "full":
+        return "full"
+    if not spark.catalog.tableExists(KB_BILLING_TABLE):
+        return "full"
+    try:
+        last = spark.sql(f"SELECT MAX(last_full_refresh) AS t FROM {KB_REFRESH_STATE_TABLE}").collect()[0]["t"]
+    except Exception:
+        return "full"
+    if last is None:
+        return "full"
+    if last.tzinfo is None:
+        last = last.replace(tzinfo=timezone.utc)
+    return "full" if (now - last).total_seconds() > KB_FULL_REFRESH_EVERY_HOURS * 3600 else "incremental"
+
+
+KB_MODE = _decide_kb_refresh_mode()
+KB_WINDOW_DAYS = KB_RETENTION_DAYS if KB_MODE == "full" else KB_INCREMENTAL_DAYS
+# One cutoff for the query, the Delta replaceWhere and the sync (ISO date string).
+KB_CUTOFF = spark.sql(f"SELECT CAST(current_date() - INTERVAL {KB_WINDOW_DAYS} DAYS AS STRING) AS d").collect()[0]["d"]
+print(f"KB billing refresh: {KB_MODE} — from {KB_CUTOFF} ({KB_WINDOW_DAYS} days)")
+
 all_billing_rows = []
+kb_billing_failed = False
 
 # INLINE results stop at 25 MiB (manifest.truncated) — a 60-day slice of all three
 # products overflowed and silently kept only its first ~2 weeks, leaving a hole in the
-# 90-day history. Query one week at a time (~80k rows, well under the cap).
+# 90-day history. Query one week at a time (~80k rows, well under the cap). An
+# incremental run is a single 3-day slice.
 _KB_PRODUCTS = "'VECTOR_SEARCH', 'LAKEBASE', 'DATABASE'"
-for start_back in range(90, 0, -7):
-    end_back = max(start_back - 7, 0)
+_kb_slices = []
+_d = KB_WINDOW_DAYS
+while _d > 0:
+    _kb_slices.append((_d, max(_d - 7, 0)))
+    _d -= 7
+for start_back, end_back in _kb_slices:
     label = f"Vector Search / Lakebase (days -{start_back}..-{end_back})"
     product_filter = _KB_PRODUCTS
-    date_filter = (f"AND u.usage_date >= current_date() - INTERVAL {start_back} DAYS "
+    # >= the cutoff on the first slice so the query covers exactly what replaceWhere replaces
+    lo = f"DATE'{KB_CUTOFF}'" if start_back == KB_WINDOW_DAYS else f"current_date() - INTERVAL {start_back} DAYS"
+    date_filter = (f"AND u.usage_date >= {lo} "
                    f"AND u.usage_date {'<=' if end_back == 0 else '<'} current_date() - INTERVAL {end_back} DAYS")
     print(f"▸ Querying system.billing.usage for {label} ...")
-    rows = _execute_sql(f"""
+    rows = _execute_sql(strict=True, sql=f"""
         SELECT
             CAST(u.usage_date AS STRING) AS usage_date,
             u.billing_origin_product AS product,
@@ -494,25 +539,43 @@ for start_back in range(90, 0, -7):
         GROUP BY u.usage_date, u.billing_origin_product, u.workspace_id,
                  u.usage_metadata.endpoint_name, workload_type
     """)
+    if rows is None:
+        # A missing slice must not be written over good data (it left a Sep–Nov hole once).
+        kb_billing_failed = True
+        print(f"  ⚠️ {label} failed — keeping the previous kb_billing_daily")
+        break
     print(f"  ✅ {len(rows)} rows for {label}")
     all_billing_rows.extend(rows)
 
-print(f"Total billing rows: {len(all_billing_rows)}")
+print(f"Total billing rows: {len(all_billing_rows)}{' (FAILED, not written)' if kb_billing_failed else ''}")
 
 # COMMAND ----------
 
-# Write billing to Delta
-if all_billing_rows:
+# Write billing to Delta: full → overwrite; incremental → replace only days >= KB_CUTOFF.
+# A failed query writes nothing (previous rows kept) and does not count as a full refresh.
+if kb_billing_failed:
+    KB_MODE_WRITTEN = "none"
+else:
     billing_data = [(
         r.get("usage_date", ""), r.get("product", ""), r.get("workspace_id", ""),
         r.get("endpoint_name", ""), r.get("workload_type", "other"),
         float(r.get("total_dbus") or 0), float(r.get("total_cost_usd") or 0), now,
     ) for r in all_billing_rows]
-    spark.createDataFrame(billing_data, KB_BILLING_SCHEMA).write.mode("overwrite").saveAsTable(KB_BILLING_TABLE)
-    print(f"✅ Wrote {len(billing_data)} billing rows to {KB_BILLING_TABLE}")
-else:
-    spark.createDataFrame([], KB_BILLING_SCHEMA).write.mode("overwrite").saveAsTable(KB_BILLING_TABLE)
-    print("ℹ️  No billing data — empty table written")
+    _kb_w = spark.createDataFrame(billing_data, KB_BILLING_SCHEMA).write.mode("overwrite")
+    if KB_MODE == "full":
+        _kb_w.option("overwriteSchema", "true").saveAsTable(KB_BILLING_TABLE)
+        spark.createDataFrame([(now,)], "last_full_refresh TIMESTAMP") \
+            .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(KB_REFRESH_STATE_TABLE)
+    else:
+        _kb_w.option("replaceWhere", f"usage_date >= '{KB_CUTOFF}'").saveAsTable(KB_BILLING_TABLE)
+    KB_MODE_WRITTEN = KB_MODE
+    print(f"✅ Wrote {len(billing_data)} billing rows to {KB_BILLING_TABLE} ({KB_MODE}, from {KB_CUTOFF})")
+# Tell the sync task which days changed ("none" → it skips kb_billing_daily).
+try:
+    dbutils.jobs.taskValues.set(key="kb_billing_mode", value=KB_MODE_WRITTEN)
+    dbutils.jobs.taskValues.set(key="kb_billing_cutoff", value=KB_CUTOFF)
+except Exception as exc:  # interactive run
+    print(f"  (task values not set: {exc})")
 
 # COMMAND ----------
 
@@ -1143,6 +1206,8 @@ result = {
     "vector_search_indexes": len(vs_indexes),
     "lakebase_instances": len(lb_instances),
     "kb_billing_rows": len(all_billing_rows),
+    "kb_billing_mode": KB_MODE_WRITTEN,
+    "kb_billing_cutoff": KB_CUTOFF,
     "vs_index_usage_rows": _n_vs_usage,
     "vs_index_caller_rows": _n_vs_callers,
     "vs_error_rows": _n_vs_errors,

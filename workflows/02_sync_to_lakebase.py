@@ -1551,67 +1551,7 @@ kb_conn.close()
 
 # COMMAND ----------
 
-KB_BILLING_DELTA = f"{CATALOG}.{SCHEMA}.kb_billing_daily"
-
-kb_billing_conn = get_lakebase_connection()
-vs_billing_count = 0
-lb_billing_count = 0
-
-# Ensure billing cache table
-with kb_billing_conn.cursor() as cur:
-    for ddl in [
-        """CREATE TABLE IF NOT EXISTS kb_billing_daily (
-            usage_date          DATE NOT NULL,
-            product             TEXT NOT NULL,
-            workspace_id        TEXT NOT NULL,
-            endpoint_name       TEXT DEFAULT '',
-            workload_type       TEXT DEFAULT 'other',
-            total_dbus          NUMERIC(18,4) DEFAULT 0,
-            total_cost_usd      NUMERIC(18,4) DEFAULT 0,
-            last_synced         TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-            PRIMARY KEY (usage_date, product, workspace_id, endpoint_name, workload_type)
-        )""",
-        "CREATE INDEX IF NOT EXISTS idx_kbd_product ON kb_billing_daily (product)",
-        "CREATE INDEX IF NOT EXISTS idx_kbd_ws ON kb_billing_daily (workspace_id)",
-        "CREATE INDEX IF NOT EXISTS idx_kbd_date ON kb_billing_daily (usage_date DESC)",
-    ]:
-        try:
-            cur.execute(ddl)
-        except Exception as e:
-            print(f"  DDL warning: {e}")
-    kb_billing_conn.commit()
-
-# Sync from Delta (populated by 03_discover_knowledge_bases task)
-print(f"▸ Syncing KB billing from Delta: {KB_BILLING_DELTA} ...")
-try:
-    with kb_billing_conn.cursor() as cur:
-        cur.execute("TRUNCATE TABLE kb_billing_daily")
-        kb_billing_conn.commit()
-    kb_df = spark.read.table(KB_BILLING_DELTA)
-    kb_rows = kb_df.collect()
-    if kb_rows:
-        values = [(r.usage_date, r.product, r.workspace_id,
-                   r.endpoint_name or "", r.workload_type or "other",
-                   float(r.total_dbus or 0), float(r.total_cost_usd or 0))
-                  for r in kb_rows]
-        vs_billing_count = sum(1 for r in kb_rows if r.product == "VECTOR_SEARCH")
-        lb_billing_count = len(kb_rows) - vs_billing_count
-        with kb_billing_conn.cursor() as cur:
-            execute_values(cur,
-                """INSERT INTO kb_billing_daily
-                   (usage_date, product, workspace_id, endpoint_name, workload_type, total_dbus, total_cost_usd, last_synced)
-                   VALUES %s
-                   ON CONFLICT (usage_date, product, workspace_id, endpoint_name, workload_type) DO UPDATE SET
-                       total_dbus = EXCLUDED.total_dbus, total_cost_usd = EXCLUDED.total_cost_usd,
-                       last_synced = NOW()""",
-                [(v[0], v[1], v[2], v[3], v[4], v[5], v[6], now) for v in values],
-                page_size=500)
-            kb_billing_conn.commit()
-    print(f"  ✅ Synced {vs_billing_count} VS + {lb_billing_count} Lakebase billing rows")
-except Exception as exc:
-    print(f"  ⚠️  KB billing sync failed: {exc}")
-
-kb_billing_conn.close()
+# (kb_billing_daily is synced further down, after the incremental helpers it uses.)
 
 # COMMAND ----------
 
@@ -2478,6 +2418,135 @@ def _mirror_swap(delta_table: str, pg_table: str, columns_ddl: str, cols: list,
         except Exception:
             uag_conn.rollback()
         return 0
+
+
+# kb_billing_daily (Vector Search + Lakebase billing, written by 03_discover_knowledge_bases).
+# Incremental like the billing tables: when 03 replaced only the last few days, delete and
+# re-insert those days in one transaction; on a full refresh, stream the whole table in
+# one transaction (DELETE + INSERT — readers keep the previous rows until it commits,
+# unlike the old TRUNCATE-then-load that left the page empty for minutes).
+KB_BILLING_DELTA = f"{CATALOG}.{SCHEMA}.kb_billing_daily"
+vs_billing_count = 0
+lb_billing_count = 0
+kb_billing_conn = get_lakebase_connection()
+with kb_billing_conn.cursor() as cur:
+    for ddl in [
+        """CREATE TABLE IF NOT EXISTS kb_billing_daily (
+            usage_date          DATE NOT NULL,
+            product             TEXT NOT NULL,
+            workspace_id        TEXT NOT NULL,
+            endpoint_name       TEXT DEFAULT '',
+            workload_type       TEXT DEFAULT 'other',
+            total_dbus          NUMERIC(18,4) DEFAULT 0,
+            total_cost_usd      NUMERIC(18,4) DEFAULT 0,
+            last_synced         TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+            PRIMARY KEY (usage_date, product, workspace_id, endpoint_name, workload_type)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_kbd_product ON kb_billing_daily (product)",
+        "CREATE INDEX IF NOT EXISTS idx_kbd_ws ON kb_billing_daily (workspace_id)",
+        "CREATE INDEX IF NOT EXISTS idx_kbd_date ON kb_billing_daily (usage_date DESC)",
+        # full-sync stamps live here (also created with the billing tables below)
+        """CREATE TABLE IF NOT EXISTS billing_cache_meta (
+            cache_key      TEXT PRIMARY KEY,
+            last_refreshed TIMESTAMP WITH TIME ZONE,
+            rows_loaded    INTEGER NOT NULL DEFAULT 0
+        )""",
+    ]:
+        try:
+            cur.execute(ddl)
+            kb_billing_conn.commit()
+        except Exception as e:
+            kb_billing_conn.rollback()
+            print(f"  DDL warning: {e}")
+
+
+def _kb_sync_mode(conn):
+    """('incremental', cutoff) only when 03 replaced a window this run AND this Lakebase
+    table's last full sync is at least as new as 03's last full refresh; ('skip', None)
+    when 03 wrote nothing (its query failed); otherwise ('full', None)."""
+    try:
+        mode = dbutils.jobs.taskValues.get(taskKey="discover_knowledge_bases", key="kb_billing_mode",
+                                           default="full", debugValue="full")
+        cutoff = dbutils.jobs.taskValues.get(taskKey="discover_knowledge_bases", key="kb_billing_cutoff",
+                                             default="", debugValue="")
+    except Exception:
+        return "full", None
+    if mode == "none":
+        return "skip", None
+    if mode != "incremental" or not cutoff:
+        return "full", None
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('kb_billing_daily')")
+            exists = _first_col(cur.fetchone()) is not None
+            cur.execute("SELECT last_refreshed FROM billing_cache_meta WHERE cache_key = %s",
+                        ("full_sync:kb_billing_daily",))
+            stamped = _first_col(cur.fetchone())
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        return "full", None
+    if not exists or stamped is None:
+        return "full", None
+    try:
+        last_full = spark.sql(f"SELECT MAX(last_full_refresh) FROM {CATALOG}.{SCHEMA}.kb_refresh_state").collect()[0][0]
+    except Exception:
+        return "full", None
+    if last_full is not None:
+        last_full = last_full if last_full.tzinfo else last_full.replace(tzinfo=timezone.utc)
+        stamped = stamped if stamped.tzinfo else stamped.replace(tzinfo=timezone.utc)
+        if stamped < last_full:
+            return "full", None
+    return "incremental", cutoff
+
+
+_KB_COLS = ["usage_date", "product", "workspace_id", "endpoint_name", "workload_type", "total_dbus", "total_cost_usd"]
+_kb_row = lambda r: (r.usage_date, r.product, r.workspace_id, r.endpoint_name or "", r.workload_type or "other",
+                     float(r.total_dbus or 0), float(r.total_cost_usd or 0), now)
+KB_SYNC_MODE, KB_SYNC_CUTOFF = _kb_sync_mode(kb_billing_conn)
+print(f"KB billing sync: {KB_SYNC_MODE}" + (f" from {KB_SYNC_CUTOFF}" if KB_SYNC_CUTOFF else ""))
+kb_synced = 0
+if KB_SYNC_MODE == "incremental":
+    kb_synced = _sync_window(kb_billing_conn, KB_BILLING_DELTA, "kb_billing_daily", _KB_COLS,
+                             KB_SYNC_CUTOFF, row_to_tuple=_kb_row)
+elif KB_SYNC_MODE == "full":
+    print(f"▸ Syncing {KB_BILLING_DELTA} → kb_billing_daily (full, streamed, one transaction) ...")
+    try:
+        kb_billing_conn.rollback()
+        _kb_df = spark.read.table(KB_BILLING_DELTA)
+        if _kb_df.limit(1).count() == 0:
+            print("  ⚠️  kb_billing_daily: Delta is empty — preserving last-good table")
+        else:
+            _ins = f"INSERT INTO kb_billing_daily ({', '.join(_KB_COLS)}, last_synced) VALUES %s"
+            with kb_billing_conn.cursor() as cur:
+                cur.execute("DELETE FROM kb_billing_daily")
+                buf = []
+                for r in _kb_df.toLocalIterator():
+                    buf.append(_kb_row(r))
+                    if len(buf) >= 5000:
+                        execute_values(cur, _ins, buf, page_size=5000)
+                        kb_synced += len(buf)
+                        buf = []
+                if buf:
+                    execute_values(cur, _ins, buf, page_size=5000)
+                    kb_synced += len(buf)
+            kb_billing_conn.commit()
+            print(f"  ✅ {kb_synced} KB billing rows synced")
+            _stamp_full_sync(kb_billing_conn, "kb_billing_daily", kb_synced)
+    except Exception as exc:
+        kb_billing_conn.rollback()
+        kb_synced = 0
+        print(f"  ⚠️  kb_billing_daily sync failed (previous rows kept): {exc}")
+else:
+    print("  ↺ 03 wrote no KB billing this run — Lakebase copy left as is")
+if kb_synced:
+    try:
+        _cnt = spark.sql(f"""SELECT SUM(CASE WHEN product = 'VECTOR_SEARCH' THEN 1 ELSE 0 END) AS vs,
+                                    COUNT(*) AS n FROM {KB_BILLING_DELTA}""").collect()[0]
+        vs_billing_count, lb_billing_count = int(_cnt["vs"] or 0), int(_cnt["n"] or 0) - int(_cnt["vs"] or 0)
+    except Exception:
+        pass
+kb_billing_conn.close()
 
 
 # Unity Gateway services inventory (all service kinds + config) — workflow 15.
