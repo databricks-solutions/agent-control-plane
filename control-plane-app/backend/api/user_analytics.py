@@ -9,7 +9,6 @@ from backend.utils.auth import get_current_user, UserInfo
 from backend.utils.access_scope import get_allowed_workspace_ids
 from typing import Dict, Any, List, Optional
 from backend.database import execute_query
-from backend.services.access_service import get_all_principals
 from backend.utils.time_window import resolve_window
 import contextvars
 
@@ -208,7 +207,6 @@ _EMPTY_PAGE_DATA: Dict[str, Any] = {
     "daily_active_users": [],
     "user_agent_matrix": [],
     "distribution": [],
-    "principals": [],
 }
 
 
@@ -223,23 +221,20 @@ def user_analytics_page_data(
 
     ``user_analytics_daily`` / ``user_analytics_heatmap`` have no workspace_id
     column — they're account-wide rollups of `system.serving.endpoint_usage`
-    by design — and ``get_all_principals`` is explicitly account-wide too (see
-    its docstring). None of this can be safely filtered down to "the
+    by design. None of this can be safely filtered down to "the
     workspaces one workspace admin administers", so — same rule as the
     account-wide billing/mlflow/vector-search reads — it's suppressed
     entirely for anyone who isn't a real account admin, rather than leaking
     cross-workspace user activity to a scoped caller.
+
+    The principal inventory is not included: the Admin page already loads it from
+    ``/admin/principals`` (same scope rule), and repeating it here made this
+    response ~1.8 MB (93% principals) and built the list twice per page load.
     """
     allowed = get_allowed_workspace_ids(user)
     if allowed is not None:
         return _EMPTY_PAGE_DATA
     _WINDOW.set((start_date, end_date) if (start_date or end_date) else None)
-
-    principals = []
-    try:
-        principals = get_all_principals(days=days)
-    except Exception:
-        pass
 
     return {
         "kpis": _get_user_kpis(days),
@@ -248,5 +243,4 @@ def user_analytics_page_data(
         "daily_active_users": _get_daily_active_users(days),
         "user_agent_matrix": _get_user_agent_matrix(days),
         "distribution": _get_requests_per_user_distribution(days),
-        "principals": principals,
     }
