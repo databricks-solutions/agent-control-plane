@@ -252,6 +252,14 @@ async def log_requests(request: Request, call_next):
     return await call_next(request)
 
 
+# Compress JSON responses. Several pages load lists of thousands of rows (Admin's
+# agent permissions are ~5 MB uncompressed, ~95% smaller gzipped) and the download,
+# not the server, was most of their load time. (The logging middleware above streams
+# bodies, so minimum_size rarely applies; gzipping a small response costs ~20 bytes.)
+from fastapi.middleware.gzip import GZipMiddleware
+app.add_middleware(GZipMiddleware, minimum_size=1024, compresslevel=5)
+
+
 # CORS middleware — only added when origins are explicitly configured (local dev).
 # In production (Databricks Apps), frontend and backend share the same origin.
 if settings.cors_origins:

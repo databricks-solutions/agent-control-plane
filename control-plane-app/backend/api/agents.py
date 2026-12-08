@@ -1,5 +1,6 @@
 """API routes for agents."""
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.responses import JSONResponse
 from backend.utils.auth import get_current_user, require_admin, UserInfo
 from backend.utils.access_scope import resolve_scope, get_allowed_workspace_ids, sees_deploy_workspace
 from typing import List, Optional, Dict, Any
@@ -211,7 +212,9 @@ def agents_with_permissions(request: Request, user: UserInfo = Depends(get_curre
         except Exception as exc:
             logger.warning("On-demand agent permissions cache fill failed: %s", exc)
 
-    return get_cached_agent_permissions(allowed_workspace_ids=get_allowed_workspace_ids(user))
+    # Rows are already JSON-ready (acl parsed, timestamps as strings): skip FastAPI's
+    # per-value encoder, which is slow on the ~14k rows a large account has.
+    return JSONResponse(get_cached_agent_permissions(allowed_workspace_ids=get_allowed_workspace_ids(user)))
 
 
 @router.get("/{agent_id}", response_model=AgentOut)
