@@ -229,6 +229,31 @@ def update_cached_acl_for_endpoint(endpoint_name: str, workspace_id: str = ""):
             logger.warning("Failed to update cached ACL for %s: %s", agent_id, exc)
 
 
+# Workspaces that refused the app SP a token, and until when to stop asking. A refresh
+# runs up to every 30 min and ~2,200 workspaces refuse (the SP isn't a member), so each
+# refresh used to leave ~2,200 failed SP logins in other workspaces' audit logs.
+# In memory: a restart retries them once.
+_REFUSED_TTL_S = 24 * 3600
+_refused_until: Dict[str, float] = {}
+
+
+def _known_refusals() -> Dict[str, str]:
+    """Seed for a refresh's token memo: hosts that refused within the last day."""
+    now = time.time()
+    for h in [h for h, until in _refused_until.items() if until <= now]:
+        _refused_until.pop(h, None)
+    return {h: "" for h in _refused_until}
+
+
+def _remember_refusals(tokens: Dict[str, str]) -> None:
+    until = time.time() + _REFUSED_TTL_S
+    for host, tok in tokens.items():
+        if tok:
+            _refused_until.pop(host, None)
+        elif host not in _refused_until:
+            _refused_until[host] = until
+
+
 def _remote_token(host: str, client_id: str, client_secret: str, tokens: Optional[Dict[str, str]]) -> str:
     """SP M2M token for ``host``; '' when the workspace refuses it. ``tokens`` memoises
     the answer (refusals too) for one refresh: without it every agent re-ran the
@@ -344,7 +369,9 @@ def refresh_agent_permissions(user_token: Optional[str] = None):
         logger.warning("   Could not merge agent_registry: %s", exc)
 
     rows: List[Dict[str, Any]] = []
-    tokens: Dict[str, str] = {}  # remote host → SP token ('' = refused), this refresh only
+    # remote host → SP token ('' = refused); hosts that refused in the last day are skipped
+    tokens: Dict[str, str] = _known_refusals()
+    skipped = len(tokens)
     t0 = time.time()
 
     logger.info("Refreshing agent permissions cache for %s agents …", len(agents))
@@ -416,6 +443,8 @@ def refresh_agent_permissions(user_token: Optional[str] = None):
             "acl": acl,
         })
 
+    _remember_refusals(tokens)
+
     # Replace the cache in ONE transaction: readers keep the previous rows until it
     # commits. (It was TRUNCATE then one autocommitted INSERT per agent, so for minutes
     # the page saw a partial list, and an empty table made the next page load run this
@@ -449,8 +478,9 @@ def refresh_agent_permissions(user_token: Optional[str] = None):
             except Exception:
                 conn.rollback()
                 raise
-        logger.info("Agent permissions cache refreshed: %s agents in %.0fs (%d remote workspaces, %d refused a token)",
-                    len(rows), time.time() - t0, len(tokens), sum(1 for t in tokens.values() if not t))
+        logger.info("Agent permissions cache refreshed: %s agents in %.0fs (%d remote workspaces, %d refused a token, "
+                    "%d of them skipped as refused within a day)",
+                    len(rows), time.time() - t0, len(tokens), sum(1 for t in tokens.values() if not t), skipped)
     except Exception as exc:
         logger.warning("Failed to write agent_permissions_cache (previous copy kept): %s", exc, exc_info=True)
 

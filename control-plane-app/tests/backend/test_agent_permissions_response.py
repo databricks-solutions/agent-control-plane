@@ -91,3 +91,37 @@ def test_a_failed_write_rolls_back_and_keeps_the_previous_cache():
                   MagicMock(side_effect=Exception("statement timeout")))
     conn.rollback.assert_called_once()
     conn.commit.assert_not_called()
+
+
+def test_a_refused_workspace_is_not_asked_again_for_a_day():
+    import time
+    from unittest.mock import MagicMock
+    from backend.services import agent_permissions_cache as apc
+    apc._refused_until.clear()
+    host = "https://a.cloud.databricks.com"
+    env = {"DATABRICKS_CLIENT_ID": "id", "DATABRICKS_CLIENT_SECRET": "s"}
+    with patch.object(apc.httpx, "post", return_value=MagicMock(status_code=403)) as post, \
+         patch("backend.services.workspace_registry.get_workspace_host", return_value=host), \
+         patch("backend.services.workspace_registry.is_valid_workspace_host", return_value=True), \
+         patch.dict("os.environ", env):
+        tokens = apc._known_refusals()
+        apc._fetch_remote_acl("111", "ep", "serving_endpoint", "llm", tokens)
+        apc._remember_refusals(tokens)
+        assert post.call_count == 1
+        tokens = apc._known_refusals()                       # next refresh, same day
+        apc._fetch_remote_acl("111", "ep", "serving_endpoint", "llm", tokens)
+        assert post.call_count == 1                          # not asked again
+        apc._refused_until[host] = time.time() - 1           # a day later
+        tokens = apc._known_refusals()
+        apc._fetch_remote_acl("111", "ep", "serving_endpoint", "llm", tokens)
+        assert post.call_count == 2
+    apc._refused_until.clear()
+
+
+def test_a_workspace_that_grants_a_token_is_forgotten_as_refused():
+    import time
+    from backend.services import agent_permissions_cache as apc
+    apc._refused_until.clear()
+    apc._refused_until["https://b.cloud.databricks.com"] = time.time() + 999
+    apc._remember_refusals({"https://b.cloud.databricks.com": "tok"})
+    assert apc._refused_until == {}
