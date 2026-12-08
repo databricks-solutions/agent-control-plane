@@ -1,14 +1,28 @@
 # Screenshots
 
-Add screenshots of the running app here. Recommended:
+Images used by the root `README.md`:
 
-1. `governance.png` — Overview page with cost charts
-2. `agents.png` — Agent registry with topology graph
-3. `observability.png` — MLflow experiments/traces cross-workspace view
-4. `gateway.png` — Unity Gateway usage analytics
-5. `admin.png` — User analytics heatmap and RBAC matrix
+| File | Page |
+|---|---|
+| `hero.png` | Layered composite shown at the top of the README (generated) |
+| `overview-cost.png` | Overview › Cost Overview |
+| `overview-by-gateway-service.png` | Overview › By Gateway Service |
+| `unity-gateway-usage.png` | Unity Gateway › Usage |
 
-Then uncomment the image references in the root `README.md`.
+## Refreshing them
 
-**Tip**: Use the browser's screenshot tool or `cmd+shift+4` on Mac to capture each page.
-Recommended size: 1200px wide for good GitHub rendering.
+1. Take full-window screenshots of the pages (any size; around 2000 px wide is plenty).
+2. Save them here under the same names, replacing the old ones.
+3. Rebuild the hero (needs Pillow):
+
+   ```bash
+   python docs/screenshots/make_hero.py
+   ```
+
+   It stacks the images back to front (`unity-gateway-usage`, `overview-by-gateway-service`,
+   `overview-cost`) with rounded corners and soft shadows on a transparent canvas, so it
+   works on GitHub's light and dark themes. Pass other files to change the layers:
+   `python docs/screenshots/make_hero.py back.png middle.png front.png -o docs/screenshots/hero.png`.
+
+To add a page to the "More screenshots" gallery, add its PNG here and a line in the
+`<details>` block near the top of the root `README.md`.
