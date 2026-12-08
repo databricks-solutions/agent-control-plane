@@ -1,6 +1,6 @@
 # Screenshots
 
-Images used by the root `README.md`:
+`hero.png` is shown at the top of the root `README.md`; the other three are the layers it is built from:
 
 | File | Page |
 |---|---|
@@ -23,6 +23,3 @@ Images used by the root `README.md`:
    `overview-cost`) with rounded corners and soft shadows on a transparent canvas, so it
    works on GitHub's light and dark themes. Pass other files to change the layers:
    `python docs/screenshots/make_hero.py back.png middle.png front.png -o docs/screenshots/hero.png`.
-
-To add a page to the "More screenshots" gallery, add its PNG here and a line in the
-`<details>` block near the top of the root `README.md`.
