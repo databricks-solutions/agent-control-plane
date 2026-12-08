@@ -40,6 +40,7 @@ from backend.database import (
 )
 
 import logging
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -623,9 +624,13 @@ def savepoint_query(cur, name: str, sql: str, params: tuple, label: str) -> List
     """
     cur.execute(f"SAVEPOINT {name}")
     try:
+        t0 = time.monotonic()
         cur.execute(sql, params)
         rows = [dict(r) for r in cur.fetchall()]
         cur.execute(f"RELEASE SAVEPOINT {name}")
+        elapsed = time.monotonic() - t0
+        if elapsed > 1.0:
+            logger.warning("Slow page read %s (%.2fs, %d rows)", label, elapsed, len(rows))
         return rows
     except Exception as exc:
         cur.execute(f"ROLLBACK TO SAVEPOINT {name}")
@@ -835,44 +840,70 @@ def get_all_page_data(
 
         # 13. all AI products (Cost Overview): totals and daily series from billing_product_daily.
         ai_base: tuple = (lo, hi, list(AI_PRODUCTS), ws_ids) if scoped else (lo, hi, list(AI_PRODUCTS))
-        ai_products = savepoint_query(cur, "sp_ai_prod", f"""
-            SELECT billing_origin_product           AS product,
+        # Totals per product and the per-period series in ONE scan of billing_product_daily
+        # (~4.3M rows for 12 months on a large account; two scans were most of the page).
+        ai_rows = savepoint_query(cur, "sp_ai_prod", f"""
+            SELECT CASE WHEN GROUPING(({bucket})) = 0 THEN ({bucket})::TEXT END AS day,
+                   billing_origin_product            AS product,
                    SUM(total_dbus)::NUMERIC(18,2)     AS total_dbus,
                    SUM(total_cost_usd)::NUMERIC(18,2) AS total_cost_usd,
                    COUNT(DISTINCT workspace_id)::INT  AS workspaces
             FROM billing_product_daily
             WHERE usage_date BETWEEN %s AND %s AND billing_origin_product = ANY(%s) {ws_g}
-            GROUP BY billing_origin_product ORDER BY total_cost_usd DESC""", ai_base, "AI products")
-        ai_daily = savepoint_query(cur, "sp_ai_daily", f"""
-            SELECT ({bucket})::TEXT AS day, billing_origin_product AS product,
-                   SUM(total_cost_usd)::NUMERIC(18,2) AS total_cost_usd
-            FROM billing_product_daily
-            WHERE usage_date BETWEEN %s AND %s AND billing_origin_product = ANY(%s) {ws_g}
-            GROUP BY 1, billing_origin_product ORDER BY 1""", ai_base, "AI products daily")
+            GROUP BY GROUPING SETS ((({bucket}), billing_origin_product), (billing_origin_product))""",
+            ai_base, "AI products")
+        ai_products = sorted(
+            ({k: r[k] for k in ("product", "total_dbus", "total_cost_usd", "workspaces")}
+             for r in ai_rows if r["day"] is None),
+            key=lambda r: -float(r["total_cost_usd"] or 0))
+        ai_daily = sorted(
+            ({"day": r["day"], "product": r["product"], "total_cost_usd": r["total_cost_usd"]}
+             for r in ai_rows if r["day"] is not None),
+            key=lambda r: (r["day"], r["product"]))
 
         # 14. AI spend per user per day (billing_ai_user_daily) over the chosen range.
         u_base: tuple = (lo, hi, ws_ids) if scoped else (lo, hi)
-        ai_user_split = savepoint_query(cur, "sp_ai_users", f"""
-            WITH t AS (
-                SELECT principal, SUM(total_cost_usd) AS total
+        # One scan of billing_ai_user_daily (~1.3M rows / 12 months): aggregate per user ×
+        # product once, then take the top users' split and the attribution totals from it.
+        ai_user_rows = savepoint_query(cur, "sp_ai_users", f"""
+            WITH agg AS MATERIALIZED (
+                SELECT principal, product, MIN(basis) AS basis, COUNT(DISTINCT basis) AS bases,
+                       SUM(total_cost_usd) AS cost
                 FROM billing_ai_user_daily
-                WHERE usage_date BETWEEN %s AND %s AND principal <> '' {ws_g}
-                GROUP BY principal ORDER BY total DESC LIMIT {AI_TOP_USERS}
+                WHERE usage_date BETWEEN %s AND %s {ws_g}
+                GROUP BY principal, product
+            ),
+            t AS (
+                SELECT principal FROM agg WHERE principal <> ''
+                GROUP BY principal ORDER BY SUM(cost) DESC LIMIT {AI_TOP_USERS}
             )
-            SELECT c.principal, c.product, MIN(c.basis) AS basis, COUNT(DISTINCT c.basis) AS bases,
-                   SUM(c.total_cost_usd)::NUMERIC(18,2) AS total_cost_usd
-            FROM billing_ai_user_daily c JOIN t ON t.principal = c.principal
-            WHERE c.usage_date BETWEEN %s AND %s {ws_gu.replace('u.', 'c.')}
-            GROUP BY c.principal, c.product""", u_base + u_base, "AI spend by user")
-        ai_attr = savepoint_query(cur, "sp_ai_attr", f"""
-            SELECT SUM(CASE WHEN principal <> '' THEN total_cost_usd ELSE 0 END)::NUMERIC(18,2) AS attributed,
-                   SUM(CASE WHEN principal = ''  THEN total_cost_usd ELSE 0 END)::NUMERIC(18,2) AS unattributed,
-                   COUNT(DISTINCT NULLIF(principal, ''))::INT AS users
-            FROM billing_ai_user_daily WHERE usage_date BETWEEN %s AND %s {ws_g}""", u_base, "AI spend attribution")
+            SELECT a.principal, a.product, a.basis, a.bases, a.cost::NUMERIC(18,2) AS total_cost_usd,
+                   NULL::NUMERIC AS attributed, NULL::NUMERIC AS unattributed, NULL::INT AS users
+            FROM agg a JOIN t USING (principal)
+            UNION ALL
+            SELECT NULL, NULL, NULL, NULL, NULL,
+                   SUM(CASE WHEN principal <> '' THEN cost ELSE 0 END)::NUMERIC(18,2),
+                   SUM(CASE WHEN principal = ''  THEN cost ELSE 0 END)::NUMERIC(18,2),
+                   COUNT(DISTINCT NULLIF(principal, ''))::INT
+            FROM agg""", u_base, "AI spend by user")
+        ai_user_split = [r for r in ai_user_rows if r["principal"] is not None]
+        ai_attr = [r for r in ai_user_rows if r["principal"] is None]
 
-        # 12. external-model spend (workspace-agnostic; suppressed for scoped callers)
-        if scoped:
-            external_model_spend: List[Dict[str, Any]] = []
+        # 12. external-model spend for the chosen range and scope, from the per-day table
+        #     (workflow 09). Until that is synced, the window aggregate (no date, no
+        #     workspace: account admins only, as before).
+        cur.execute("SELECT to_regclass('billing_external_model_spend_daily') IS NOT NULL AS ok")
+        if (cur.fetchone() or {}).get("ok"):
+            external_model_spend = savepoint_query(cur, "sp_ext", f"""
+                SELECT provider, model, endpoint_name, SUM(call_count)::BIGINT AS call_count,
+                       SUM(total_cost_usd)::NUMERIC(18,6) AS total_cost_usd, MAX(last_seen) AS last_seen
+                FROM billing_external_model_spend_daily
+                WHERE usage_date BETWEEN %s AND %s {ws_g}
+                GROUP BY provider, model, endpoint_name
+                HAVING SUM(total_cost_usd) > 0
+                ORDER BY total_cost_usd DESC""", base, "external model spend")
+        elif scoped:
+            external_model_spend = []
         else:
             external_model_spend = savepoint_query(cur, "sp_ext", """
                 SELECT provider, model, endpoint_name, call_count,

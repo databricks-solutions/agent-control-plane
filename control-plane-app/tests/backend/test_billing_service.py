@@ -73,14 +73,22 @@ def _happy_routes():
         ("GROUP BY workspace_id ORDER BY SUM(total_dbus) DESC", [{"workspace_id": "ws1", "total_dbus": 10, "endpoint_count": 2}]),
         ("AS endpoint_count, SUM(total_dbus)", [{"endpoint_count": 3, "total_dbus": 12.5, "total_cost_usd": 40.25}]),
         ("GROUP BY sku_name", [{"sku_name": "SERVERLESS_REAL_TIME_INFERENCE", "total_dbus": 12.5, "total_cost_usd": 40.25}]),
-        ("GROUP BY billing_origin_product ORDER BY", [{"product": "MODEL_SERVING", "total_dbus": 1, "total_cost_usd": 20, "workspaces": 1},
-                                                      {"product": "VECTOR_SEARCH", "total_dbus": 1, "total_cost_usd": 5, "workspaces": 1}]),
-        ("GROUP BY 1, billing_origin_product", [{"day": "2026-12-01", "product": "MODEL_SERVING", "total_cost_usd": 20}]),
-        ("GROUP BY c.principal, c.product", [{"principal": "alice@x", "product": "MODEL_SERVING", "basis": "invoked", "total_cost_usd": 9},
-                                             {"principal": "alice@x", "product": "GENIE", "basis": "run_as", "total_cost_usd": 1},
-                                             {"principal": "bob@x", "product": "VECTOR_SEARCH", "basis": "owner", "total_cost_usd": 4}]),
-        ("AS attributed", [{"attributed": 14, "unattributed": 6, "users": 2}]),
+        # one GROUPING SETS scan: (period, product) rows and per-product totals (day NULL)
+        ("GROUP BY GROUPING SETS", [
+            {"day": None, "product": "VECTOR_SEARCH", "total_dbus": 1, "total_cost_usd": 5, "workspaces": 1},
+            {"day": "2026-12-01", "product": "MODEL_SERVING", "total_dbus": 1, "total_cost_usd": 20, "workspaces": 1},
+            {"day": None, "product": "MODEL_SERVING", "total_dbus": 1, "total_cost_usd": 20, "workspaces": 1},
+        ]),
+        # one scan of billing_ai_user_daily: the top users' split + an attribution row
+        ("WITH agg AS MATERIALIZED", [
+            {"principal": "alice@x", "product": "MODEL_SERVING", "basis": "invoked", "bases": 1, "total_cost_usd": 9},
+            {"principal": "alice@x", "product": "GENIE", "basis": "run_as", "bases": 1, "total_cost_usd": 1},
+            {"principal": "bob@x", "product": "VECTOR_SEARCH", "basis": "owner", "bases": 1, "total_cost_usd": 4},
+            {"principal": None, "product": None, "basis": None, "bases": None, "total_cost_usd": None,
+             "attributed": 14, "unattributed": 6, "users": 2},
+        ]),
         ("GROUP BY u.run_by, m.service_name", [{"user_identity": "alice@x", "service_name": "svc-a", "total_cost_usd": 9}]),
+        ("to_regclass", [{"ok": False}]),   # daily table not synced: the window aggregate
         ("billing_external_model_spend", [{"provider": "OpenAI", "model": "gpt", "endpoint_name": "e", "call_count": 1,
                                            "total_cost_usd": 0.5, "last_seen": "2026-12-01"}]),
         ("billing_cache_meta", []),
@@ -209,16 +217,16 @@ class TestGetAllPageDataShape:
         assert out["window"]["start_date"] == "2026-11-01" and out["window"]["days"] == 14
         assert out["ai_users"]["window_days"] == 14
         dated = [(s, p) for s, p in cur.log if "BETWEEN %s AND %s" in s]
-        assert len(dated) >= 8
+        assert len(dated) >= 7   # products and user reads are one scan each
         assert all(date(2026, 11, 1) in p and date(2026, 11, 14) in p for s, p in dated)
         assert not any("CURRENT_DATE" in s for s, _ in cur.log if "billing_" in s and "cache_meta" not in s)
-        daily = [s for s, _ in cur.log if "GROUP BY 1, billing_origin_product" in s][0]
+        daily = [s for s, _ in cur.log if "GROUP BY GROUPING SETS" in s and "billing_product_daily" in s][0]
         assert "date_trunc('week', usage_date)::date" in daily
         assert any("FROM billing_ai_user_daily" in s for s, _ in cur.log)
 
     def test_basis_mixed_when_one_product_has_several(self):
-        routes = [r for r in _happy_routes() if r[0] != "GROUP BY c.principal, c.product"]
-        routes.insert(0, ("GROUP BY c.principal, c.product", [
+        routes = [r for r in _happy_routes() if r[0] != "WITH agg AS MATERIALIZED"]
+        routes.insert(0, ("WITH agg AS MATERIALIZED", [
             {"principal": "carol@x", "product": "MODEL_SERVING", "basis": "invoked", "bases": 2, "total_cost_usd": 3}]))
         out = _run_page(_FakeCursor(routes))
         assert out["ai_users"]["users"][0]["basis"] == "mixed"
@@ -256,7 +264,7 @@ class TestPageDataScoping:
         cur = _FakeCursor(_happy_routes())
         _run_page(cur, allowed=SCOPED)
         reads = self._scoped_reads(cur)
-        assert len(reads) >= 8
+        assert len(reads) >= 7
         for sql, params in reads:
             assert "workspace_id = ANY(%s)" in sql, sql[:120]
             assert params is not None and SCOPED in list(params), (sql[:80], params)
@@ -265,7 +273,7 @@ class TestPageDataScoping:
         cur = _FakeCursor(_happy_routes())
         out = _run_page(cur, allowed=SCOPED)
         assert out["external_model_spend"] == []
-        assert not any("billing_external_model_spend" in s for s in cur.sqls)
+        assert not any("FROM billing_external_model_spend" in s for s in cur.sqls)
 
     def test_account_admin_is_unfiltered_and_gets_external_spend(self):
         cur = _FakeCursor(_happy_routes())
@@ -339,7 +347,7 @@ class TestMissingGatewayTables:
         assert "ROLLBACK TO SAVEPOINT sp_gw_svc" not in cur.sqls
 
     def test_missing_external_spend_table_is_tolerated(self):
-        out = _run_page(_FakeCursor(_happy_routes(), fail=["billing_external_model_spend"]), allowed=None)
+        out = _run_page(_FakeCursor(_happy_routes(), fail=["FROM billing_external_model_spend"]), allowed=None)
         assert out["external_model_spend"] == []
         assert out["summary"]["total_cost_usd"] == 40.25
 
@@ -406,3 +414,32 @@ class TestCostByServiceSavepoint:
         for sql, params in svc:
             assert "u.workspace_id = ANY(%s)" in sql
             assert len(params) == 3 and params[2] == ["ws1"]  # (start, end, workspaces)
+
+
+class TestExternalSpendDaily:
+    def _routes(self):
+        r = [x for x in _happy_routes() if x[0] not in ("to_regclass", "billing_external_model_spend")]
+        return [("to_regclass", [{"ok": True}]),
+                ("FROM billing_external_model_spend_daily", [{"provider": "OpenAI", "model": "gpt", "endpoint_name": "e",
+                                                              "call_count": 3, "total_cost_usd": 1.5, "last_seen": "x"}])] + r
+
+    def test_follows_the_range_and_the_scope(self):
+        cur = _FakeCursor(self._routes())
+        out = _run_page(cur, allowed=["ws1"], start_date="2026-11-01", end_date="2026-11-14")
+        assert out["external_model_spend"][0]["total_cost_usd"] == 1.5     # scoped callers get it now
+        sql, params = next((q, p) for q, p in cur.log if "FROM billing_external_model_spend_daily" in q)
+        assert "usage_date BETWEEN %s AND %s" in sql and "workspace_id = ANY(%s)" in sql
+        assert str(params[0]) == "2026-11-01" and params[-1] == ["ws1"]
+        assert not any("FROM billing_external_model_spend " in q or q.endswith("FROM billing_external_model_spend")
+                       for q in cur.sqls)
+
+
+def test_overview_reads_each_big_table_once():
+    cur = _FakeCursor(_happy_routes())
+    out = _run_page(cur)
+    assert sum("FROM billing_product_daily" in q for q in cur.sqls) == 1
+    assert sum("FROM billing_ai_user_daily" in q for q in cur.sqls) == 1
+    assert [p["product"] for p in out["ai_products"]] == ["MODEL_SERVING", "VECTOR_SEARCH"]   # by cost
+    assert out["ai_daily"] == [{"day": "2026-12-01", "product": "MODEL_SERVING", "total_cost_usd": 20}]
+    assert out["ai_users"]["attributed_usd"] == 14 and out["ai_users"]["user_count"] == 2
+    assert [u["principal"] for u in out["ai_users"]["users"]] == ["alice@x", "bob@x"]

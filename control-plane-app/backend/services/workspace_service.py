@@ -42,10 +42,8 @@ def _empty_workspaces_page_data(current_ws: Optional[str]) -> Dict[str, Any]:
         },
         "workspace_summaries": [],
         "cost_trend": [],
-        "agent_type_breakdown": [],
         "top_services": [],
-        "products_by_workspace": [],
-        "all_agents": [],
+        "product_totals": [],
     }
 
 
@@ -144,16 +142,28 @@ def get_workspaces_page_data(
         )
         agent_rows = [dict(r) for r in cur.fetchall()]
 
-        # 5. All-product cost per workspace (neutral)
+        # 5. All-product cost per workspace, and per product across workspaces, in one
+        #    scan of billing_product_daily (~330k rows for 28 days on a large account).
+        #    Per-workspace product splits are fetched on drill-down (get_workspace_detail);
+        #    shipping all of them here was ~48k rows / 4 MB per page load.
         cur.execute(
-            f"""SELECT workspace_id,
-                       SUM(total_cost_usd)::NUMERIC(18,2)  AS total_all_product_cost
+            f"""SELECT CASE WHEN GROUPING(workspace_id) = 0 THEN workspace_id END AS workspace_id,
+                       CASE WHEN GROUPING(billing_origin_product) = 0 THEN billing_origin_product END
+                                                            AS billing_origin_product,
+                       SUM(total_cost_usd)::NUMERIC(18,2)  AS total_cost
                 FROM billing_product_daily
                 WHERE usage_date BETWEEN %s AND %s {ws}
-                GROUP BY workspace_id""",
+                GROUP BY GROUPING SETS ((workspace_id), (billing_origin_product))""",
             base,
         )
-        product_rows = [dict(r) for r in cur.fetchall()]
+        product_rows, product_totals = [], []
+        for r in cur.fetchall():
+            if r["workspace_id"] is not None:
+                product_rows.append({"workspace_id": r["workspace_id"], "total_all_product_cost": r["total_cost"]})
+            else:
+                product_totals.append({"billing_origin_product": r["billing_origin_product"],
+                                       "total_cost": r["total_cost"]})
+        product_totals.sort(key=lambda r: _f(r["total_cost"]), reverse=True)
 
         # Merge the per-workspace aggregates (full-outer semantics: a workspace
         # appears if any source has data for it).
@@ -221,19 +231,6 @@ def get_workspaces_page_data(
             WHERE usage_date BETWEEN %s AND %s {ws}
             GROUP BY 1 ORDER BY 1""", base, "workspace cost trend totals")
 
-        # 7. Agent type breakdown per workspace
-        cur.execute(
-            f"""SELECT workspace_id,
-                      type           AS agent_type,
-                      COUNT(*)::INT  AS count
-               FROM discovered_agents
-               {ws_only}
-               GROUP BY workspace_id, type
-               ORDER BY workspace_id, count DESC""",
-            aid,
-        )
-        type_breakdown = [dict(r) for r in cur.fetchall()]
-
         # 8. Unity Gateway services per workspace: $ via endpoint_id → service map,
         # requests via the gateway fact. Each optional read has its own SAVEPOINT.
         svc_cost = savepoint_query(cur, "sp_ws_svc", f"""
@@ -272,30 +269,6 @@ def get_workspaces_page_data(
             entry["requests"] = r["requests"]
         top_services = sorted(svc_map.values(), key=lambda s: _f(s["total_cost"]), reverse=True)[:200]
 
-        # 9. Product cost breakdown per workspace (neutral)
-        cur.execute(
-            f"""SELECT workspace_id,
-                      billing_origin_product,
-                      SUM(total_cost_usd)::NUMERIC(18,2) AS total_cost
-               FROM billing_product_daily
-               WHERE usage_date BETWEEN %s AND %s {ws}
-               GROUP BY workspace_id, billing_origin_product
-               ORDER BY total_cost DESC""",
-            base,
-        )
-        products_by_ws = [dict(r) for r in cur.fetchall()]
-
-        # 10. Agents list (for workspace detail drill-down)
-        cur.execute(
-            f"""SELECT workspace_id, name, type, endpoint_name,
-                      endpoint_status, model_name, creator, source
-               FROM discovered_agents
-               {ws_only}
-               ORDER BY workspace_id, name""",
-            aid,
-        )
-        all_agents = [dict(r) for r in cur.fetchall()]
-
         cur.close()
 
     # Build global KPIs
@@ -323,11 +296,53 @@ def get_workspaces_page_data(
         "cost_trend": trend,
         "cost_trend_totals": trend_totals,
         "window": win.as_dict(),
-        "agent_type_breakdown": type_breakdown,
         "top_services": top_services,
-        "products_by_workspace": products_by_ws,
-        "all_agents": all_agents,
+        "product_totals": product_totals,
     }
+
+
+def get_workspace_detail(
+    workspace_id: str,
+    days: int = 30,
+    allowed_workspace_ids: Optional[List[str]] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    grain: str = "day",
+) -> Dict[str, Any]:
+    """One workspace's drill-down: its agents, agent types and product costs for the
+    window. Fetched when a workspace is opened instead of shipping every workspace's
+    rows with the page (~14k agents and ~48k product rows on a large account)."""
+    from psycopg2.extras import RealDictCursor
+    from backend.utils.time_window import resolve_window
+    empty = {"workspace_id": workspace_id, "agents": [], "agent_types": [], "products": []}
+    if allowed_workspace_ids is not None and workspace_id not in allowed_workspace_ids:
+        return empty
+    win = resolve_window(start_date, end_date, days, grain)
+    with DatabasePool.get_connection() as conn:
+        cur = conn.cursor(cursor_factory=RealDictCursor)
+        cur.execute(
+            """SELECT workspace_id, name, type, endpoint_name,
+                      endpoint_status, model_name, creator, source
+               FROM discovered_agents WHERE workspace_id = %s ORDER BY name""",
+            (workspace_id,),
+        )
+        agents = [dict(r) for r in cur.fetchall()]
+        cur.execute(
+            """SELECT workspace_id, type AS agent_type, COUNT(*)::INT AS count
+               FROM discovered_agents WHERE workspace_id = %s
+               GROUP BY workspace_id, type ORDER BY count DESC""",
+            (workspace_id,),
+        )
+        types = [dict(r) for r in cur.fetchall()]
+        products = savepoint_query(cur, "sp_wsd_prod", """
+            SELECT workspace_id, billing_origin_product,
+                   SUM(total_cost_usd)::NUMERIC(18,2) AS total_cost
+            FROM billing_product_daily
+            WHERE workspace_id = %s AND usage_date BETWEEN %s AND %s
+            GROUP BY workspace_id, billing_origin_product
+            ORDER BY total_cost DESC""", (workspace_id, win.start, win.end), "workspace product cost")
+        cur.close()
+    return {"workspace_id": workspace_id, "agents": agents, "agent_types": types, "products": products}
 
 
 # Most workspaces the daily model-spend chart plots at once (readability).
