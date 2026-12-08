@@ -145,7 +145,8 @@ EXPECTED = [
     "genie_usage_daily",             # Genie messages per space per day (30d, audit)
     "uag_user_spend",                # est. spend, cache hit, active days, long-context per user (30d)
     "uag_user_mix",                  # per-user model / service mix (30d)
-    "uag_requester_service_daily",   # requests per user per service per day (90d, Admin)
+    "observability_trace_daily_uc",  # exact UC trace counts per table / workspace / day
+        "uag_requester_service_daily",   # requests per user per service per day (90d, Admin)
     "billing_cache_meta",
     # App-managed tables created in Phase 7 of 02_sync_to_lakebase. These were
     # historically created lazily by the app's startup hook, but the app SP

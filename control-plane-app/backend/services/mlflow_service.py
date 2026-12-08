@@ -1594,25 +1594,76 @@ def get_traces_summary(
     if window_days:
         where.append("request_time ~ '^[0-9]+$' AND CAST(request_time AS BIGINT) >= %s")
         params.append(int((_time.time() - window_days * 86400) * 1000))
+    # UC traces are cached newest-N per source table; their exact counts come from the
+    # job's daily roll-up (observability_trace_daily_uc). Other sources count from the rows.
+    uc_daily = _uc_trace_daily_available()
+    if uc_daily:
+        where.append("COALESCE(data_source, '') NOT IN ('uc_otel', 'uc_trace_logs')")
     where_sql = (" WHERE " + " AND ".join(where)) if where else ""
     try:
         rows = execute_query(
             f"""SELECT COUNT(*) AS total,
                        SUM(CASE WHEN UPPER(state) = 'OK' THEN 1 ELSE 0 END) AS ok,
                        SUM(CASE WHEN UPPER(state) IN ('ERROR', 'FAILED') THEN 1 ELSE 0 END) AS errors,
-                       AVG(NULLIF(execution_duration, 0)) AS avg_duration_ms
+                       SUM(NULLIF(execution_duration, 0)) AS dur_sum,
+                       COUNT(NULLIF(execution_duration, 0)) AS dur_n
                 FROM observability_traces{where_sql}""", tuple(params))
         src = execute_query(
             f"SELECT COALESCE(data_source, '') AS data_source, COUNT(*) AS n FROM observability_traces{where_sql} "
             "GROUP BY 1", tuple(params))
+        uc = []
+        if uc_daily:
+            uw, up = [], []
+            if ws_ids is not None:
+                uw.append("workspace_id = ANY(%s)")
+                up.append(ws_ids)
+            if window_days:
+                uw.append("usage_date >= CURRENT_DATE - %s")
+                up.append(int(window_days))
+            uc = execute_query(
+                f"""SELECT data_source, SUM(traces) AS n, SUM(errors) AS errors,
+                           SUM(duration_ms_sum) AS dur_sum, SUM(timed_traces) AS dur_n
+                    FROM observability_trace_daily_uc{(" WHERE " + " AND ".join(uw)) if uw else ""}
+                    GROUP BY data_source""", tuple(up))
     except Exception as exc:
         logger.warning("trace summary unavailable: %s", exc)
         return empty
     r = rows[0] if rows else {}
-    avg = r.get("avg_duration_ms")
-    return {"total": int(r.get("total") or 0), "ok": int(r.get("ok") or 0), "errors": int(r.get("errors") or 0),
-            "avg_duration_ms": round(float(avg), 1) if avg is not None else None,
-            "by_source": {x["data_source"]: int(x["n"] or 0) for x in src}}
+    total = int(r.get("total") or 0)
+    ok = int(r.get("ok") or 0)
+    errors = int(r.get("errors") or 0)
+    dur_sum = float(r.get("dur_sum") or 0)
+    dur_n = int(r.get("dur_n") or 0)
+    by_source = {x["data_source"]: int(x["n"] or 0) for x in src}
+    for u in uc:
+        n, e = int(u.get("n") or 0), int(u.get("errors") or 0)
+        total += n
+        errors += e
+        ok += n - e   # UC trace state is OK or ERROR (from the root span / trace state)
+        dur_sum += float(u.get("dur_sum") or 0)
+        dur_n += int(u.get("dur_n") or 0)
+        by_source[u["data_source"]] = by_source.get(u["data_source"], 0) + n
+    avg = (dur_sum / dur_n) if dur_n else None
+    return {"total": total, "ok": ok, "errors": errors,
+            "avg_duration_ms": round(avg, 1) if avg is not None else None,
+            "by_source": by_source}
+
+
+_uc_daily_checked: Dict[str, Any] = {"at": 0.0, "ok": False}
+
+
+def _uc_trace_daily_available() -> bool:
+    """True once the job has synced observability_trace_daily_uc with rows (checked at
+    most once a minute); until then UC traces are counted from the cached rows."""
+    import time as _time
+    if _time.time() - _uc_daily_checked["at"] < 60:
+        return _uc_daily_checked["ok"]
+    try:
+        ok = bool(execute_query("SELECT 1 FROM observability_trace_daily_uc LIMIT 1"))
+    except Exception:
+        ok = False
+    _uc_daily_checked.update(at=_time.time(), ok=ok)
+    return ok
 
 
 def get_cached_models(
