@@ -109,6 +109,10 @@ echo "  Cleaned __pycache__ and .databricks from backend/"
 
 # ── Upload only runtime files ─────────────────────────────────
 echo "Uploading dist/ ..."
+# Replace, don't overlay: every build has new hashed asset names and --overwrite never
+# removes the old ones, so the remote dist/ grew by a whole bundle per deploy (2,000+
+# files) and the platform's "Preparing source code" step snapshots all of them.
+$DB workspace delete "$WORKSPACE_PATH/dist" --recursive $PROFILE_FLAG 2>/dev/null || true
 $DB workspace import-dir dist "$WORKSPACE_PATH/dist" --overwrite $PROFILE_FLAG 2>/dev/null \
   || $DB sync dist "$WORKSPACE_PATH/dist" --watch=false --full $PROFILE_FLAG
 echo "  dist/ uploaded"
