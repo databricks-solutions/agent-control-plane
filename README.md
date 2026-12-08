@@ -2,7 +2,26 @@
 
 A management and observability platform for AI agents deployed on Databricks — purpose-built for teams operating production-grade agent infrastructure at scale.
 
-📺 **[View the interactive demo →](https://databricks-solutions.github.io/agent-control-plane/product-demo.html)** (walkthrough of the app; no install required)
+<p align="center">
+  <img src="docs/screenshots/hero.png" alt="Agent Control Plane: the Overview cost page in front, with By Gateway Service and Unity Gateway usage behind it" width="900">
+</p>
+
+<details>
+<summary><b>More screenshots</b></summary>
+
+**Overview › Cost Overview.** AI spend across every product, by day, week or month, with spend attributed to people.
+
+![Overview: Cost Overview](docs/screenshots/overview-cost.png)
+
+**Overview › By Gateway Service.** Model spend through Unity Gateway by service and model creator.
+
+![Overview: By Gateway Service](docs/screenshots/overview-by-gateway-service.png)
+
+**Unity Gateway › Usage.** Requests, errors, rate limits, tokens and cache share, with breakdowns by service type, model, creator and traffic source.
+
+![Unity Gateway: Usage](docs/screenshots/unity-gateway-usage.png)
+
+</details>
 
 ## The Problem
 
