@@ -23,6 +23,7 @@ import os
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
+from datetime import timedelta as _timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from pyspark.sql import SparkSession
@@ -292,7 +293,7 @@ def _cached_source(name: str, select_sql: str, window_days: int, source: str) ->
                       f"'acp.last_full' = '{datetime.now(timezone.utc).isoformat()}')")
             mode = "full"
         else:
-            cutoff = spark.sql(f"SELECT CAST(current_date() - INTERVAL {CACHE_LOOKBACK_DAYS} DAYS AS STRING)").collect()[0][0]
+            cutoff = (datetime.now(timezone.utc).date() - _timedelta(days=CACHE_LOOKBACK_DAYS)).isoformat()  # no Spark job: avoids waiting for executors after warehouse work
             (spark.sql(select_sql.format(lo=f"DATE'{cutoff}'")).write.mode("overwrite")
                 .option("replaceWhere", f"event_date >= '{cutoff}'").option("mergeSchema", "true")
                 .saveAsTable(tbl))
