@@ -118,6 +118,10 @@ $DB workspace import-dir dist "$WORKSPACE_PATH/dist" --overwrite $PROFILE_FLAG 2
 echo "  dist/ uploaded"
 
 echo "Uploading backend/ ..."
+# Replace it too: --overwrite never removes files, so a deleted module would stay in the
+# workspace and ship with every deploy. (The running app serves its own deployed
+# snapshot, so replacing the folder doesn't affect it.)
+$DB workspace delete "$WORKSPACE_PATH/backend" --recursive $PROFILE_FLAG 2>/dev/null || true
 $DB workspace import-dir backend "$WORKSPACE_PATH/backend" --overwrite $PROFILE_FLAG 2>/dev/null \
   || $DB sync backend "$WORKSPACE_PATH/backend" --watch=false --full $PROFILE_FLAG
 echo "  backend/ uploaded"
