@@ -946,14 +946,100 @@ else:
 _audit_svc_list = ", ".join(f"'{s}'" for s in AI_AUDIT_SERVICES)
 audit_summary_rows = []
 audit_recent_rows = []
-# The four AI-audit reads below each scan the same slice of system.access.audit (~72M rows
-# over 90 days). They are independent, so they run at the same time on a thread pool
-# (copying a slice that size each run would cost about as much as it saves). Each is timed;
-# failure handling is per output, as before: a failed summary / recent read leaves it
-# empty, a failed daily table keeps its previous snapshot.
+# The AI-audit outputs all come from the same slice of system.access.audit (~74M rows over
+# 90 days; each run used to scan it four times, ~95 s each in parallel). They are computed
+# from `_cache_ai_audit_daily` instead: one row per day × workspace × service × action ×
+# actor (~0.8M rows), which keeps every distinct-actor / distinct-workspace count exact.
+# Normal runs re-read only the last CACHE_LOOKBACK_DAYS of audit. The recent-events feed
+# reads raw audit for the last two days only. If the cache fails, the original raw-audit
+# queries run. Failure handling is per output, as before: a failed summary / recent read
+# leaves it empty, a failed daily table keeps its previous snapshot.
 import time as _time
 from concurrent.futures import ThreadPoolExecutor
 AUDIT_STEP_SECONDS: Dict[str, float] = {}
+
+# Incremental cache of a system-table slice (same helper as 01_discover_agents.py and
+# 03_discover_knowledge_bases.py — keep the three copies in sync). Normal runs replace only the
+# last CACHE_LOOKBACK_DAYS (late-arriving rows included); a full reload runs when the cache
+# is missing, its window changed, or weekly. Any failure returns `source`.
+CACHE_LOOKBACK_DAYS = 3
+CACHE_FULL_EVERY_DAYS = 7
+CACHE_SECONDS: Dict[str, float] = {}
+
+
+def _cached_source(name: str, select_sql: str, window_days: int, source: str) -> str:
+    """Refresh `_cache_<name>` from `select_sql` (with a `{lo}` DATE placeholder and an
+    `event_date` column) and return its name, or `source` on any failure.
+
+    Full reload when the cache is missing, its window or query changed (`acp.sql_hash`),
+    it is older than CACHE_FULL_EVERY_DAYS, or it predates `acp.last_refresh`. Otherwise
+    replace from the earlier of today - CACHE_LOOKBACK_DAYS and the last refresh date, so
+    days the job missed (paused, failing) are refilled, not left as a gap until the
+    weekly reload."""
+    import hashlib
+    import time as _t
+    from datetime import date as _date, timedelta as _td
+    tbl = f"{CATALOG}.{SCHEMA}._cache_{name}"
+    t0 = _t.time()
+    sql_hash = hashlib.sha1(select_sql.encode()).hexdigest()[:16]
+    today = datetime.now(timezone.utc).date()   # no Spark job: avoids waiting for executors
+    try:
+        full, last_refresh = True, None
+        if spark.catalog.tableExists(tbl):
+            props = {r["key"]: r["value"] for r in spark.sql(f"SHOW TBLPROPERTIES {tbl}").collect()}
+            fresh = False
+            try:
+                fresh = (datetime.now(timezone.utc)
+                         - datetime.fromisoformat(props.get("acp.last_full", ""))).days < CACHE_FULL_EVERY_DAYS
+            except ValueError:
+                fresh = False
+            try:
+                last_refresh = _date.fromisoformat(props.get("acp.last_refresh", ""))
+            except ValueError:
+                last_refresh = None
+            full = not (fresh and props.get("acp.window_days") == str(window_days)
+                        and props.get("acp.sql_hash") == sql_hash
+                        and last_refresh is not None and (today - last_refresh).days < window_days)
+        if full:
+            spark.sql(f"CREATE OR REPLACE TABLE {tbl} AS "
+                      + select_sql.format(lo=f"current_date() - INTERVAL {window_days} DAYS"))
+            spark.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('acp.window_days' = '{window_days}', "
+                      f"'acp.last_full' = '{datetime.now(timezone.utc).isoformat()}', "
+                      f"'acp.sql_hash' = '{sql_hash}', 'acp.last_refresh' = '{today.isoformat()}')")
+            mode = "full"
+        else:
+            cutoff = min(today - _td(days=CACHE_LOOKBACK_DAYS), last_refresh).isoformat()
+            (spark.sql(select_sql.format(lo=f"DATE'{cutoff}'")).write.mode("overwrite")
+                .option("replaceWhere", f"event_date >= '{cutoff}'").option("mergeSchema", "true")
+                .saveAsTable(tbl))
+            spark.sql(f"DELETE FROM {tbl} WHERE event_date < current_date() - INTERVAL {window_days} DAYS")
+            spark.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('acp.last_refresh' = '{today.isoformat()}')")
+            mode = f"incremental from {cutoff}"
+        CACHE_SECONDS[name] = round(_t.time() - t0, 1)
+        print(f"  ▸ cache {name}: {mode} in {CACHE_SECONDS[name]}s")
+        return tbl
+    except Exception as exc:
+        CACHE_SECONDS[name] = round(_t.time() - t0, 1)
+        print(f"  ⚠️ cache {name} unavailable, reading {source}: {str(exc)[:200]}")
+        return source
+
+
+_AI_AUDIT_CACHE_SQL = f"""
+    SELECT event_date,
+           workspace_id,
+           service_name,
+           COALESCE(action_name, '')                                    AS action_name,
+           user_identity.email                                          AS actor,
+           COUNT(*)                                                     AS events,
+           SUM(CASE WHEN response.status_code >= 400 THEN 1 ELSE 0 END) AS errors,
+           MAX(event_time)                                              AS last_event_time
+    FROM system.access.audit
+    WHERE event_date >= {{lo}} AND service_name IN ({_audit_svc_list})
+    GROUP BY event_date, workspace_id, service_name, COALESCE(action_name, ''), user_identity.email"""
+_t_cache = _time.time()
+AI_AUDIT_SRC = _cached_source("ai_audit_daily", _AI_AUDIT_CACHE_SQL, RETENTION_DAYS, "system.access.audit")
+AUDIT_STEP_SECONDS["cache"] = round(_time.time() - _t_cache, 1)
+_AUDIT_CACHED = AI_AUDIT_SRC != "system.access.audit"
 
 # Daily AI audit activity, so Observability › AI Audit can chart and filter by date:
 #  - per day × workspace × service (the stacked chart; workspace-filterable)
@@ -999,18 +1085,24 @@ def _audit_recent():
     # RECENT: capped feed of the most recent AI audit events for a live activity
     # view. LIMIT matches the backend read cap (no over-fetch). source_ip is
     # deliberately NOT selected — it's account-wide PII with no UI consumer.
-    _recent = spark.sql(f"""
-        SELECT CAST(event_time AS STRING) AS event_time, service_name,
-               COALESCE(action_name, '')  AS action_name,
-               user_identity.email        AS actor,
-               response.status_code       AS status_code,
-               workspace_id
-        FROM system.access.audit
-        WHERE event_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS
-          AND service_name IN ({_audit_svc_list})
-        ORDER BY event_time DESC
-        LIMIT 500
-    """).collect()
+    # The newest 500 are almost always within two days: read only those partitions,
+    # and the whole window only when that comes up short.
+    def _q(days):
+        return spark.sql(f"""
+            SELECT CAST(event_time AS STRING) AS event_time, service_name,
+                   COALESCE(action_name, '')  AS action_name,
+                   user_identity.email        AS actor,
+                   response.status_code       AS status_code,
+                   workspace_id
+            FROM system.access.audit
+            WHERE event_date >= current_date() - INTERVAL {days} DAYS
+              AND service_name IN ({_audit_svc_list})
+            ORDER BY event_time DESC
+            LIMIT 500
+        """).collect()
+    _recent = _q(min(2, RETENTION_DAYS))
+    if len(_recent) < 500 and RETENTION_DAYS > 2:
+        _recent = _q(RETENTION_DAYS)
     return [
         (r["event_time"], r["service_name"], r["action_name"], r["actor"],
          int(r["status_code"]) if r["status_code"] is not None else None,
@@ -1025,7 +1117,45 @@ def _audit_daily(tbl, sql_text):
     return spark.table(tbl).count()
 
 
-_audit_jobs = {
+def _audit_summary_cached():
+    _sum = spark.sql(f"""
+        SELECT service_name, action_name,
+               SUM(events)                       AS event_count,
+               COUNT(DISTINCT actor)             AS actor_count,
+               SUM(errors)                       AS error_count,
+               COUNT(DISTINCT workspace_id)      AS workspace_count,
+               CAST(MAX(last_event_time) AS STRING) AS last_seen
+        FROM {AI_AUDIT_SRC}
+        WHERE event_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS
+        GROUP BY service_name, action_name
+        ORDER BY event_count DESC
+    """).collect()
+    return [
+        (r["service_name"], r["action_name"], int(r["event_count"] or 0), int(r["actor_count"] or 0),
+         int(r["error_count"] or 0), int(r["workspace_count"] or 0), r["last_seen"], NOW)
+        for r in _sum
+    ]
+
+
+_audit_jobs_cached = {
+    "summary": _audit_summary_cached,
+    "recent": _audit_recent,
+    "daily_service": lambda: _audit_daily(AI_AUDIT_DAILY_SERVICE_TABLE, f"""
+        SELECT CAST(event_date AS STRING) AS usage_date, COALESCE(CAST(workspace_id AS STRING), '') AS workspace_id,
+               service_name, SUM(events) AS events, SUM(errors) AS errors, COUNT(DISTINCT actor) AS actors
+        FROM {AI_AUDIT_SRC}
+        WHERE event_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS
+        GROUP BY 1, 2, 3"""),
+    "daily_action": lambda: _audit_daily(AI_AUDIT_DAILY_ACTION_TABLE, f"""
+        SELECT CAST(event_date AS STRING) AS usage_date, service_name, action_name,
+               SUM(events) AS events, SUM(errors) AS errors,
+               COUNT(DISTINCT actor) AS actors, COUNT(DISTINCT workspace_id) AS workspaces
+        FROM {AI_AUDIT_SRC}
+        WHERE event_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS
+        GROUP BY 1, 2, 3"""),
+}
+
+_audit_jobs = _audit_jobs_cached if _AUDIT_CACHED else {
     "summary": _audit_summary,
     "recent": _audit_recent,
     "daily_service": lambda: _audit_daily(AI_AUDIT_DAILY_SERVICE_TABLE, f"""
@@ -1084,7 +1214,7 @@ for _key, _tbl in (("daily_service", AI_AUDIT_DAILY_SERVICE_TABLE), ("daily_acti
         print(f"  ⚠️  {_tbl} unavailable (previous snapshot kept): {str(_audit_err.get(_key))[:200]}")
 spark.createDataFrame(audit_recent_rows, AI_AUDIT_RECENT_SCHEMA).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(AI_AUDIT_RECENT_TABLE)
 print(f"✅ Wrote {len(audit_summary_rows)} summary + {len(audit_recent_rows)} recent rows to AI audit tables")
-print(f"▸ AI audit reads in {_time.time() - _t_audit:.1f}s (parallel): {AUDIT_STEP_SECONDS}")
+print(f"▸ AI audit reads in {_time.time() - _t_audit:.1f}s (parallel, after the cache refresh): {AUDIT_STEP_SECONDS}")
 
 # COMMAND ----------
 
