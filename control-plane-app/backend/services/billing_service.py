@@ -840,25 +840,44 @@ def get_all_page_data(
 
         # 13. all AI products (Cost Overview): totals and daily series from billing_product_daily.
         ai_base: tuple = (lo, hi, list(AI_PRODUCTS), ws_ids) if scoped else (lo, hi, list(AI_PRODUCTS))
-        # Totals per product and the per-period series in ONE scan of billing_product_daily
-        # (~4.3M rows for 12 months on a large account; two scans were most of the page).
-        ai_rows = savepoint_query(cur, "sp_ai_prod", f"""
-            SELECT CASE WHEN GROUPING(({bucket})) = 0 THEN ({bucket})::TEXT END AS day,
+        # The per-period series as a plain GROUP BY (Postgres can hash-aggregate it in
+        # parallel), with each product's totals summed from it here; the distinct
+        # workspaces per product from (product, workspace) pairs. One GROUPING SETS query
+        # with COUNT(DISTINCT) forced a sort of every row (~1.5M AI-product rows for 12
+        # months on a large account; 2.4 s).
+        ai_series = savepoint_query(cur, "sp_ai_prod", f"""
+            SELECT ({bucket})::TEXT                   AS day,
                    billing_origin_product            AS product,
-                   SUM(total_dbus)::NUMERIC(18,2)     AS total_dbus,
-                   SUM(total_cost_usd)::NUMERIC(18,2) AS total_cost_usd,
-                   COUNT(DISTINCT workspace_id)::INT  AS workspaces
+                   SUM(total_dbus)                    AS total_dbus,
+                   SUM(total_cost_usd)                AS total_cost_usd
             FROM billing_product_daily
             WHERE usage_date BETWEEN %s AND %s AND billing_origin_product = ANY(%s) {ws_g}
-            GROUP BY GROUPING SETS ((({bucket}), billing_origin_product), (billing_origin_product))""",
-            ai_base, "AI products")
+            GROUP BY 1, 2""", ai_base, "AI products")
+        ai_ws = savepoint_query(cur, "sp_ai_prod_ws", f"""
+            SELECT product, COUNT(*)::INT AS workspaces
+            FROM (SELECT DISTINCT billing_origin_product AS product, workspace_id
+                  FROM billing_product_daily
+                  WHERE usage_date BETWEEN %s AND %s AND billing_origin_product = ANY(%s) {ws_g}) p
+            GROUP BY product""", ai_base, "AI products (workspaces)")
+        from decimal import Decimal, ROUND_HALF_UP
+        _q2 = Decimal("0.01")
+
+        def _r2(v) -> Decimal:
+            return Decimal(str(v or 0)).quantize(_q2, rounding=ROUND_HALF_UP)
+
+        _tot: Dict[str, Dict[str, Decimal]] = {}
+        for r in ai_series:
+            t = _tot.setdefault(r["product"], {"dbus": Decimal(0), "cost": Decimal(0)})
+            t["dbus"] += Decimal(str(r["total_dbus"] or 0))
+            t["cost"] += Decimal(str(r["total_cost_usd"] or 0))
+        _ws = {r["product"]: int(r["workspaces"] or 0) for r in ai_ws}
         ai_products = sorted(
-            ({k: r[k] for k in ("product", "total_dbus", "total_cost_usd", "workspaces")}
-             for r in ai_rows if r["day"] is None),
-            key=lambda r: -float(r["total_cost_usd"] or 0))
+            ({"product": p, "total_dbus": _r2(t["dbus"]), "total_cost_usd": _r2(t["cost"]),
+              "workspaces": _ws.get(p, 0)} for p, t in _tot.items()),
+            key=lambda r: -float(r["total_cost_usd"]))
         ai_daily = sorted(
-            ({"day": r["day"], "product": r["product"], "total_cost_usd": r["total_cost_usd"]}
-             for r in ai_rows if r["day"] is not None),
+            ({"day": r["day"], "product": r["product"], "total_cost_usd": _r2(r["total_cost_usd"])}
+             for r in ai_series),
             key=lambda r: (r["day"], r["product"]))
 
         # 14. AI spend per user per day (billing_ai_user_daily) over the chosen range.

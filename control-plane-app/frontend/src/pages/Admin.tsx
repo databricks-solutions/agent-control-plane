@@ -1,4 +1,4 @@
-import { useState, useMemo, Fragment } from 'react'
+import { useState, useMemo, useEffect, Fragment } from 'react'
 import { fmtCount } from '@/lib/formatters'
 import { TimeRangePicker } from '@/components/TimeRangePicker'
 import { useTimeRange, rollupTimestamps } from '@/lib/timeRange'
@@ -98,7 +98,6 @@ export default function AdminPage() {
   const { data: principals, isLoading: principalsLoading } = useAllPrincipals(analyticsDays)
   const grantMutation = useGrantPermission()
   const revokeMutation = useRevokePermission()
-  const { data: agentsWithPerms, isLoading: agentPermsLoading } = useAgentsWithPermissions()
   const updateAgentPerm = useUpdateEndpointPermission()
   const removeAgentPerm = useRemoveEndpointPermission()
   const { data: currentUser } = useCurrentUser()
@@ -151,33 +150,12 @@ export default function AdminPage() {
   const [agentPermTypeFilter, setAgentPermTypeFilter] = useState<string>('all')
   const [agentPermWsFilter, setAgentPermWsFilter] = useState<string>('all') // 'all' | 'online' | 'offline' | 'local'
 
-  const agentPermTypes = useMemo(() => {
-    if (!agentsWithPerms) return []
-    const types = new Set(agentsWithPerms.map((a: any) => a.type || '').filter(Boolean))
-    return Array.from(types).sort()
-  }, [agentsWithPerms])
-
-  const filteredAgentsWithPerms = useMemo(() => {
-    if (!agentsWithPerms) return []
-    return agentsWithPerms.filter((a: any) => {
-      // search
-      if (agentPermSearch) {
-        const q = agentPermSearch.toLowerCase()
-        const match = (a.name || '').toLowerCase().includes(q)
-          || (a.endpoint_name || '').toLowerCase().includes(q)
-          || (a.type || '').toLowerCase().includes(q)
-          || (a.workspace_id || '').toLowerCase().includes(q)
-        if (!match) return false
-      }
-      // type filter
-      if (agentPermTypeFilter !== 'all' && (a.type || '') !== agentPermTypeFilter) return false
-      // workspace status filter
-      if (agentPermWsFilter === 'online' && (a.workspace_active === false)) return false
-      if (agentPermWsFilter === 'offline' && (a.workspace_active !== false)) return false
-      if (agentPermWsFilter === 'local' && a.is_cross_workspace) return false
-      return true
-    })
-  }, [agentsWithPerms, agentPermSearch, agentPermTypeFilter, agentPermWsFilter])
+  // Searching waits for a pause in typing, so each keystroke isn't a request.
+  const [agentPermQuery, setAgentPermQuery] = useState('')
+  useEffect(() => {
+    const t = setTimeout(() => setAgentPermQuery(agentPermSearch.trim()), 300)
+    return () => clearTimeout(t)
+  }, [agentPermSearch])
 
   /* ── sort state ───────────────────────────────────────────── */
   const principalSort = useSort<string>('principal', 'asc')
@@ -188,6 +166,12 @@ export default function AdminPage() {
   const rbacSort = useSort<string>('principal', 'asc')
   const matrixSort = useSort<string>('total', 'desc')
   const agentPermSort = useSort<string>('name', 'asc')
+  const { data: agentPermData, isLoading: agentPermsLoading } = useAgentsWithPermissions({
+    page: agentPermPage, pageSize: agentPermPageSize, search: agentPermQuery, type: agentPermTypeFilter,
+    ws: agentPermWsFilter, sort: agentPermSort.sort?.key ?? 'name', dir: agentPermSort.sort?.dir ?? 'asc',
+  })
+  const agentPermTypes = agentPermData?.types ?? []
+  const pagedAgents = agentPermData?.agents ?? []
   const agentAclSort = useSort<string>('principal', 'asc')
 
   /* ── permissions panel state ────────────────────────────────── */
@@ -634,7 +618,7 @@ export default function AdminPage() {
                   All registered agents and their access control lists. Agents on a Model Serving endpoint (legacy, not Unity Gateway) are labeled as such. Click an agent to view and manage permissions.
                 </p>
                 {/* ── Filter bar ─────────────────────────────────────── */}
-                {agentsWithPerms && agentsWithPerms.length > 0 && (
+                {(agentPermData?.total ?? 0) > 0 && (
                   <div className="flex flex-wrap items-center gap-2 mb-3">
                     <div className="relative flex-1 min-w-[200px] max-w-xs">
                       <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-gray-400" />
@@ -669,28 +653,20 @@ export default function AdminPage() {
                     </select>
                     {(agentPermSearch || agentPermTypeFilter !== 'all' || agentPermWsFilter !== 'all') && (
                       <span className="text-[10px] text-gray-400">
-                        {filteredAgentsWithPerms.length} of {agentsWithPerms.length} agents
+                        {agentPermData?.matched ?? 0} of {agentPermData?.total ?? 0} agents
                       </span>
                     )}
                   </div>
                 )}
                 {agentPermsLoading ? (
                   <div className="py-8 text-center text-gray-400">Loading agent permissions…</div>
-                ) : !agentsWithPerms || agentsWithPerms.length === 0 ? (
+                ) : !agentPermData || agentPermData.total === 0 ? (
                   <div className="py-8 text-center text-gray-400">No agents found</div>
-                ) : filteredAgentsWithPerms.length === 0 ? (
+                ) : agentPermData.matched === 0 ? (
                   <div className="py-8 text-center text-gray-400">No agents match the current filters</div>
                 ) : (() => {
-                  const sortedAgents = sortRows(filteredAgentsWithPerms, agentPermSort.sort, (row: any, key: string) => {
-                    if (key === 'name') return (row.name || '').toLowerCase()
-                    if (key === 'type') return (row.type || '').toLowerCase()
-                    if (key === 'endpoint_name') return (row.endpoint_name || '').toLowerCase()
-                    if (key === 'acl_count') return (row.acl || []).length
-                    return ''
-                  })
-                  const totalPages = Math.max(1, Math.ceil(sortedAgents.length / agentPermPageSize))
-                  const safePage = Math.min(agentPermPage, totalPages - 1)
-                  const pagedAgents = sortedAgents.slice(safePage * agentPermPageSize, (safePage + 1) * agentPermPageSize)
+                  // The server searched, filtered, sorted and paged (and clamped the page).
+                  const safePage = agentPermData.page
                   return (
                     <>
                       <div className="overflow-x-auto">
@@ -949,13 +925,13 @@ export default function AdminPage() {
                                 </Fragment>
                               )
                             })}
-                            {sortedAgents.length === 0 && (
+                            {pagedAgents.length === 0 && (
                               <tr><td colSpan={5} className="py-8 text-center text-gray-400 dark:text-gray-500">No agents found</td></tr>
                             )}
                           </tbody>
                         </table>
                       </div>
-                      <TablePagination page={safePage} totalItems={sortedAgents.length} pageSize={agentPermPageSize} onPageChange={setAgentPermPage} onPageSizeChange={setAgentPermPageSize} />
+                      <TablePagination page={safePage} totalItems={agentPermData.matched} pageSize={agentPermPageSize} onPageChange={setAgentPermPage} onPageSizeChange={(n: number) => { setAgentPermPageSize(n); setAgentPermPage(0) }} />
                     </>
                   )
                 })()}
