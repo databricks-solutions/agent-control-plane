@@ -148,9 +148,14 @@ async def lifespan(app: FastAPI):
         except Exception as exc:
             logger.warning("Vector search startup init skipped: %s", exc)
 
-    # Run all init in a background thread with a timeout so a hanging
-    # DB connection doesn't prevent the server from starting.
+    # Run all init in a background thread and start serving at once. These steps only
+    # ensure tables / columns that already exist on a running deployment (~25 s of DDL
+    # round-trips); waiting for them kept the app "unavailable" after every deploy. On a
+    # brand-new deployment a request in the first seconds may find a table missing; the
+    # frontend retries.
     def _run_all_inits():
+        import time as _t
+        t0 = _t.monotonic()
         try:
             from backend.config import log_lakebase_config
             log_lakebase_config()
@@ -183,12 +188,9 @@ async def lifespan(app: FastAPI):
             threading.Thread(target=prewarm_principal_grants, daemon=True, name="principal-grants").start()
         except Exception as exc:
             logger.warning("Principal grants warm-up skipped: %s", exc)
+        logger.info("Startup init finished in %.1fs (served requests meanwhile)", _t.monotonic() - t0)
 
-    t = threading.Thread(target=_run_all_inits, daemon=True)
-    t.start()
-    t.join(timeout=120)  # Wait at most 120 s, then let the server start anyway
-    if t.is_alive():
-        logger.warning("Startup init still running in background (timed out after 120 s)")
+    threading.Thread(target=_run_all_inits, daemon=True, name="startup-init").start()
 
     yield  # app runs
     # (nothing to tear down)
