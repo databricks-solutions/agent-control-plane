@@ -9,7 +9,9 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Query
 from backend.utils.auth import get_current_user, UserInfo
 from backend.utils.access_scope import resolve_scope
-from backend.services.workspace_service import get_workspace_product_trend, get_workspace_cost_trend, get_workspaces_page_data
+from backend.services.workspace_service import (
+    get_workspace_cost_trend, get_workspace_detail, get_workspace_product_trend, get_workspaces_page_data,
+)
 
 router = APIRouter(prefix="/workspaces", tags=["workspaces"], dependencies=[Depends(get_current_user)])
 
@@ -58,3 +60,17 @@ def product_trend(
     ids = [x.strip() for x in (workspace_ids or "").split(",") if x.strip()]
     return get_workspace_product_trend(ids, allowed_workspace_ids=resolve_scope(user, None),
                                        start_date=start_date, end_date=end_date, grain=grain)
+
+
+@router.get("/{workspace_id}/detail")
+def workspace_detail(
+    workspace_id: str,
+    days: int = Query(default=30, ge=1, le=365),
+    start_date: Optional[str] = Query(default=None),
+    end_date: Optional[str] = Query(default=None),
+    grain: str = Query(default="day", pattern="^(day|week|month)$"),
+    user: UserInfo = Depends(get_current_user),
+):
+    """One workspace's agents, agent types and product costs (the page's drill-down)."""
+    return get_workspace_detail(workspace_id, days, allowed_workspace_ids=resolve_scope(user, None),
+                                start_date=start_date, end_date=end_date, grain=grain)

@@ -2767,6 +2767,15 @@ _PARITY = [
         PRIMARY KEY (source_table, usage_date, workspace_id, experiment_id))""",
      ["source_table", "usage_date", "workspace_id", "experiment_id", "data_source", "traces", "errors",
       "duration_ms_sum", "timed_traces", "discovered_at"]),
+    # External-model spend per day and workspace (workflow 09): the Overview card follows
+    # the date range and the caller's workspace scope.
+    ("billing_external_model_spend_daily", f"""CREATE TABLE IF NOT EXISTS billing_external_model_spend_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', provider TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '', endpoint_name TEXT NOT NULL DEFAULT '', call_count BIGINT DEFAULT 0,
+        total_cost_usd NUMERIC(18,6) DEFAULT 0, last_seen TEXT, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, provider, model, endpoint_name))""",
+     ["usage_date", "workspace_id", "provider", "model", "endpoint_name", "call_count", "total_cost_usd",
+      "last_seen", "discovered_at"]),
     # Spend per user, 30d (Governance › By Gateway Service).
     ("uag_user_spend", f"""CREATE TABLE IF NOT EXISTS uag_user_spend (
         requester TEXT NOT NULL, workspace_id TEXT NOT NULL, requests BIGINT DEFAULT 0, mcp_requests BIGINT DEFAULT 0,
@@ -3451,6 +3460,9 @@ with billing_conn.cursor() as cur:
         "CREATE INDEX IF NOT EXISTS idx_bsd_ws  ON billing_serving_daily  (workspace_id)",
         "CREATE INDEX IF NOT EXISTS idx_btd_ws  ON billing_token_daily    (workspace_id)",
         "CREATE INDEX IF NOT EXISTS idx_bpd_ws  ON billing_product_daily  (workspace_id)",
+        # Tried and dropped: a (product, date) covering index didn't speed up the
+        # Overview's AI-products read. Remove it where a test run created it.
+        "DROP INDEX IF EXISTS idx_bpd_product_date",
         "CREATE INDEX IF NOT EXISTS idx_bued_ws ON billing_user_endpoint_daily (workspace_id)",
         "CREATE INDEX IF NOT EXISTS idx_bucd_ws ON billing_user_cost_daily (workspace_id)",
         "CREATE INDEX IF NOT EXISTS idx_btag_key ON billing_cost_by_tag (tag_key)",

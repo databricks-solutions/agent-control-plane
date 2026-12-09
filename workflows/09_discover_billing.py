@@ -42,7 +42,7 @@ from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql.types import (
     StructType, StructField, StringType, LongType, IntegerType,
-    DecimalType, TimestampType,
+    DecimalType, TimestampType, DateType,
 )
 
 spark = SparkSession.builder.getOrCreate()
@@ -101,6 +101,8 @@ USER_EP_TABLE  = f"{CATALOG}.{SCHEMA}.billing_user_endpoint_daily"
 USER_COST_TABLE = f"{CATALOG}.{SCHEMA}.billing_user_cost_daily"
 TAG_COST_TABLE  = f"{CATALOG}.{SCHEMA}.billing_cost_by_tag"
 EXT_SPEND_TABLE = f"{CATALOG}.{SCHEMA}.billing_external_model_spend"
+# Same spend per day and workspace, so the Overview can follow its date range and scope.
+EXT_SPEND_DAILY_TABLE = f"{CATALOG}.{SCHEMA}.billing_external_model_spend_daily"
 GATEWAY_COST_TABLE = f"{CATALOG}.{SCHEMA}.billing_gateway_cost_daily"
 AI_USER_COST_TABLE = f"{CATALOG}.{SCHEMA}.billing_ai_user_daily"
 REFRESH_STATE_TABLE = f"{CATALOG}.{SCHEMA}.billing_refresh_state"
@@ -137,6 +139,18 @@ EXT_SPEND_SCHEMA = StructType([
     StructField("provider", StringType(), True),
     StructField("model", StringType(), True),
     StructField("endpoint_name", StringType(), True),
+    StructField("call_count", LongType(), True),
+    StructField("total_cost_usd", DecimalType(18, 6), True),
+    StructField("last_seen", StringType(), True),
+    StructField("discovered_at", TimestampType(), False),
+])
+
+EXT_SPEND_DAILY_SCHEMA = StructType([
+    StructField("usage_date", DateType(), False),
+    StructField("workspace_id", StringType(), False),
+    StructField("provider", StringType(), False),
+    StructField("model", StringType(), False),
+    StructField("endpoint_name", StringType(), False),
     StructField("call_count", LongType(), True),
     StructField("total_cost_usd", DecimalType(18, 6), True),
     StructField("last_seen", StringType(), True),
@@ -964,6 +978,35 @@ if ext_spend_rows:
 else:
     spark.createDataFrame([], EXT_SPEND_SCHEMA).write.mode("overwrite").saveAsTable(EXT_SPEND_TABLE)
 print(f"✅ Wrote {len(ext_spend_rows)} rows to {EXT_SPEND_TABLE}")
+
+# Per day and workspace (a few hundred rows): the window aggregate above can't follow the
+# Overview's date range or a workspace scope.
+try:
+    ext_daily = _execute_sql(f"""
+        SELECT CAST(usage_date AS STRING)                 AS usage_date,
+               COALESCE(CAST(workspace_id AS STRING), '') AS workspace_id,
+               COALESCE(usage_metadata.provider, '')      AS provider,
+               COALESCE(usage_metadata.model, '')         AS model,
+               COALESCE(usage_metadata.endpoint_name, '') AS endpoint_name,
+               COUNT(*)                                   AS call_count,
+               ROUND(SUM(usage_quantity), 6)              AS total_cost_usd,
+               CAST(MAX(usage_end_time) AS STRING)        AS last_seen
+        FROM system.ai_gateway.external_model_spend
+        WHERE usage_date >= current_date() - INTERVAL {RETENTION_DAYS} DAYS
+        GROUP BY 1, 2, 3, 4, 5
+        HAVING ROUND(SUM(usage_quantity), 6) > 0
+    """)
+    from datetime import date as _date
+    spark.createDataFrame(
+        [(_date.fromisoformat(r["usage_date"]), r["workspace_id"], r["provider"], r["model"], r["endpoint_name"],
+          int(r.get("call_count") or 0), _dec(r.get("total_cost_usd"), 6), r.get("last_seen"), now)
+         for r in ext_daily], EXT_SPEND_DAILY_SCHEMA,
+    ).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(EXT_SPEND_DAILY_TABLE)
+    print(f"✅ Wrote {len(ext_daily)} rows to {EXT_SPEND_DAILY_TABLE}")
+except IncompleteBillingDownload:
+    raise
+except Exception as exc:
+    print(f"  ⚠️  daily external-model spend unavailable: {exc}")
 
 # COMMAND ----------
 

@@ -4,6 +4,8 @@ import { useQueryClient, useIsFetching } from '@tanstack/react-query'
 import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
 import {
   useWorkspacesPageData,
+  useWorkspaceDetail,
+  useWorkspaceProductTrend,
   useWorkspaceCostTrend,
   useWorkspaceDirectory,
   useBillingCacheStatus,
@@ -19,6 +21,7 @@ import {
   useRefreshMlflowCache,
   type WorkspaceSummary,
   type WorkspacePageData,
+  type WorkspaceDetailData,
 } from '@/api/hooks'
 import { RefreshButton } from '@/components/RefreshButton'
 import { WorkspaceTrendChart } from '@/components/WorkspaceTrendChart'
@@ -106,6 +109,10 @@ export default function WorkspacesPage() {
 
   const queryClient = useQueryClient()
   const { data: pageData, isLoading } = useWorkspacesPageData(range)
+  const { data: wsDetail, isLoading: wsDetailLoading } = useWorkspaceDetail(selectedWs, range)
+  // Start the product trend (all workspaces, as ProductTrendCard first asks for) together
+  // with page-data; the card only mounts after page-data, so it used to wait for it.
+  useWorkspaceProductTrend(range, [])
   const [trendWs, setTrendWs] = useState<string[]>([])
   const [productWs, setProductWs] = useState<string[]>([])
   const { data: pickedTrend } = useWorkspaceCostTrend(range, trendWs)
@@ -161,12 +168,10 @@ export default function WorkspacesPage() {
     if (!selectedWs || !pageData) return null
     const summary = pageData.workspace_summaries.find((ws) => ws.workspace_id === selectedWs)
     if (!summary) return null
-    const agents = pageData.all_agents.filter((a) => a.workspace_id === selectedWs)
-    const products = pageData.products_by_workspace.filter((p) => p.workspace_id === selectedWs)
-    const types = pageData.agent_type_breakdown.filter((t) => t.workspace_id === selectedWs)
     const services = pageData.top_services.filter((e) => e.workspace_id === selectedWs)
-    return { summary, agents, products, types, services }
-  }, [selectedWs, pageData])
+    const d = wsDetail?.workspace_id === selectedWs ? wsDetail : undefined
+    return { summary, services, agents: d?.agents ?? [], products: d?.products ?? [], types: d?.agent_types ?? [] }
+  }, [selectedWs, pageData, wsDetail])
 
   /* ── cost trend chart data ─────────────────────────── */
   // [] = the page's default (top 5 by model spend); otherwise the user's picks.
@@ -198,6 +203,7 @@ export default function WorkspacesPage() {
         ws={detailWs}
         wsId={selectedWs}
         currentWsId={pageData?.current_workspace_id ?? null}
+        detailLoading={wsDetailLoading}
         onBack={() => setSelectedWs(null)}
       />
     )
@@ -566,17 +572,19 @@ function WorkspaceDetail({
   ws,
   wsId,
   currentWsId,
+  detailLoading,
   onBack,
 }: {
   ws: {
     summary: WorkspaceSummary
-    agents: WorkspacePageData['all_agents']
-    products: WorkspacePageData['products_by_workspace']
-    types: WorkspacePageData['agent_type_breakdown']
+    agents: WorkspaceDetailData['agents']
+    products: WorkspaceDetailData['products']
+    types: WorkspaceDetailData['agent_types']
     services: WorkspacePageData['top_services']
   }
   wsId: string
   currentWsId: string | null
+  detailLoading: boolean
   onBack: () => void
 }) {
   const { data: wsDir } = useWorkspaceDirectory()
@@ -669,7 +677,7 @@ function WorkspaceDetail({
                 height={220}
               />
             ) : (
-              <p className="text-gray-400 text-sm">No agents discovered</p>
+              <p className="text-gray-400 text-sm">{detailLoading ? 'Loading…' : 'No agents discovered'}</p>
             )}
           </CardContent>
         </Card>
@@ -694,7 +702,7 @@ function WorkspaceDetail({
                 height={220}
               />
             ) : (
-              <p className="text-gray-400 text-sm">No product cost data</p>
+              <p className="text-gray-400 text-sm">{detailLoading ? 'Loading…' : 'No product cost data'}</p>
             )}
           </CardContent>
         </Card>
@@ -787,7 +795,7 @@ function WorkspaceDetail({
               />
             </>
           ) : (
-            <p className="text-gray-400 text-sm">No agents discovered in this workspace</p>
+            <p className="text-gray-400 text-sm">{detailLoading ? 'Loading agents…' : 'No agents discovered in this workspace'}</p>
           )}
         </CardContent>
       </Card>
@@ -832,7 +840,7 @@ function CostBreakdownTab({ data }: { data: WorkspacePageData | undefined }) {
   // Product cost aggregated
   const productTotals = useMemo(() => {
     const map: Record<string, number> = {}
-    for (const r of data.products_by_workspace) {
+    for (const r of data.product_totals ?? []) {
       const name = r.billing_origin_product
         .replace(/_/g, ' ')
         .replace(/\b\w/g, (c: string) => c.toUpperCase())
@@ -841,7 +849,7 @@ function CostBreakdownTab({ data }: { data: WorkspacePageData | undefined }) {
     return Object.entries(map)
       .map(([name, cost]) => ({ name, cost }))
       .sort((a, b) => b.cost - a.cost)
-  }, [data.products_by_workspace])
+  }, [data.product_totals])
 
   return (
     <div className="space-y-6">

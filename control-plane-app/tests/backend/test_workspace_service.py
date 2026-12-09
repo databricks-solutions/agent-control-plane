@@ -28,12 +28,15 @@ def _routes():
             {"workspace_id": "ws3", "total_requests": 7, "total_input_tokens": 1, "total_output_tokens": 1},
         ]),
         ("AS agent_count", [{"workspace_id": "ws1", "agent_count": 3, "agent_type_count": 2}]),
-        ("AS total_all_product_cost", [{"workspace_id": "ws1", "total_all_product_cost": 50.0}]),
         ("AS day, workspace_id", [{"day": "2026-12-01", "workspace_id": "ws1", "cost": 10.0}]),
         ("AS agent_type", [{"workspace_id": "ws1", "agent_type": "KA", "count": 3}]),
         ("AS requests", [{"workspace_id": "ws1", "service_name": "svc-a", "requests": 100}]),
-        ("AS total_cost FROM billing_product_daily", [{"workspace_id": "ws1", "billing_origin_product": "MODEL_SERVING",
-                                                      "total_cost": 50.0}]),
+        # GROUPING SETS ((workspace_id), (billing_origin_product)): per-workspace and per-product rows
+        ("AS total_cost FROM billing_product_daily", [
+            {"workspace_id": "ws1", "billing_origin_product": None, "total_cost": 50.0},
+            {"workspace_id": None, "billing_origin_product": "MODEL_SERVING", "total_cost": 40.0},
+            {"workspace_id": None, "billing_origin_product": "SQL", "total_cost": 10.0},
+        ]),
         ("endpoint_status, model_name", [{"workspace_id": "ws1", "name": "a", "type": "KA"}]),
     ]
 
@@ -78,7 +81,7 @@ class TestPageShape:
         out = _run(_FakeCursor(_routes()))
         assert set(out) == {
             "current_workspace_id", "kpis", "workspace_summaries", "cost_trend", "cost_trend_totals", "window",
-            "agent_type_breakdown", "top_services", "products_by_workspace", "all_agents",
+            "top_services", "product_totals",
         }
         assert set(out["kpis"]) == {
             "total_workspaces", "total_gateway_cost", "total_all_product_cost", "total_agents",
@@ -133,7 +136,7 @@ class TestScoping:
                  if any(t in s for t in ("billing_gateway_cost_daily", "uag_usage_daily_fact", "billing_product_daily",
                                          "discovered_agents"))
                  and s.split()[0] not in ("SAVEPOINT", "RELEASE", "ROLLBACK")]
-        assert len(reads) >= 10
+        assert len(reads) >= 8
         for sql, params in reads:
             assert "workspace_id = ANY(%s)" in sql, sql[:120]
             if TREND_SQL in sql:
@@ -173,7 +176,7 @@ class TestMissingTables:
         out = _run(cur)
         assert out["kpis"]["total_gateway_cost"] == 0.0
         assert out["cost_trend"] == []
-        assert out["products_by_workspace"] and out["all_agents"]
+        assert out["product_totals"] and out["workspace_summaries"][0]["agent_count"] == 3
 
 
 def test_range_grain_and_prior_window():
@@ -237,3 +240,41 @@ def test_product_trend_groups_tail_as_other_and_scopes():
     with patch("backend.database.execute_query", return_value=[]) as q3:
         w.get_workspace_product_trend([], allowed_workspace_ids=None)
     assert "workspace_id = ANY" not in q3.call_args.args[0]       # all workspaces by default
+
+
+def test_page_no_longer_ships_drill_down_rows_and_scans_products_once():
+    cur = _FakeCursor(_routes())
+    out = _run(cur)
+    assert "all_agents" not in out and "products_by_workspace" not in out
+    assert out["product_totals"] == [{"billing_origin_product": "MODEL_SERVING", "total_cost": 40.0},
+                                     {"billing_origin_product": "SQL", "total_cost": 10.0}]
+    assert sum("FROM billing_product_daily" in q for q in cur.sqls) == 1
+    assert not any("endpoint_status, model_name" in q for q in cur.sqls)   # agents list → detail
+
+
+def _detail(cur, ws, allowed=None):
+    from backend.services import workspace_service as w
+    conn = MagicMock()
+    conn.cursor.return_value = cur
+
+    @contextmanager
+    def _conn():
+        yield conn
+
+    with patch.object(w.DatabasePool, "get_connection", _conn):
+        return w.get_workspace_detail(ws, 30, allowed_workspace_ids=allowed)
+
+
+def test_detail_reads_only_the_opened_workspace():
+    cur = _FakeCursor(_routes())
+    out = _detail(cur, "ws1")
+    assert out["agents"] and out["agent_types"] and out["products"]
+    reads = [(q, p) for q, p in cur.log if q.split()[0] not in ("SAVEPOINT", "RELEASE", "ROLLBACK")]
+    assert len(reads) == 3 and all("workspace_id = %s" in q and p[0] == "ws1" for q, p in reads)
+
+
+def test_detail_outside_the_callers_scope_is_empty_without_db():
+    cur = _FakeCursor(_routes())
+    out = _detail(cur, "ws9", allowed=SCOPED)
+    assert out == {"workspace_id": "ws9", "agents": [], "agent_types": [], "products": []}
+    assert cur.log == []

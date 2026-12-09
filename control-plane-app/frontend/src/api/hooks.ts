@@ -1721,7 +1721,6 @@ export interface WorkspacePageData {
   kpis: WorkspaceKpis
   workspace_summaries: WorkspaceSummary[]
   cost_trend: Array<{ day: string; workspace_id: string; cost: number }>
-  agent_type_breakdown: Array<{ workspace_id: string; agent_type: string; count: number }>
   /** Unity Gateway services per workspace: cost (endpoint map) + requests (gateway fact) */
   top_services: Array<{
     workspace_id: string
@@ -1731,17 +1730,40 @@ export interface WorkspacePageData {
     total_dbus: number
     requests: number
   }>
-  products_by_workspace: Array<{ workspace_id: string; billing_origin_product: string; total_cost: number }>
-  all_agents: Array<{
-    workspace_id: string
-    name: string
-    type: string
-    endpoint_name: string
-    endpoint_status: string
-    model_name: string
-    creator: string
-    source: string
-  }>
+  /** All-product cost per product across the workspaces in scope (the drill-down's
+   *  per-workspace split comes from useWorkspaceDetail). */
+  product_totals: Array<{ billing_origin_product: string; total_cost: number }>
+}
+
+export interface WorkspaceAgent {
+  workspace_id: string
+  name: string
+  type: string
+  endpoint_name: string
+  endpoint_status: string
+  model_name: string
+  creator: string
+  source: string
+}
+
+/** One workspace's drill-down, fetched when it is opened. */
+export interface WorkspaceDetailData {
+  workspace_id: string
+  agents: WorkspaceAgent[]
+  agent_types: Array<{ workspace_id: string; agent_type: string; count: number }>
+  products: Array<{ workspace_id: string; billing_origin_product: string; total_cost: number }>
+}
+
+export function useWorkspaceDetail(workspaceId: string | null, range: RangeParams) {
+  const params = rangeParams(range)
+  return useQuery({
+    queryKey: ['workspaces', 'detail', workspaceId, params],
+    enabled: !!workspaceId,
+    queryFn: async () => {
+      const { data } = await apiClient.get(`/workspaces/${encodeURIComponent(workspaceId!)}/detail`, { params })
+      return data as WorkspaceDetailData
+    },
+  })
 }
 
 export function useWorkspacesPageData(range: RangeParams) {
@@ -2708,6 +2730,9 @@ export function useWorkspaceProductTrend(range: RangeParams, workspaceIds: strin
   return useQuery({
     queryKey: ['workspaces', 'product-trend', params],
     placeholderData: (prev) => prev,
+    // The Workspaces page starts this with page-data; the card mounting a moment later
+    // must reuse that result, not refetch it (billing data changes every 30 min at most).
+    staleTime: 60_000,
     queryFn: async () => (await apiClient.get('/workspaces/product-trend', { params })).data as ProductTrend,
   })
 }
