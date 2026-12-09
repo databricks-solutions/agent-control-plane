@@ -2854,22 +2854,27 @@ if _AI_MODE == "full":
 # Runs per experiment (Observability › experiment drill-down): each experiment's newest
 # EXP_RUNS_PER_EXPERIMENT runs, so opening one reads Lakebase, not system.mlflow live.
 # ~200k runs / ~750 MB on a large account (tags / params / metrics JSON), but only ~11k
-# runs change a day, so normal runs upsert what changed since the table's newest
-# update_time (minus an hour for late writes), drop soft-deleted runs, and trim the
-# touched experiments back to their newest N. A full load (one transaction: readers keep
-# the previous rows until it commits) runs when the table is new, empty, or weekly.
+# runs change a day, so normal runs upsert what changed since the previous sync started
+# (minus EXP_RUNS_LATE_MARGIN_H for rows that reach runs_latest late), drop soft-deleted
+# runs, and trim the touched experiments back to their newest N. (A deleted run's slot is
+# refilled by the next full load, not right away.) A full load (one transaction: readers
+# keep the previous rows until it commits) runs when the table is new, empty, or weekly.
+# Each successful sync stamps billing_cache_meta 'sync:observability_experiment_runs';
+# the app reads runs live when that stamp is old, so a stuck sync can't serve stale runs.
 EXP_RUNS_PER_EXPERIMENT = 1000
 EXP_RUNS_FULL_EVERY_DAYS = 7
+EXP_RUNS_LATE_MARGIN_H = 2
 _EXP_RUNS_COLS = ["run_id", "experiment_id", "workspace_id", "status", "start_time", "end_time", "user_id",
                   "run_name", "tags", "params", "metrics", "updated_ms"]
 _EXP_RUNS_SELECT = """
-    SELECT run_id, CAST(experiment_id AS STRING) AS experiment_id, CAST(workspace_id AS STRING) AS workspace_id,
+    SELECT run_id, CAST(experiment_id AS STRING) AS experiment_id,
+           COALESCE(CAST(workspace_id AS STRING), '') AS workspace_id,
            status,
            CAST(UNIX_TIMESTAMP(start_time) * 1000 AS BIGINT) AS start_time,
            CAST(UNIX_TIMESTAMP(end_time) * 1000 AS BIGINT)   AS end_time,
            created_by AS user_id, run_name,
            TO_JSON(tags) AS tags, TO_JSON(params) AS params, TO_JSON(aggregated_metrics) AS metrics,
-           CAST(UNIX_TIMESTAMP(update_time) * 1000 AS BIGINT) AS updated_ms,
+           CAST(UNIX_TIMESTAMP(COALESCE(update_time, start_time)) * 1000 AS BIGINT) AS updated_ms,
            delete_time IS NOT NULL AS deleted
     FROM system.mlflow.runs_latest"""
 exp_runs_count, exp_runs_mode = 0, "skipped"
@@ -2890,13 +2895,24 @@ try:
         cur.execute("SELECT last_refreshed FROM billing_cache_meta WHERE cache_key = %s",
                     ("full_sync:observability_experiment_runs",))
         stamped = _first_col(cur.fetchone())
+        cur.execute("SELECT last_refreshed FROM billing_cache_meta WHERE cache_key = %s",
+                    ("sync:observability_experiment_runs",))
+        last_sync = _first_col(cur.fetchone())
+        cur.execute("SELECT NOW()")
+        sync_started = _first_col(cur.fetchone())   # stamped on success: the next run's window
     uag_conn.commit()
     if stamped is not None and stamped.tzinfo is None:
         stamped = stamped.replace(tzinfo=timezone.utc)
     full = (hwm is None or stamped is None
             or (datetime.now(timezone.utc) - stamped).days >= EXP_RUNS_FULL_EVERY_DAYS)
     _ins = (f"INSERT INTO observability_experiment_runs ({', '.join(_EXP_RUNS_COLS)}, last_synced) VALUES %s")
-    _to_t = lambda r: tuple(getattr(r, c, None) for c in _EXP_RUNS_COLS) + (now,)  # noqa: E731
+
+    def _clean(v):
+        # Postgres TEXT / JSONB reject NUL (a raw \x00, or \u0000 inside JSON); one such
+        # run would otherwise fail every load.
+        return v.replace("\x00", "").replace("\\u0000", "") if isinstance(v, str) else v
+
+    _to_t = lambda r: tuple(_clean(getattr(r, c, None)) for c in _EXP_RUNS_COLS) + (now,)  # noqa: E731
     if full:
         exp_runs_mode = "full"
         print(f"▸ Syncing runs per experiment (newest {EXP_RUNS_PER_EXPERIMENT} each, full) ...")
@@ -2905,25 +2921,29 @@ try:
                 SELECT *, ROW_NUMBER() OVER (PARTITION BY experiment_id ORDER BY start_time DESC) AS rn
                 FROM ({_EXP_RUNS_SELECT} WHERE delete_time IS NULL AND experiment_id IS NOT NULL)
             ) WHERE rn <= {EXP_RUNS_PER_EXPERIMENT}""")
+        _ins_full = _ins + " ON CONFLICT (workspace_id, run_id) DO NOTHING"   # a duplicate source row
         with uag_conn.cursor() as cur:
             cur.execute("DELETE FROM observability_experiment_runs")
             buf = []
             for r in _df.toLocalIterator():
                 buf.append(_to_t(r))
                 if len(buf) >= 1000:
-                    execute_values(cur, _ins, buf, page_size=1000)
+                    execute_values(cur, _ins_full, buf, page_size=1000)
                     exp_runs_count += len(buf)
                     buf = []
             if buf:
-                execute_values(cur, _ins, buf, page_size=1000)
+                execute_values(cur, _ins_full, buf, page_size=1000)
                 exp_runs_count += len(buf)
         uag_conn.commit()
         _stamp_full_sync(uag_conn, "observability_experiment_runs", exp_runs_count)
     else:
         exp_runs_mode = "incremental"
-        since = int(hwm) - 3600 * 1000
+        # From when the previous sync started (not the newest row's update_time: a run can
+        # reach runs_latest after newer ones were already copied), minus a margin.
+        base_ms = int(last_sync.timestamp() * 1000) if last_sync is not None else int(hwm)
+        since = base_ms - EXP_RUNS_LATE_MARGIN_H * 3600 * 1000
         print(f"▸ Syncing runs per experiment (changed since {since} ms) ...")
-        changed = spark.sql(f"{_EXP_RUNS_SELECT} WHERE update_time >= timestamp_millis({since}) "
+        changed = spark.sql(f"{_EXP_RUNS_SELECT} WHERE COALESCE(update_time, start_time) >= timestamp_millis({since}) "
                             "AND experiment_id IS NOT NULL").collect()
         live = [r for r in changed if not r["deleted"]]
         gone = [(r["workspace_id"] or "", r["run_id"]) for r in changed if r["deleted"]]
@@ -2950,6 +2970,12 @@ try:
         uag_conn.commit()
         exp_runs_count = len(live)
         print(f"  ({len(live)} upserted, {len(gone)} deleted, {len(touched)} experiments trimmed)")
+    with uag_conn.cursor() as cur:
+        cur.execute("""INSERT INTO billing_cache_meta (cache_key, last_refreshed, rows_loaded) VALUES (%s, %s, %s)
+                       ON CONFLICT (cache_key) DO UPDATE
+                       SET last_refreshed = EXCLUDED.last_refreshed, rows_loaded = EXCLUDED.rows_loaded""",
+                    ("sync:observability_experiment_runs", sync_started, exp_runs_count))
+    uag_conn.commit()
     print(f"  ✅ runs per experiment: {exp_runs_mode}, {exp_runs_count} rows in {_t_runs.time() - _t0_runs:.1f}s")
 except Exception as exc:
     uag_conn.rollback()

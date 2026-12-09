@@ -144,8 +144,9 @@ async def list_runs(
         token = _obo_token(request)
         exp_ids = [e.strip() for e in (experiment_ids or "").split(",") if e.strip()]
         if len(exp_ids) == 1 and (workspace_id == "all" or workspace_ids or workspace_id):
-            # One experiment's runs (the Experiments drill-down): read live and in full
-            # instead of from the account-wide "newest runs" cache.
+            # One experiment's runs (the Experiments drill-down): its newest runs from the
+            # per-experiment Lakebase cache, live when that has none or is stale (see
+            # mlflow_service.get_experiment_runs), not the account-wide "newest runs" cache.
             return mlflow_service.get_experiment_runs(
                 exp_ids[0], allowed_workspace_ids=resolve_scope(user, None))
         ids = [w for w in (workspace_ids.split(",") if workspace_ids else []) if w]

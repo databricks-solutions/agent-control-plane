@@ -1847,8 +1847,9 @@ def get_experiment_runs(
 ) -> List[Dict[str, Any]]:
     """One experiment's runs (newest first, up to ``limit``). Read from
     ``observability_experiment_runs`` (the sync keeps each experiment's newest 1,000
-    runs); live from system.mlflow.runs_latest only when that has nothing for this
-    experiment (new since the last sync, or not synced yet). Same row shape either way.
+    runs); live from system.mlflow.runs_latest when that has nothing for this experiment
+    (new since the last sync), its last sync is over EXP_RUNS_MAX_AGE_S old, or more
+    than EXP_RUNS_CACHED_PER_EXPERIMENT runs are asked for. Same row shape either way.
     Scoped callers only see runs in their workspaces. If the live read fails too, falls
     back to the account-wide newest-runs cache filtered to this experiment."""
     exp = str(experiment_id or "").strip()
@@ -1905,10 +1906,38 @@ def get_experiment_runs(
 
 
 
+# What the sync keeps per experiment, and how old its last successful sync may be before
+# the drill-down reads live instead (a stuck sync must not serve stale runs as current).
+EXP_RUNS_CACHED_PER_EXPERIMENT = 1000
+EXP_RUNS_MAX_AGE_S = 2 * 3600
+_exp_runs_fresh: Dict[str, Any] = {"at": 0.0, "ok": False}
+
+
+def _experiment_runs_cache_fresh() -> bool:
+    """True when the sync stamped observability_experiment_runs within EXP_RUNS_MAX_AGE_S
+    (checked at most once a minute)."""
+    import time as _time
+    if _time.time() - _exp_runs_fresh["at"] < 60:
+        return _exp_runs_fresh["ok"]
+    ok = False
+    try:
+        row = execute_query(
+            "SELECT EXTRACT(EPOCH FROM (NOW() - last_refreshed)) AS age_s FROM billing_cache_meta "
+            "WHERE cache_key = 'sync:observability_experiment_runs'")
+        ok = bool(row) and row[0].get("age_s") is not None and float(row[0]["age_s"]) < EXP_RUNS_MAX_AGE_S
+    except Exception:
+        ok = False
+    _exp_runs_fresh.update(at=_time.time(), ok=ok)
+    return ok
+
+
 def _cached_experiment_runs(exp: str, allowed_workspace_ids: Optional[List[str]], limit: int) -> List[Dict[str, Any]]:
     """The experiment's runs from observability_experiment_runs; [] when the table is
-    missing, not synced, or has none for this experiment (the caller then reads live)."""
+    missing, its last sync is too old, the caller wants more runs than it keeps, or it
+    has none for this experiment (the caller then reads live)."""
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
+        return []
+    if int(limit) > EXP_RUNS_CACHED_PER_EXPERIMENT or not _experiment_runs_cache_fresh():
         return []
     where, params = "experiment_id = %s", [exp]
     if allowed_workspace_ids is not None:

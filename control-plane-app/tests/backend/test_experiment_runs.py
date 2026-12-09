@@ -118,7 +118,8 @@ def test_reads_the_per_experiment_cache_and_skips_the_live_read():
     from backend.services import mlflow_service as m
     rows = [{"run_id": "r1", "experiment_id": "42", "workspace_id": "1", "status": "FINISHED", "start_time": 1700,
              "end_time": 1800, "user_id": "a", "run_name": "x", "tags": {"a": "b"}, "params": {}, "metrics": []}]
-    with patch(f"{SVC}.execute_query", return_value=rows) as eq, patch(f"{SVC}._execute_system_sql") as live:
+    with patch(f"{SVC}._experiment_runs_cache_fresh", return_value=True), \
+         patch(f"{SVC}.execute_query", return_value=rows) as eq, patch(f"{SVC}._execute_system_sql") as live:
         out = m.get_experiment_runs("42", allowed_workspace_ids=["1"])
     live.assert_not_called()
     sql, params = eq.call_args.args
@@ -130,7 +131,8 @@ def test_reads_the_per_experiment_cache_and_skips_the_live_read():
 def test_reads_live_when_the_cache_has_nothing_for_the_experiment():
     from backend.services import mlflow_service as m
     live_rows = [{"run_id": "new", "start_time": "5", "end_time": None, "tags": "{}", "params": "{}", "metrics": "[]"}]
-    with patch(f"{SVC}.execute_query", side_effect=[[]]), \
+    with patch(f"{SVC}._experiment_runs_cache_fresh", return_value=True), \
+         patch(f"{SVC}.execute_query", side_effect=[[]]), \
          patch(f"{SVC}._execute_system_sql", return_value=live_rows) as live:
         out = m.get_experiment_runs("42")
     live.assert_called_once()
@@ -139,7 +141,41 @@ def test_reads_live_when_the_cache_has_nothing_for_the_experiment():
 
 def test_missing_cache_table_reads_live():
     from backend.services import mlflow_service as m
-    with patch(f"{SVC}.execute_query", side_effect=Exception('relation "observability_experiment_runs" does not exist')), \
+    with patch(f"{SVC}._experiment_runs_cache_fresh", return_value=True), \
+         patch(f"{SVC}.execute_query", side_effect=Exception('relation "observability_experiment_runs" does not exist')), \
          patch(f"{SVC}._execute_system_sql", return_value=[{"run_id": "r", "start_time": "1"}]) as live:
         assert m.get_experiment_runs("42")[0]["run_id"] == "r"
     live.assert_called_once()
+
+
+def test_a_stale_cache_is_skipped_for_the_live_read():
+    from backend.services import mlflow_service as m
+    with patch(f"{SVC}._experiment_runs_cache_fresh", return_value=False), \
+         patch(f"{SVC}.execute_query") as eq, \
+         patch(f"{SVC}._execute_system_sql", return_value=[{"run_id": "live", "start_time": "1"}]):
+        assert m.get_experiment_runs("42")[0]["run_id"] == "live"
+    assert not any("observability_experiment_runs" in c.args[0] for c in eq.call_args_list)
+
+
+def test_more_runs_than_the_cache_keeps_reads_live():
+    from backend.services import mlflow_service as m
+    with patch(f"{SVC}._experiment_runs_cache_fresh", return_value=True), \
+         patch(f"{SVC}.execute_query") as eq, \
+         patch(f"{SVC}._execute_system_sql", return_value=[{"run_id": "live", "start_time": "1"}]) as live:
+        m.get_experiment_runs("42", limit=5000)
+    live.assert_called_once()
+    assert "LIMIT 5000" in live.call_args.args[0]
+
+
+def test_freshness_comes_from_the_sync_stamp_and_is_cached():
+    from backend.services import mlflow_service as m
+    m._exp_runs_fresh.update(at=0.0, ok=False)
+    with patch(f"{SVC}.execute_query", return_value=[{"age_s": 1800.0}]) as eq:
+        assert m._experiment_runs_cache_fresh() is True
+        assert m._experiment_runs_cache_fresh() is True
+    eq.assert_called_once()
+    assert "sync:observability_experiment_runs" in eq.call_args.args[0]
+    m._exp_runs_fresh.update(at=0.0, ok=False)
+    with patch(f"{SVC}.execute_query", return_value=[{"age_s": 3 * 3600.0}]):
+        assert m._experiment_runs_cache_fresh() is False
+    m._exp_runs_fresh.update(at=0.0, ok=False)
