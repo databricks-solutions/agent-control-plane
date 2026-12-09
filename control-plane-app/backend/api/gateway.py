@@ -401,31 +401,6 @@ def fallback_routing(user: UserInfo = Depends(get_current_user)):
     return gateway_service.get_fallback_routing(allowed_workspace_ids=get_allowed_workspace_ids(user))
 
 
-@router.get("/inference-logs")
-def inference_logs(
-    limit: int = Query(default=50, le=500),
-    endpoint_name: Optional[str] = Query(None),
-    user: UserInfo = Depends(get_current_user),
-):
-    """Recent request logs from system tables."""
-    return gateway_service.get_inference_logs(
-        limit, endpoint_name, allowed_workspace_ids=get_allowed_workspace_ids(user),
-    )
-
-
-@router.get("/metrics")
-def operational_metrics(
-    hours: int = Query(default=24, le=168),
-    user: UserInfo = Depends(get_current_user),
-):
-    """Operational metrics from system tables."""
-    return gateway_service.get_operational_metrics(
-        hours, allowed_workspace_ids=get_allowed_workspace_ids(user),
-    )
-
-
-# ── Usage-dashboard parity (gateway_insights_service) ─────────────────────────
-
 @router.get("/usage-explorer")
 def usage_explorer(
     start_date: Optional[str] = Query(None, description="YYYY-MM-DD (clamped to the 30-day fact window)"),

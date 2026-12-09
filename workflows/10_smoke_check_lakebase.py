@@ -147,6 +147,7 @@ EXPECTED = [
     "uag_user_mix",                  # per-user model / service mix (30d)
     "observability_trace_daily_uc",  # exact UC trace counts per table / workspace / day
     "billing_external_model_spend_daily",  # external LLM $ per day and workspace
+    "observability_experiment_runs",  # newest 1,000 runs per experiment (drill-down)
     "uag_requester_service_daily",   # requests per user per service per day (90d, Admin)
     "billing_cache_meta",
     # App-managed tables created in Phase 7 of 02_sync_to_lakebase. These were

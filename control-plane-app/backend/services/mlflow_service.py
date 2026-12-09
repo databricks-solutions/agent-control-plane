@@ -1845,14 +1845,19 @@ def get_experiment_runs(
     allowed_workspace_ids: Optional[List[str]] = None,
     limit: int = EXPERIMENT_RUNS_LIMIT,
 ) -> List[Dict[str, Any]]:
-    """Every run of one experiment (newest first, up to ``limit``), read live from
-    system.mlflow.runs_latest — the Lakebase cache only keeps the account's newest runs,
-    so an experiment's own runs can be missing from it. Same row shape as the cache.
-    Scoped callers only see runs in their workspaces. Falls back to the cache (filtered
-    to this experiment) when the live query fails."""
+    """One experiment's runs (newest first, up to ``limit``). Read from
+    ``observability_experiment_runs`` (the sync keeps each experiment's newest 1,000
+    runs); live from system.mlflow.runs_latest when that has nothing for this experiment
+    (new since the last sync), its last sync is over EXP_RUNS_MAX_AGE_S old, or more
+    than EXP_RUNS_CACHED_PER_EXPERIMENT runs are asked for. Same row shape either way.
+    Scoped callers only see runs in their workspaces. If the live read fails too, falls
+    back to the account-wide newest-runs cache filtered to this experiment."""
     exp = str(experiment_id or "").strip()
     if not _NUMERIC_ID.match(exp):
         return []
+    cached = _cached_experiment_runs(exp, allowed_workspace_ids, limit)
+    if cached:
+        return cached
     ws_clause = ""
     if allowed_workspace_ids is not None:
         ids = [w for w in allowed_workspace_ids if _NUMERIC_ID.match(str(w))]
@@ -1899,6 +1904,62 @@ def get_experiment_runs(
         logger.warning("cached experiment runs failed: %s", exc)
         return []
 
+
+
+# What the sync keeps per experiment, and how old its last successful sync may be before
+# the drill-down reads live instead (a stuck sync must not serve stale runs as current).
+EXP_RUNS_CACHED_PER_EXPERIMENT = 1000
+EXP_RUNS_MAX_AGE_S = 2 * 3600
+_exp_runs_fresh: Dict[str, Any] = {"at": 0.0, "ok": False}
+
+
+def _experiment_runs_cache_fresh() -> bool:
+    """True when the sync stamped observability_experiment_runs within EXP_RUNS_MAX_AGE_S
+    (checked at most once a minute)."""
+    import time as _time
+    if _time.time() - _exp_runs_fresh["at"] < 60:
+        return _exp_runs_fresh["ok"]
+    ok = False
+    try:
+        row = execute_query(
+            "SELECT EXTRACT(EPOCH FROM (NOW() - last_refreshed)) AS age_s FROM billing_cache_meta "
+            "WHERE cache_key = 'sync:observability_experiment_runs'")
+        ok = bool(row) and row[0].get("age_s") is not None and float(row[0]["age_s"]) < EXP_RUNS_MAX_AGE_S
+    except Exception:
+        ok = False
+    _exp_runs_fresh.update(at=_time.time(), ok=ok)
+    return ok
+
+
+def _cached_experiment_runs(exp: str, allowed_workspace_ids: Optional[List[str]], limit: int) -> List[Dict[str, Any]]:
+    """The experiment's runs from observability_experiment_runs; [] when the table is
+    missing, its last sync is too old, the caller wants more runs than it keeps, or it
+    has none for this experiment (the caller then reads live)."""
+    if allowed_workspace_ids is not None and not allowed_workspace_ids:
+        return []
+    if int(limit) > EXP_RUNS_CACHED_PER_EXPERIMENT or not _experiment_runs_cache_fresh():
+        return []
+    where, params = "experiment_id = %s", [exp]
+    if allowed_workspace_ids is not None:
+        where += " AND workspace_id = ANY(%s)"
+        params.append(list(allowed_workspace_ids))
+    params.append(int(limit))
+    try:
+        rows = execute_query(
+            f"""SELECT run_id, experiment_id, workspace_id, status, start_time, end_time, user_id, run_name,
+                       tags, params, metrics
+                FROM observability_experiment_runs WHERE {where}
+                ORDER BY start_time DESC NULLS LAST LIMIT %s""", tuple(params))
+    except Exception as exc:
+        logger.info("observability_experiment_runs unavailable, reading runs live: %s", exc)
+        return []
+    return [{**r,
+             "start_time": int(r.get("start_time") or 0),
+             "end_time": int(r["end_time"]) if r.get("end_time") else None,
+             "tags": _parse_json_field(r.get("tags"), {}),
+             "params": _parse_json_field(r.get("params"), {}),
+             "metrics": _parse_json_field(r.get("metrics"), []),
+             "data_source": "system_table"} for r in rows]
 
 
 AI_AUDIT_DAYS = 90       # what the daily audit tables keep (trace_retention_days)

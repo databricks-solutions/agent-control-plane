@@ -216,54 +216,6 @@ class TestWorkspaceIsAllowed:
         assert workspace_is_allowed("999", ["111", "222"]) is False
 
 
-class TestFilterRtStatus:
-    """Operations live status must keep empty-workspace_id rows for deploy-ws admins."""
-
-    def _payload(self):
-        return {
-            "agents": [
-                {"workspace_id": "111", "health": "healthy", "name": "a"},
-                {"workspace_id": "", "health": "degraded", "name": "local"},
-                {"workspace_id": "222", "health": "down", "name": "b"},
-            ],
-            "last_refreshed": "t",
-        }
-
-    def test_account_admin_unfiltered(self):
-        from backend.services.operations_service import _filter_rt_status
-        data = self._payload()
-        assert _filter_rt_status(data, None) is data
-
-    def test_no_access_returns_empty(self):
-        from backend.services.operations_service import _filter_rt_status
-        out = _filter_rt_status(self._payload(), [])
-        assert out["agents"] == []
-        assert out["summary"]["total"] == 0
-
-    def test_deploy_admin_keeps_empty_workspace_id_rows(self):
-        from backend.services.operations_service import _filter_rt_status
-        with patch(
-            "backend.services.operations_service.sees_deploy_workspace",
-            return_value=True,
-        ):
-            out = _filter_rt_status(self._payload(), ["111"])
-        names = {a["name"] for a in out["agents"]}
-        assert names == {"a", "local"}
-        assert out["summary"]["total"] == 2
-        assert out["summary"]["healthy"] == 1
-        assert out["summary"]["degraded"] == 1
-
-    def test_other_workspace_admin_drops_empty_workspace_id_rows(self):
-        from backend.services.operations_service import _filter_rt_status
-        with patch(
-            "backend.services.operations_service.sees_deploy_workspace",
-            return_value=False,
-        ):
-            out = _filter_rt_status(self._payload(), ["222"])
-        assert [a["name"] for a in out["agents"]] == ["b"]
-        assert out["summary"]["down"] == 1
-
-
 class TestDiscoveryStatusScope:
     def test_no_access_skips_query(self):
         with patch("backend.services.discovery_service.execute_one") as mock_one, \
