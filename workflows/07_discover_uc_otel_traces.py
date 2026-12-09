@@ -959,7 +959,7 @@ from concurrent.futures import ThreadPoolExecutor
 AUDIT_STEP_SECONDS: Dict[str, float] = {}
 
 # Incremental cache of a system-table slice (same helper as 01_discover_agents.py and
-# 03_discover_knowledge_bases.py — keep the copies in sync). Normal runs replace only the
+# 03_discover_knowledge_bases.py — keep the three copies in sync). Normal runs replace only the
 # last CACHE_LOOKBACK_DAYS (late-arriving rows included); a full reload runs when the cache
 # is missing, its window changed, or weekly. Any failure returns `source`.
 CACHE_LOOKBACK_DAYS = 3
@@ -969,34 +969,51 @@ CACHE_SECONDS: Dict[str, float] = {}
 
 def _cached_source(name: str, select_sql: str, window_days: int, source: str) -> str:
     """Refresh `_cache_<name>` from `select_sql` (with a `{lo}` DATE placeholder and an
-    `event_date` column) and return its name, or `source` on any failure."""
+    `event_date` column) and return its name, or `source` on any failure.
+
+    Full reload when the cache is missing, its window or query changed (`acp.sql_hash`),
+    it is older than CACHE_FULL_EVERY_DAYS, or it predates `acp.last_refresh`. Otherwise
+    replace from the earlier of today - CACHE_LOOKBACK_DAYS and the last refresh date, so
+    days the job missed (paused, failing) are refilled, not left as a gap until the
+    weekly reload."""
+    import hashlib
     import time as _t
+    from datetime import date as _date, timedelta as _td
     tbl = f"{CATALOG}.{SCHEMA}._cache_{name}"
     t0 = _t.time()
+    sql_hash = hashlib.sha1(select_sql.encode()).hexdigest()[:16]
+    today = datetime.now(timezone.utc).date()   # no Spark job: avoids waiting for executors
     try:
-        full = True
+        full, last_refresh = True, None
         if spark.catalog.tableExists(tbl):
             props = {r["key"]: r["value"] for r in spark.sql(f"SHOW TBLPROPERTIES {tbl}").collect()}
-            last = props.get("acp.last_full", "")
             fresh = False
-            if last:
-                try:
-                    fresh = (datetime.now(timezone.utc) - datetime.fromisoformat(last)).days < CACHE_FULL_EVERY_DAYS
-                except ValueError:
-                    fresh = False
-            full = not (props.get("acp.window_days") == str(window_days) and fresh)
+            try:
+                fresh = (datetime.now(timezone.utc)
+                         - datetime.fromisoformat(props.get("acp.last_full", ""))).days < CACHE_FULL_EVERY_DAYS
+            except ValueError:
+                fresh = False
+            try:
+                last_refresh = _date.fromisoformat(props.get("acp.last_refresh", ""))
+            except ValueError:
+                last_refresh = None
+            full = not (fresh and props.get("acp.window_days") == str(window_days)
+                        and props.get("acp.sql_hash") == sql_hash
+                        and last_refresh is not None and (today - last_refresh).days < window_days)
         if full:
             spark.sql(f"CREATE OR REPLACE TABLE {tbl} AS "
                       + select_sql.format(lo=f"current_date() - INTERVAL {window_days} DAYS"))
             spark.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('acp.window_days' = '{window_days}', "
-                      f"'acp.last_full' = '{datetime.now(timezone.utc).isoformat()}')")
+                      f"'acp.last_full' = '{datetime.now(timezone.utc).isoformat()}', "
+                      f"'acp.sql_hash' = '{sql_hash}', 'acp.last_refresh' = '{today.isoformat()}')")
             mode = "full"
         else:
-            cutoff = (datetime.now(timezone.utc).date() - timedelta(days=CACHE_LOOKBACK_DAYS)).isoformat()
+            cutoff = min(today - _td(days=CACHE_LOOKBACK_DAYS), last_refresh).isoformat()
             (spark.sql(select_sql.format(lo=f"DATE'{cutoff}'")).write.mode("overwrite")
                 .option("replaceWhere", f"event_date >= '{cutoff}'").option("mergeSchema", "true")
                 .saveAsTable(tbl))
             spark.sql(f"DELETE FROM {tbl} WHERE event_date < current_date() - INTERVAL {window_days} DAYS")
+            spark.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('acp.last_refresh' = '{today.isoformat()}')")
             mode = f"incremental from {cutoff}"
         CACHE_SECONDS[name] = round(_t.time() - t0, 1)
         print(f"  ▸ cache {name}: {mode} in {CACHE_SECONDS[name]}s")
@@ -1197,7 +1214,7 @@ for _key, _tbl in (("daily_service", AI_AUDIT_DAILY_SERVICE_TABLE), ("daily_acti
         print(f"  ⚠️  {_tbl} unavailable (previous snapshot kept): {str(_audit_err.get(_key))[:200]}")
 spark.createDataFrame(audit_recent_rows, AI_AUDIT_RECENT_SCHEMA).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(AI_AUDIT_RECENT_TABLE)
 print(f"✅ Wrote {len(audit_summary_rows)} summary + {len(audit_recent_rows)} recent rows to AI audit tables")
-print(f"▸ AI audit reads in {_time.time() - _t_audit:.1f}s (parallel): {AUDIT_STEP_SECONDS}")
+print(f"▸ AI audit reads in {_time.time() - _t_audit:.1f}s (parallel, after the cache refresh): {AUDIT_STEP_SECONDS}")
 
 # COMMAND ----------
 
