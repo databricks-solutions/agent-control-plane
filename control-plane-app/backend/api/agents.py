@@ -191,13 +191,26 @@ def discovery_diagnostics(user: UserInfo = Depends(get_current_user)):
 
 
 @router.get("/with-permissions")
-def agents_with_permissions(request: Request, user: UserInfo = Depends(get_current_user)):
-    """List all agents with their cached permissions (from Lakebase).
+def agents_with_permissions(
+    request: Request,
+    page: Optional[int] = Query(default=None, ge=0, description="With page: one page, filtered and sorted server-side"),
+    page_size: int = Query(default=10, ge=1, le=200),
+    search: str = Query(default=""),
+    type: str = Query(default="all"),
+    ws: str = Query(default="all", pattern="^(all|online|offline|local)$"),
+    sort: str = Query(default="name", pattern="^(name|type|endpoint_name|acl_count)$"),
+    dir: str = Query(default="asc", pattern="^(asc|desc)$"),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Agents with their cached permissions (from Lakebase).
 
-    Data is refreshed during Sync (POST /api/agents/sync).
-    Falls back to live fetching if the cache is empty (first load).
+    With ``page``: one page plus ``matched`` / ``total`` counts and the agent types,
+    searched, filtered and sorted in Postgres (Admin › Agent Permissions). Without it:
+    the full list, as before. Data is refreshed during Sync (POST /api/agents/sync);
+    filled on demand if the cache is empty (first load).
     """
     from backend.services.agent_permissions_cache import (
+        get_agent_permissions_page,
         get_cached_agent_permissions,
         refresh_agent_permissions,
         get_cache_status,
@@ -212,9 +225,14 @@ def agents_with_permissions(request: Request, user: UserInfo = Depends(get_curre
         except Exception as exc:
             logger.warning("On-demand agent permissions cache fill failed: %s", exc)
 
+    allowed = get_allowed_workspace_ids(user)
+    if page is not None:
+        return JSONResponse(get_agent_permissions_page(
+            allowed, search=search, agent_type=type, ws_filter=ws, sort=sort, desc=(dir == "desc"),
+            page=page, page_size=page_size))
     # Rows are already JSON-ready (acl parsed, timestamps as strings): skip FastAPI's
     # per-value encoder, which is slow on the ~14k rows a large account has.
-    return JSONResponse(get_cached_agent_permissions(allowed_workspace_ids=get_allowed_workspace_ids(user)))
+    return JSONResponse(get_cached_agent_permissions(allowed_workspace_ids=allowed))
 
 
 @router.get("/{agent_id}", response_model=AgentOut)

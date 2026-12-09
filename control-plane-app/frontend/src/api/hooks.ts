@@ -140,12 +140,7 @@ export function useAgentMetrics(agentId: string, hours = 24) {
   })
 }
 
-export function useAgentsWithPermissions() {
-  return useQuery({
-    queryKey: ['agents', 'with-permissions'],
-    queryFn: async () => {
-      const { data } = await apiClient.get('/agents/with-permissions')
-      return data as Array<{
+export type AgentWithPermissions = {
         agent_id: string
         name: string
         type: string
@@ -167,7 +162,37 @@ export function useAgentsWithPermissions() {
             inherited_from_object?: string
           }>
         }>
-      }>
+      }
+
+export interface AgentPermissionsPage {
+  agents: AgentWithPermissions[]
+  matched: number
+  total: number
+  types: string[]
+  page: number
+  page_size: number
+}
+
+export interface AgentPermissionsQuery {
+  page: number
+  pageSize: number
+  search: string
+  type: string
+  ws: string
+  sort: string
+  dir: 'asc' | 'desc'
+}
+
+/** One page of Admin › Agent Permissions, searched / filtered / sorted server-side
+ *  (the full list is ~14k agents on a large account). */
+export function useAgentsWithPermissions(q: AgentPermissionsQuery) {
+  const params = { page: q.page, page_size: q.pageSize, search: q.search, type: q.type, ws: q.ws, sort: q.sort, dir: q.dir }
+  return useQuery({
+    queryKey: ['agents', 'with-permissions', params],
+    placeholderData: (prev) => prev,
+    queryFn: async () => {
+      const { data } = await apiClient.get('/agents/with-permissions', { params })
+      return data as AgentPermissionsPage
     },
   })
 }

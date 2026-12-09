@@ -155,6 +155,104 @@ def get_cached_agent_permissions(
         return []
 
 
+_PAGE_SORT = {
+    "name": "lower(name)",
+    "type": "lower(type)",
+    "endpoint_name": "lower(endpoint_name)",
+    "acl_count": "jsonb_array_length(COALESCE(acl, '[]'::jsonb))",
+}
+
+
+def get_agent_permissions_page(
+    allowed_workspace_ids: Optional[List[str]] = None,
+    search: str = "",
+    agent_type: str = "",
+    ws_filter: str = "all",
+    sort: str = "name",
+    desc: bool = False,
+    page: int = 0,
+    page_size: int = 10,
+) -> Dict[str, Any]:
+    """One page of the Admin › Agent Permissions list, filtered and sorted in Postgres.
+
+    The list used to ship every agent (~14k rows / 5 MB on a large account) and filter,
+    sort and page in the browser. Returns ``{agents, matched, total, types, page,
+    page_size}``: ``matched`` after the filters, ``total`` and ``types`` (for the type
+    dropdown) within the caller's scope only.
+    """
+    maybe_refresh_in_background()
+    empty = {"agents": [], "matched": 0, "total": 0, "types": [], "page": 0, "page_size": page_size}
+    if allowed_workspace_ids is not None and not allowed_workspace_ids:
+        return empty
+    scope, sp = "TRUE", []
+    if allowed_workspace_ids is not None:
+        if sees_deploy_workspace(allowed_workspace_ids):
+            scope = "(workspace_id = ANY(%s) OR workspace_id = '' OR workspace_id IS NULL)"
+        else:
+            scope = "workspace_id = ANY(%s)"
+        sp = [list(allowed_workspace_ids)]
+    conds, fp = [], []
+    q = (search or "").strip()
+    if q:
+        like = "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        conds.append("(name ILIKE %s OR endpoint_name ILIKE %s OR type ILIKE %s OR workspace_id ILIKE %s)")
+        fp += [like] * 4
+    if agent_type and agent_type != "all":
+        conds.append("type = %s")
+        fp.append(agent_type)
+    if ws_filter == "online":
+        conds.append("COALESCE(workspace_active, TRUE)")
+    elif ws_filter == "offline":
+        conds.append("workspace_active = FALSE")
+    elif ws_filter == "local":
+        conds.append("NOT COALESCE(is_cross_workspace, FALSE)")
+    filt = " AND ".join(conds) or "TRUE"
+    order = _PAGE_SORT.get(sort, _PAGE_SORT["name"])
+    page_size = max(1, min(int(page_size), 200))
+    page = max(0, int(page))
+    try:
+        counts = execute_one(
+            f"""SELECT COUNT(*) FILTER (WHERE {filt}) AS matched, COUNT(*) AS total,
+                       COALESCE(array_agg(DISTINCT type) FILTER (WHERE type <> ''), '{{}}') AS types
+                FROM agent_permissions_cache WHERE {scope}""",
+            tuple(fp + sp),
+        ) or {}
+        matched = int(counts.get("matched") or 0)
+        # Clamp to the last page, as the browser-side pager did.
+        last = max(0, (matched - 1) // page_size)
+        page = min(page, last)
+        rows = execute_query(
+            f"""SELECT * FROM agent_permissions_cache WHERE {scope} AND {filt}
+                ORDER BY {order} {"DESC" if desc else "ASC"} NULLS LAST, agent_id
+                LIMIT %s OFFSET %s""",
+            tuple(sp + fp + [page_size, page * page_size]),
+        )
+    except Exception as exc:
+        logger.warning("Failed to read agent_permissions_cache page: %s", exc)
+        return empty
+    return {
+        "agents": [_row_out(r) for r in rows],
+        "matched": matched,
+        "total": int(counts.get("total") or 0),
+        "types": sorted(t for t in (counts.get("types") or []) if t),
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+def _row_out(r: Dict[str, Any]) -> Dict[str, Any]:
+    d = dict(r)
+    acl = d.get("acl")
+    if isinstance(acl, str):
+        try:
+            d["acl"] = json.loads(acl)
+        except Exception:
+            d["acl"] = []
+    if d.get("last_refreshed") and hasattr(d["last_refreshed"], "isoformat"):
+        d["last_refreshed"] = d["last_refreshed"].isoformat()
+    return d
+
+
 def get_cache_status() -> Dict[str, Any]:
     """Return cache metadata (count + last refresh time)."""
     try:

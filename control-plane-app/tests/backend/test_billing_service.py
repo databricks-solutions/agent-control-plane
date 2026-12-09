@@ -73,11 +73,12 @@ def _happy_routes():
         ("GROUP BY workspace_id ORDER BY SUM(total_dbus) DESC", [{"workspace_id": "ws1", "total_dbus": 10, "endpoint_count": 2}]),
         ("AS endpoint_count, SUM(total_dbus)", [{"endpoint_count": 3, "total_dbus": 12.5, "total_cost_usd": 40.25}]),
         ("GROUP BY sku_name", [{"sku_name": "SERVERLESS_REAL_TIME_INFERENCE", "total_dbus": 12.5, "total_cost_usd": 40.25}]),
-        # one GROUPING SETS scan: (period, product) rows and per-product totals (day NULL)
-        ("GROUP BY GROUPING SETS", [
-            {"day": None, "product": "VECTOR_SEARCH", "total_dbus": 1, "total_cost_usd": 5, "workspaces": 1},
-            {"day": "2026-12-01", "product": "MODEL_SERVING", "total_dbus": 1, "total_cost_usd": 20, "workspaces": 1},
-            {"day": None, "product": "MODEL_SERVING", "total_dbus": 1, "total_cost_usd": 20, "workspaces": 1},
+        # AI products: distinct (product, workspace) pairs, then the per-period series
+        ("SELECT DISTINCT billing_origin_product", [{"product": "MODEL_SERVING", "workspaces": 1},
+                                                    {"product": "VECTOR_SEARCH", "workspaces": 1}]),
+        ("AS total_cost_usd FROM billing_product_daily", [
+            {"day": "2026-12-01", "product": "MODEL_SERVING", "total_dbus": 1, "total_cost_usd": 20},
+            {"day": "2026-12-02", "product": "VECTOR_SEARCH", "total_dbus": 1, "total_cost_usd": 5},
         ]),
         # one scan of billing_ai_user_daily: the top users' split + an attribution row
         ("WITH agg AS MATERIALIZED", [
@@ -220,7 +221,7 @@ class TestGetAllPageDataShape:
         assert len(dated) >= 7   # products and user reads are one scan each
         assert all(date(2026, 11, 1) in p and date(2026, 11, 14) in p for s, p in dated)
         assert not any("CURRENT_DATE" in s for s, _ in cur.log if "billing_" in s and "cache_meta" not in s)
-        daily = [s for s, _ in cur.log if "GROUP BY GROUPING SETS" in s and "billing_product_daily" in s][0]
+        daily = [s for s, _ in cur.log if "AS total_cost_usd FROM billing_product_daily" in s][0]
         assert "date_trunc('week', usage_date)::date" in daily
         assert any("FROM billing_ai_user_daily" in s for s, _ in cur.log)
 
@@ -437,9 +438,12 @@ class TestExternalSpendDaily:
 def test_overview_reads_each_big_table_once():
     cur = _FakeCursor(_happy_routes())
     out = _run_page(cur)
-    assert sum("FROM billing_product_daily" in q for q in cur.sqls) == 1
+    prod = [q for q in cur.sqls if "FROM billing_product_daily" in q]
+    assert len(prod) == 2 and not any("COUNT(DISTINCT" in q or "GROUPING SETS" in q for q in prod)
     assert sum("FROM billing_ai_user_daily" in q for q in cur.sqls) == 1
-    assert [p["product"] for p in out["ai_products"]] == ["MODEL_SERVING", "VECTOR_SEARCH"]   # by cost
-    assert out["ai_daily"] == [{"day": "2026-12-01", "product": "MODEL_SERVING", "total_cost_usd": 20}]
+    assert [(p["product"], float(p["total_cost_usd"]), p["workspaces"]) for p in out["ai_products"]] == [
+        ("MODEL_SERVING", 20.0, 1), ("VECTOR_SEARCH", 5.0, 1)]                              # by cost
+    assert [(d["day"], d["product"], float(d["total_cost_usd"])) for d in out["ai_daily"]] == [
+        ("2026-12-01", "MODEL_SERVING", 20.0), ("2026-12-02", "VECTOR_SEARCH", 5.0)]
     assert out["ai_users"]["attributed_usd"] == 14 and out["ai_users"]["user_count"] == 2
     assert [u["principal"] for u in out["ai_users"]["users"]] == ["alice@x", "bob@x"]
