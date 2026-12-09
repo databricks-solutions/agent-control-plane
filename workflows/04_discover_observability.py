@@ -476,12 +476,18 @@ else:
 try:
     _local_w = WorkspaceClient()
     _local_host = _local_w.config.host.rstrip("/")
-    _local_ws_id = spark.conf.get("spark.databricks.workspaceUrl", "").replace("https://", "").split(".")[0]
-    # Get workspace ID from the org ID in spark conf
+    # Numeric workspace id (what every other table uses). The orgId Spark conf isn't
+    # set on serverless, which left this keyed by the URL name.
+    _local_ws_id = ""
     try:
-        _local_ws_id = spark.conf.get("spark.databricks.clusterUsageTags.orgId", "")
+        _local_ws_id = str(_local_w.get_workspace_id() or "")
     except Exception:
         pass
+    if not _local_ws_id:
+        try:
+            _local_ws_id = spark.conf.get("spark.databricks.clusterUsageTags.orgId", "")
+        except Exception:
+            _local_ws_id = ""
     if _local_host and _local_ws_id:
         workspace_hosts[_local_ws_id] = _local_host
         _host_resolution_log.append(f"current workspace: {_local_ws_id} → {_local_host}")
@@ -569,11 +575,16 @@ def fetch_traces_for_workspace(ws_id, host, max_traces=100):
                         raise RuntimeError(f"HTTP {r.status_code} {path}: {r.text[:300]}")
                     return r.json()
             else:
-                # SDK path (works for local workspace; remote calls fail under
-                # serverless cert validation, but that's the runner-OAuth case
-                # we hit when no SP creds are configured)
-                w = WorkspaceClient(host=host)
-                diag["auth"] = "runner_oauth"
+                # The local workspace: reuse the notebook's own client. A fresh
+                # WorkspaceClient(host=...) with DATABRICKS_HOST masked fell through to
+                # databricks-cli auth, which serverless rejects, so this path returned
+                # nothing on every run. Remote workspaces without SP creds still try it.
+                if host.rstrip("/") == _local_host:
+                    w = _local_w
+                    diag["auth"] = "notebook"
+                else:
+                    w = WorkspaceClient(host=host)
+                    diag["auth"] = "runner_oauth"
                 def _api_post(path, body):
                     return w.api_client.do("POST", path, body=body)
                 def _api_get(path, params):

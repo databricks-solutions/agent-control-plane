@@ -44,12 +44,35 @@ def test_traces_summary_counts_and_scope():
     def fake(sql, params=None):
         calls.append((" ".join(sql.split()), params))
         if "COUNT(*) AS total" in sql:
-            return [{"total": 41078, "ok": 40000, "errors": 78, "avg_duration_ms": 1234.56}]
+            return [{"total": 41078, "ok": 40000, "errors": 78, "dur_sum": 1234.56 * 1000, "dur_n": 1000}]
         return [{"data_source": "uc_otel", "n": 41078}]
-    with patch(f"{SVC}.execute_query", fake):
+    with patch(f"{SVC}._uc_trace_daily_available", return_value=False), patch(f"{SVC}.execute_query", fake):
         out = m.get_traces_summary(None, 30, allowed_workspace_ids=["1"])
     assert out == {"total": 41078, "ok": 40000, "errors": 78, "avg_duration_ms": 1234.6, "by_source": {"uc_otel": 41078}}
     assert all("workspace_id = ANY(%s)" in c[0] and c[1][0] == ["1"] for c in calls)
+
+
+def test_traces_summary_takes_uc_counts_from_the_daily_rollup():
+    from backend.services import mlflow_service as m
+    calls = []
+    def fake(sql, params=None):
+        sql = " ".join(sql.split())
+        calls.append((sql, params))
+        if "FROM observability_trace_daily_uc" in sql:
+            return [{"data_source": "uc_otel", "n": 500000, "errors": 1000, "dur_sum": 500000 * 20.0, "dur_n": 500000}]
+        if "COUNT(*) AS total" in sql:
+            return [{"total": 100, "ok": 90, "errors": 10, "dur_sum": 100 * 40.0, "dur_n": 100}]
+        return [{"data_source": "rest_api", "n": 100}]
+    with patch(f"{SVC}._uc_trace_daily_available", return_value=True), patch(f"{SVC}.execute_query", fake):
+        out = m.get_traces_summary(["7"], 14, allowed_workspace_ids=None)
+    assert out["total"] == 500100 and out["errors"] == 1010 and out["ok"] == 90 + 499000
+    assert out["by_source"] == {"rest_api": 100, "uc_otel": 500000}
+    assert out["avg_duration_ms"] == round((100 * 40.0 + 500000 * 20.0) / 500100, 1)
+    rows_sql = [c for c in calls if "FROM observability_traces" in c[0]]
+    assert all("NOT IN ('uc_otel', 'uc_trace_logs')" in c[0] for c in rows_sql)   # no double count
+    daily = next(c for c in calls if "FROM observability_trace_daily_uc" in c[0])
+    assert "workspace_id = ANY(%s)" in daily[0] and "usage_date >= CURRENT_DATE - %s" in daily[0]
+    assert daily[1] == (["7"], 14)
 
 
 def test_traces_summary_route(app_client):

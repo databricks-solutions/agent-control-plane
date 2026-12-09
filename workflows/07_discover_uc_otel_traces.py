@@ -46,10 +46,11 @@ from typing import Any, Dict, List, Optional, Tuple
 from pyspark.sql import functions as F
 from pyspark.sql import SparkSession
 from pyspark.sql.types import (
-    StructType, StructField, StringType, LongType, TimestampType, DoubleType,
+    StructType, StructField, StringType, LongType, TimestampType, DoubleType, DateType,
 )
 
 spark = SparkSession.builder.getOrCreate()
+_NUMERIC = re.compile(r"^[0-9]{1,30}$")  # MLflow experiment ids
 
 # COMMAND ----------
 
@@ -82,6 +83,10 @@ if not CATALOG or not SCHEMA:
 TRACES_TABLE = f"{CATALOG}.{SCHEMA}.observability_traces_uc_otel"
 DETAILS_TABLE = f"{CATALOG}.{SCHEMA}.observability_trace_details_uc_otel"
 TOOL_USAGE_TABLE = f"{CATALOG}.{SCHEMA}.agent_tool_usage"
+# Exact trace counts per source table, workspace and day over the whole retention window.
+# The trace list above keeps only the newest MAX_TRACES_PER_TABLE per table (with full
+# span detail), so counts taken from it stop at the cap on busy tables.
+TRACE_DAILY_TABLE = f"{CATALOG}.{SCHEMA}.observability_trace_daily_uc"
 EVAL_SCORES_TABLE = f"{CATALOG}.{SCHEMA}.agent_eval_scores"
 AI_AUDIT_SUMMARY_TABLE = f"{CATALOG}.{SCHEMA}.ai_audit_summary"
 AI_AUDIT_RECENT_TABLE = f"{CATALOG}.{SCHEMA}.ai_audit_recent"
@@ -134,6 +139,19 @@ DETAILS_SCHEMA = StructType([
 # "what UC functions / vector indexes does this agent's traces touch". One row per
 # (experiment_id, tool_name, span_type). Grain is EXPERIMENT (agent traces live under
 # an experiment); the app has no experiment→discovered-agent mapping yet.
+TRACE_DAILY_SCHEMA = StructType([
+    StructField("source_table",    StringType(), False),
+    StructField("usage_date",      DateType(),   False),
+    StructField("workspace_id",    StringType(), False),
+    StructField("experiment_id",   StringType(), False),
+    StructField("data_source",     StringType(), False),   # uc_otel | uc_trace_logs
+    StructField("traces",          LongType(),   False),
+    StructField("errors",          LongType(),   False),
+    StructField("duration_ms_sum", LongType(),   True),
+    StructField("timed_traces",    LongType(),   True),    # traces with a duration
+    StructField("discovered_at",   TimestampType(), False),
+])
+
 TOOL_USAGE_SCHEMA = StructType([
     StructField("experiment_id", StringType(), True),
     StructField("tool_name",     StringType(), False),
@@ -264,16 +282,64 @@ def _classify_perm_error(msg: str) -> bool:
 OTEL_WORKERS = 8
 
 
+# Where a span says which workspace it came from: Databricks Apps telemetry sets the
+# resource attribute workspace.id; Unity Gateway spans carry a workspace_id attribute.
+# Read through a JSON string, not the VARIANT path functions: on the job's serverless
+# Photon those fail to compile in this query (PHOTON_EXPR_COMPILATION_FAILED). Tables on
+# the older OTel schema have map<string,string> attributes instead, hence the second form.
+_OTEL_WS_EXPRS = [
+    """COALESCE(get_json_object(CAST(s.resource.attributes AS STRING), "$['workspace.id']"),
+                get_json_object(CAST(s.attributes AS STRING), '$.workspace_id'),
+                get_json_object(CAST(s.attributes AS STRING), "$['workspace.id']"))""",
+    """COALESCE(element_at(s.resource.attributes, 'workspace.id'),
+                element_at(s.attributes, 'workspace_id'),
+                element_at(s.attributes, 'workspace.id'))""",
+]
+_NO_WS_EXPR = "CAST(NULL AS STRING)"
+
+
+def _otel_daily(full: str, label: str, ws_expr: str) -> List[tuple]:
+    """Exact per-day trace counts for one OTel table over the retention window: one row
+    per (day, workspace). A trace is dated by its earliest span; state and duration come
+    from its root span."""
+    rows = spark.sql(f"""
+        SELECT CAST(timestamp_millis(first_ns DIV 1000000) AS DATE) AS usage_date,
+               COALESCE(ws, '')     AS workspace_id,
+               COUNT(*)             AS traces,
+               SUM(is_error)        AS errors,
+               SUM(dur_ms)          AS duration_ms_sum,
+               COUNT(dur_ms)        AS timed_traces
+        FROM (
+          SELECT s.trace_id,
+                 MIN(s.start_time_unix_nano) AS first_ns,
+                 MAX(CASE WHEN s.parent_span_id IS NULL OR s.parent_span_id = ''
+                          THEN (s.end_time_unix_nano - s.start_time_unix_nano) DIV 1000000 END) AS dur_ms,
+                 MAX(CASE WHEN (s.parent_span_id IS NULL OR s.parent_span_id = '')
+                           AND upper(COALESCE(s.status.code, '')) IN ('ERROR', 'STATUS_CODE_ERROR', '2')
+                          THEN 1 ELSE 0 END) AS is_error,
+                 MAX({ws_expr}) AS ws
+          FROM {full} s
+          WHERE s.start_time_unix_nano >= {RETENTION_CUTOFF_NS}
+          GROUP BY s.trace_id
+        )
+        GROUP BY 1, 2
+    """).collect()
+    return [(label, r["usage_date"], r["workspace_id"], "", "uc_otel", int(r["traces"] or 0),
+             int(r["errors"] or 0), int(r["duration_ms_sum"] or 0), int(r["timed_traces"] or 0), NOW)
+            for r in rows if r["usage_date"] is not None]
+
+
 def _process_otel_table(cat: str, sch: str, tbl: str):
-    """Rows for one OTel spans table: (trace rows, detail rows, stats, log line)."""
+    """Rows for one OTel spans table: (trace rows, detail rows, stats, log line, daily rows)."""
     _traces: List[tuple] = []
     _details: List[tuple] = []
+    _daily: List[tuple] = []
     full = f"`{cat}`.`{sch}`.`{tbl}`"
     label = f"{cat}.{sch}.{tbl}"
     prefix = tbl[:-len("_otel_spans")] if tbl.endswith("_otel_spans") else tbl
 
-    try:
-        traces_df = spark.sql(f"""
+    def _traces_sql(ws_expr: str) -> str:
+        return f"""
             WITH recent_trace_ids AS (
               SELECT trace_id, MAX(start_time_unix_nano) AS latest_ns
               FROM {full}
@@ -287,7 +353,8 @@ def _process_otel_table(cat: str, sch: str, tbl: str):
                      s.start_time_unix_nano, s.end_time_unix_nano,
                      CAST(s.attributes AS STRING) AS attributes_json,
                      to_json(s.status)            AS status_json,  -- CAST gave message-and-code text, not JSON
-                     s.kind
+                     s.kind,
+                     {ws_expr}                    AS ws
               FROM {full} s
               JOIN recent_trace_ids r USING (trace_id)
               WHERE s.start_time_unix_nano >= {RETENTION_CUTOFF_NS}
@@ -310,19 +377,41 @@ def _process_otel_table(cat: str, sch: str, tbl: str):
                        'end_time_unix_nano', end_time_unix_nano,
                        'attributes', attributes_json, 'status', status_json
                      )) AS span_list,
-                     COUNT(*) AS span_count
+                     COUNT(*) AS span_count,
+                     MAX(ws) AS ws
               FROM spans GROUP BY trace_id
             )
             SELECT roots.trace_id, roots.root_name, roots.root_start_ns,
                    roots.root_end_ns, roots.root_attrs, roots.root_status,
-                   agg.span_list, agg.span_count
+                   agg.span_list, agg.span_count, agg.ws
             FROM roots JOIN agg USING (trace_id)
-        """).collect()
+        """
+
+    traces_df = None
+    try:
+        last_exc = None
+        for ws_expr in _OTEL_WS_EXPRS:
+            try:
+                traces_df = spark.sql(_traces_sql(ws_expr)).collect()
+                break
+            except Exception as exc:
+                if _classify_perm_error(str(exc)):
+                    raise
+                last_exc = exc   # attributes of another type: try the next form
+        if traces_df is None:
+            # Read it as before, without a per-trace workspace.
+            print(f"  ↺ {label}: no per-trace workspace ({str(last_exc)[:160]})")
+            ws_expr = _NO_WS_EXPR
+            traces_df = spark.sql(_traces_sql(ws_expr)).collect()
     except Exception as exc:
         if _classify_perm_error(str(exc)):
-            return _traces, _details, {"table": label, "shape": "otel_spans", "skipped": "no UC grants"}, None
+            return _traces, _details, {"table": label, "shape": "otel_spans", "skipped": "no UC grants"}, None, _daily
         else:
-            return _traces, _details, {"table": label, "shape": "otel_spans", "error": str(exc)[:200]}, f"  ⚠️  {label}: {str(exc)[:100]}"
+            return _traces, _details, {"table": label, "shape": "otel_spans", "error": str(exc)[:200]}, f"  ⚠️  {label}: {str(exc)[:100]}", _daily
+    try:
+        _daily = _otel_daily(full, label, ws_expr)
+    except Exception as exc:
+        print(f"  ⚠️  daily counts {label}: {str(exc)[:120]}")
 
     n = 0
     for row in traces_df:
@@ -352,8 +441,9 @@ def _process_otel_table(cat: str, sch: str, tbl: str):
         end_ms   = int(row["root_end_ns"]) // 1_000_000 if row["root_end_ns"] else 0
         duration_ms = max(0, end_ms - start_ms) if (start_ms and end_ms) else None
 
+        ws = row["ws"] or ""
         _traces.append((
-            request_id, "", "", row["root_name"] or "", state,
+            request_id, ws, "", row["root_name"] or "", state,
             str(start_ms) if start_ms else "", duration_ms,
             "", "", "", "",
             json.dumps({"otel_table": label, "trace_id": trace_id}),
@@ -373,21 +463,26 @@ def _process_otel_table(cat: str, sch: str, tbl: str):
                          "end_time_unix_nano": int(row["root_end_ns"]) if row["root_end_ns"] else 0,
                          "span_count": int(row["span_count"]), "state": state})
         _details.append((
-            "", request_id, "", ti, td, request_raw, response_raw,
+            ws, request_id, "", ti, td, request_raw, response_raw,
             len(ti) + len(td), "uc_otel", NOW,
         ))
         n += 1
 
-    return _traces, _details, {"table": label, "shape": "otel_spans", "traces": n}, f"  ✅ otel_spans  {label}: {n} trace(s)"
+    total = sum(d[5] for d in _daily)
+    capped = f" (newest of {total} in {RETENTION_DAYS}d)" if total > n else ""
+    return (_traces, _details, {"table": label, "shape": "otel_spans", "traces": n, "traces_in_window": total},
+            f"  ✅ otel_spans  {label}: {n} trace(s){capped}", _daily)
 
 
 from concurrent.futures import ThreadPoolExecutor
 
 with ThreadPoolExecutor(max_workers=OTEL_WORKERS) as _pool:
     _otel_results = list(_pool.map(lambda t: _process_otel_table(*t), otel_tables))
-for _traces, _details, _stat, _msg in _otel_results:
+all_daily_rows: List[tuple] = []
+for _traces, _details, _stat, _msg, _daily in _otel_results:
     all_trace_rows.extend(_traces)
     all_detail_rows.extend(_details)
+    all_daily_rows.extend(_daily)
     per_table_stats.append(_stat)
     if _msg:
         print(_msg)
@@ -402,6 +497,28 @@ for _traces, _details, _stat, _msg in _otel_results:
 for cat, sch, tbl in trace_log_tables:
     full = f"`{cat}`.`{sch}`.`{tbl}`"
     label = f"{cat}.{sch}.{tbl}"
+    _tbl_exp = tbl[len("trace_logs_"):] if _NUMERIC.match(tbl[len("trace_logs_"):]) else ""
+
+    try:
+        # Exact per-day counts over the window (the rows below are only the newest N).
+        for r in spark.sql(f"""
+            SELECT CAST(request_time AS DATE) AS usage_date,
+                   COALESCE(CAST(trace_location.mlflow_experiment.experiment_id AS STRING), '') AS experiment_id,
+                   COUNT(*) AS traces,
+                   SUM(CASE WHEN upper(COALESCE(state, '')) IN ('ERROR', 'FAILED') THEN 1 ELSE 0 END) AS errors,
+                   SUM(execution_duration_ms) AS duration_ms_sum,
+                   COUNT(execution_duration_ms) AS timed_traces
+            FROM {full}
+            WHERE request_time >= TIMESTAMP '{RETENTION_CUTOFF_TS.strftime('%Y-%m-%d %H:%M:%S')}'
+            GROUP BY 1, 2
+        """).collect():
+            if r["usage_date"] is not None:
+                all_daily_rows.append((label, r["usage_date"], "", r["experiment_id"] or _tbl_exp, "uc_trace_logs",
+                                       int(r["traces"] or 0), int(r["errors"] or 0),
+                                       int(r["duration_ms_sum"] or 0), int(r["timed_traces"] or 0), NOW))
+    except Exception as exc:
+        if not _classify_perm_error(str(exc)):
+            print(f"  ⚠️  daily counts {label}: {str(exc)[:120]}")
 
     try:
         # Schema reference (from inspection): trace_id, request_time (TIMESTAMP),
@@ -506,8 +623,15 @@ for cat, sch, tbl in trace_log_tables:
                 "total_size_bytes": len(spans_str),
             })
 
+        exp_id = ""
+        try:
+            exp_id = str(((json.loads(row["trace_location_json"] or "{}") or {}).get("mlflow_experiment") or {})
+                         .get("experiment_id") or "")
+        except Exception:
+            pass
+        exp_id = exp_id or _tbl_exp
         all_trace_rows.append((
-            request_id, "", "", root_name, state,
+            request_id, "", exp_id, root_name, state,
             str(start_ms) if start_ms else "", duration_ms,
             meta_dict.get("mlflow.modelId", ""),
             meta_dict.get("mlflow.trace.session", ""),
@@ -556,7 +680,7 @@ for cat, sch, tbl in trace_log_tables:
         }
         td = json.dumps(td_payload)
         all_detail_rows.append((
-            "", request_id, "", ti, td, request_raw, response_raw,
+            "", request_id, exp_id, ti, td, request_raw, response_raw,
             len(ti) + len(td), "uc_trace_logs", NOW,
         ))
         n += 1
@@ -572,6 +696,88 @@ for cat, sch, tbl in trace_log_tables:
 # COMMAND ----------
 
 spark.sql(f"CREATE SCHEMA IF NOT EXISTS {CATALOG}.{SCHEMA}")
+
+# Workspace for traces whose spans don't name one: MLflow trace tables belong to an
+# experiment (from trace_location, or the table name when it is `<experiment_id>_otel_spans`
+# / `trace_logs_<experiment_id>`), and system.mlflow.experiments_latest says which
+# workspace owns it. Rows still unattributed keep '' (the app shows them as unknown).
+def _table_experiment(source_table: str) -> str:
+    tbl = source_table.rsplit(".", 1)[-1]
+    for pre, suf in (("", "_otel_spans"), ("trace_logs_", "")):
+        if tbl.startswith(pre) and tbl.endswith(suf):
+            core = tbl[len(pre):len(tbl) - len(suf) if suf else None]
+            if _NUMERIC.match(core):
+                return core
+    return ""
+
+
+def _row_table(tags_json: str) -> str:
+    try:
+        t = json.loads(tags_json or "{}")
+        return t.get("otel_table") or t.get("trace_log_table") or ""
+    except Exception:
+        return ""
+
+
+_need = {r[2] or _table_experiment(_row_table(r[11])) for r in all_trace_rows if not r[1]}
+_need |= {r[3] or _table_experiment(r[0]) for r in all_daily_rows if not r[2]}
+_need.discard("")
+EXP_WS: Dict[str, str] = {}
+if _need:
+    try:
+        _ids = ", ".join(f"'{e}'" for e in sorted(_need) if _NUMERIC.match(e))
+        for r in spark.sql(f"""
+            SELECT experiment_id, MAX(workspace_id) AS workspace_id
+            FROM system.mlflow.experiments_latest
+            WHERE experiment_id IN ({_ids})
+            GROUP BY experiment_id
+        """).collect():
+            EXP_WS[str(r["experiment_id"])] = str(r["workspace_id"] or "")
+    except Exception as exc:
+        print(f"  ⚠️  experiment → workspace lookup failed: {str(exc)[:150]}")
+
+
+def _fill(ws: str, exp: str, source_table: str) -> Tuple[str, str]:
+    exp = exp or _table_experiment(source_table)
+    return (ws or EXP_WS.get(exp, ""), exp)
+
+
+_by_rid = {}
+for i, r in enumerate(all_trace_rows):
+    ws, exp = _fill(r[1], r[2], _row_table(r[11]))
+    if (ws, exp) != (r[1], r[2]):
+        all_trace_rows[i] = (r[0], ws, exp) + tuple(r[3:])
+    _by_rid[r[0]] = (ws, exp)
+for i, r in enumerate(all_detail_rows):
+    ws, exp = _by_rid.get(r[1], (r[0], r[2]))
+    if (ws, exp) != (r[0], r[2]):
+        all_detail_rows[i] = (ws, r[1], exp) + tuple(r[3:])
+for i, r in enumerate(all_daily_rows):
+    ws, exp = _fill(r[2], r[3], r[0])
+    if (ws, exp) != (r[2], r[3]):
+        all_daily_rows[i] = (r[0], r[1], ws, exp) + tuple(r[4:])
+
+# Filling can give two rows the same (table, day, workspace, experiment): add them up.
+_merged: Dict[tuple, list] = {}
+for r in all_daily_rows:
+    k = (r[0], r[1], r[2], r[3])
+    if k in _merged:
+        m = _merged[k]
+        for j in (5, 6, 7, 8):
+            m[j] += r[j]
+    else:
+        _merged[k] = list(r)
+all_daily_rows = [tuple(v) for v in _merged.values()]
+
+_unattributed = sum(1 for r in all_trace_rows if not r[1])
+print(f"▸ Workspace attribution: {len(all_trace_rows) - _unattributed} of {len(all_trace_rows)} cached traces "
+      f"({len(EXP_WS)} experiments resolved)")
+
+spark.createDataFrame(all_daily_rows, TRACE_DAILY_SCHEMA).write.mode("overwrite") \
+    .option("overwriteSchema", "true").saveAsTable(TRACE_DAILY_TABLE)
+_in_window = sum(r[5] for r in all_daily_rows)
+print(f"✅ Wrote {len(all_daily_rows)} daily rows ({_in_window} traces in {RETENTION_DAYS}d, "
+      f"{len(all_trace_rows)} cached with detail) to {TRACE_DAILY_TABLE}")
 
 if all_trace_rows:
     df = spark.createDataFrame(all_trace_rows, TRACES_SCHEMA)

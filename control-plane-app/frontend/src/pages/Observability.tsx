@@ -140,19 +140,23 @@ function statusBadge(s: string) {
   return <Badge variant={variant as any} className="text-xs">{s}</Badge>
 }
 
+const DATA_SOURCES: Record<string, { label: string; title: string; cls: string }> = {
+  system_table: { label: 'sys table', title: 'Discovered via system.mlflow system tables (historical)',
+                  cls: 'bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400' },
+  uc_otel: { label: 'UC OTel', title: 'Read from an OpenTelemetry spans table in Unity Catalog',
+             cls: 'bg-violet-100 dark:bg-violet-900/30 text-violet-700 dark:text-violet-400' },
+  uc_trace_logs: { label: 'UC traces', title: 'Read from an MLflow trace_logs table in Unity Catalog',
+                   cls: 'bg-violet-100 dark:bg-violet-900/30 text-violet-700 dark:text-violet-400' },
+  rest_api: { label: 'REST API', title: 'Discovered via MLflow REST API (real-time)',
+              cls: 'bg-emerald-100 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-400' },
+}
+
 function dataSourceBadge(source: string | undefined) {
   if (!source) return null
-  const isSystemTable = source === 'system_table'
+  const s = DATA_SOURCES[source] ?? DATA_SOURCES.rest_api
   return (
-    <span
-      className={`inline-flex items-center px-1.5 py-0.5 text-[9px] font-medium rounded ${
-        isSystemTable
-          ? 'bg-blue-100 dark:bg-blue-900/30 text-blue-700 dark:text-blue-400'
-          : 'bg-emerald-100 dark:bg-emerald-900/30 text-emerald-700 dark:text-emerald-400'
-      }`}
-      title={isSystemTable ? 'Discovered via system.mlflow system tables (historical)' : 'Discovered via MLflow REST API (real-time)'}
-    >
-      {isSystemTable ? 'sys table' : 'REST API'}
+    <span className={`inline-flex items-center px-1.5 py-0.5 text-[9px] font-medium rounded ${s.cls}`} title={s.title}>
+      {s.label}
     </span>
   )
 }

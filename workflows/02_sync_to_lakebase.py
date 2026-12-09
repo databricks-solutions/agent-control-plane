@@ -2758,6 +2758,15 @@ _PARITY = [
         PRIMARY KEY (usage_date, workspace_id, space_id))""",
      ["usage_date", "workspace_id", "space_id", "messages", "follow_up_conversations", "new_conversations",
       "users", "errors", "discovered_at"]),
+    # Exact UC trace counts per source table / workspace / day over the retention window
+    # (workflow 07). The trace list keeps only the newest N per table with details.
+    ("observability_trace_daily_uc", f"""CREATE TABLE IF NOT EXISTS observability_trace_daily_uc (
+        source_table TEXT NOT NULL, usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '',
+        experiment_id TEXT NOT NULL DEFAULT '', data_source TEXT NOT NULL DEFAULT '', traces BIGINT DEFAULT 0,
+        errors BIGINT DEFAULT 0, duration_ms_sum BIGINT DEFAULT 0, timed_traces BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (source_table, usage_date, workspace_id, experiment_id))""",
+     ["source_table", "usage_date", "workspace_id", "experiment_id", "data_source", "traces", "errors",
+      "duration_ms_sum", "timed_traces", "discovered_at"]),
     # Spend per user, 30d (Governance › By Gateway Service).
     ("uag_user_spend", f"""CREATE TABLE IF NOT EXISTS uag_user_spend (
         requester TEXT NOT NULL, workspace_id TEXT NOT NULL, requests BIGINT DEFAULT 0, mcp_requests BIGINT DEFAULT 0,
