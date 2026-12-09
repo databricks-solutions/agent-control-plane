@@ -1845,14 +1845,18 @@ def get_experiment_runs(
     allowed_workspace_ids: Optional[List[str]] = None,
     limit: int = EXPERIMENT_RUNS_LIMIT,
 ) -> List[Dict[str, Any]]:
-    """Every run of one experiment (newest first, up to ``limit``), read live from
-    system.mlflow.runs_latest — the Lakebase cache only keeps the account's newest runs,
-    so an experiment's own runs can be missing from it. Same row shape as the cache.
-    Scoped callers only see runs in their workspaces. Falls back to the cache (filtered
-    to this experiment) when the live query fails."""
+    """One experiment's runs (newest first, up to ``limit``). Read from
+    ``observability_experiment_runs`` (the sync keeps each experiment's newest 1,000
+    runs); live from system.mlflow.runs_latest only when that has nothing for this
+    experiment (new since the last sync, or not synced yet). Same row shape either way.
+    Scoped callers only see runs in their workspaces. If the live read fails too, falls
+    back to the account-wide newest-runs cache filtered to this experiment."""
     exp = str(experiment_id or "").strip()
     if not _NUMERIC_ID.match(exp):
         return []
+    cached = _cached_experiment_runs(exp, allowed_workspace_ids, limit)
+    if cached:
+        return cached
     ws_clause = ""
     if allowed_workspace_ids is not None:
         ids = [w for w in allowed_workspace_ids if _NUMERIC_ID.match(str(w))]
@@ -1899,6 +1903,34 @@ def get_experiment_runs(
         logger.warning("cached experiment runs failed: %s", exc)
         return []
 
+
+
+def _cached_experiment_runs(exp: str, allowed_workspace_ids: Optional[List[str]], limit: int) -> List[Dict[str, Any]]:
+    """The experiment's runs from observability_experiment_runs; [] when the table is
+    missing, not synced, or has none for this experiment (the caller then reads live)."""
+    if allowed_workspace_ids is not None and not allowed_workspace_ids:
+        return []
+    where, params = "experiment_id = %s", [exp]
+    if allowed_workspace_ids is not None:
+        where += " AND workspace_id = ANY(%s)"
+        params.append(list(allowed_workspace_ids))
+    params.append(int(limit))
+    try:
+        rows = execute_query(
+            f"""SELECT run_id, experiment_id, workspace_id, status, start_time, end_time, user_id, run_name,
+                       tags, params, metrics
+                FROM observability_experiment_runs WHERE {where}
+                ORDER BY start_time DESC NULLS LAST LIMIT %s""", tuple(params))
+    except Exception as exc:
+        logger.info("observability_experiment_runs unavailable, reading runs live: %s", exc)
+        return []
+    return [{**r,
+             "start_time": int(r.get("start_time") or 0),
+             "end_time": int(r["end_time"]) if r.get("end_time") else None,
+             "tags": _parse_json_field(r.get("tags"), {}),
+             "params": _parse_json_field(r.get("params"), {}),
+             "metrics": _parse_json_field(r.get("metrics"), []),
+             "data_source": "system_table"} for r in rows]
 
 
 AI_AUDIT_DAYS = 90       # what the daily audit tables keep (trace_retention_days)

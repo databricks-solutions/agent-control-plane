@@ -1824,118 +1824,6 @@ def get_usage_by_user(days: int = 7, allowed_workspace_ids: Optional[List[str]] 
     ]
 
 
-def get_inference_logs(
-    limit: int = 50,
-    endpoint_name: Optional[str] = None,
-    allowed_workspace_ids: Optional[List[str]] = None,
-) -> List[Dict[str, Any]]:
-    """Recent individual request logs from system tables (cached)."""
-    if allowed_workspace_ids is not None:
-        return []
-    ck = f"inference_logs:{limit}:{endpoint_name or '__all__'}"
-    cached = _cache_get(ck)
-    if cached is not None:
-        return cached
-
-    endpoint_filter = ""
-    if endpoint_name:
-        endpoint_filter = f"AND se.endpoint_name = '{endpoint_name}'"
-
-    rows = _execute_system_sql(f"""
-        SELECT
-            u.databricks_request_id,
-            se.endpoint_name,
-            u.requester,
-            u.status_code,
-            u.request_time,
-            u.input_token_count,
-            u.output_token_count,
-            u.request_streaming
-        FROM system.serving.endpoint_usage u
-        JOIN system.serving.served_entities se
-            ON u.served_entity_id = se.served_entity_id
-        WHERE u.request_time >= date_sub(current_date(), 7)
-          {endpoint_filter}
-        ORDER BY u.request_time DESC
-        LIMIT {limit}
-    """)
-    result = [
-        {
-            "request_id": r.get("databricks_request_id", ""),
-            "endpoint_name": r.get("endpoint_name", ""),
-            "requester": r.get("requester", ""),
-            "status_code": int(r.get("status_code") or 0),
-            "request_time": r.get("request_time", ""),
-            "input_tokens": int(r.get("input_token_count") or 0),
-            "output_tokens": int(r.get("output_token_count") or 0),
-            "streaming": r.get("request_streaming") == "true",
-        }
-        for r in rows
-    ]
-    return _cache_set(ck, result)
-
-
-def get_operational_metrics(hours: int = 24, allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Aggregate operational metrics from system tables (cached)."""
-    if allowed_workspace_ids is not None:
-        return {}
-    ck = f"ops_metrics:{hours}"
-    cached = _cache_get(ck)
-    if cached is not None:
-        return cached
-
-    rows = _execute_system_sql(f"""
-        SELECT
-            COUNT(*)                                     AS total_requests,
-            SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END) AS total_errors,
-            COALESCE(SUM(input_token_count), 0)          AS total_input_tokens,
-            COALESCE(SUM(output_token_count), 0)         AS total_output_tokens,
-            COUNT(DISTINCT requester)                     AS unique_users,
-            COUNT(DISTINCT served_entity_id)              AS unique_entities
-        FROM system.serving.endpoint_usage
-        WHERE request_time >= current_timestamp() - INTERVAL {hours} HOURS
-    """)
-    agg = rows[0] if rows else {}
-    total_req = int(agg.get("total_requests") or 0)
-    total_err = int(agg.get("total_errors") or 0)
-
-    # Per-task breakdown
-    task_rows = _execute_system_sql(f"""
-        SELECT
-            se.task,
-            COUNT(*)                                     AS requests,
-            SUM(CASE WHEN u.status_code >= 400 THEN 1 ELSE 0 END) AS errors,
-            COALESCE(SUM(u.input_token_count), 0)        AS input_tokens,
-            COALESCE(SUM(u.output_token_count), 0)       AS output_tokens
-        FROM system.serving.endpoint_usage u
-        JOIN system.serving.served_entities se
-            ON u.served_entity_id = se.served_entity_id
-        WHERE u.request_time >= current_timestamp() - INTERVAL {hours} HOURS
-        GROUP BY se.task
-        ORDER BY requests DESC
-    """)
-    by_task = [
-        {
-            "task": r.get("task") or "unknown",
-            "requests": int(r.get("requests") or 0),
-            "errors": int(r.get("errors") or 0),
-            "input_tokens": int(r.get("input_tokens") or 0),
-            "output_tokens": int(r.get("output_tokens") or 0),
-        }
-        for r in task_rows
-    ]
-
-    result = {
-        "total_requests": total_req,
-        "total_errors": total_err,
-        "error_rate": round(total_err * 100.0 / total_req, 2) if total_req > 0 else 0,
-        "total_input_tokens": int(agg.get("total_input_tokens") or 0),
-        "total_output_tokens": int(agg.get("total_output_tokens") or 0),
-        "unique_users": int(agg.get("unique_users") or 0),
-        "unique_entities": int(agg.get("unique_entities") or 0),
-        "by_task": by_task,
-    }
-    return _cache_set(ck, result)
 
 
 # =====================================================================
@@ -2540,8 +2428,6 @@ def prewarm_cache() -> None:
         get_usage_summary(7)      # Usage tab (1 SQL)
         get_usage_timeseries(7)   # Usage tab chart (1 SQL)
         get_usage_by_user(7)      # Users tab (1 SQL)
-        get_inference_logs(50)    # Request Logs tab (1 SQL)
-        get_operational_metrics(24)  # Metrics tab (2 SQL)
         elapsed = round(_t.time() - start, 1)
         logger.info("Unity Gateway cache pre-warmed in %ss", elapsed)
     except Exception as exc:

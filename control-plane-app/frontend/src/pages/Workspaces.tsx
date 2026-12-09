@@ -16,7 +16,6 @@ import {
   useSyncAgents,
   useSyncTools,
   useRefreshGateway,
-  useRefreshOperations,
   useRefreshVectorSearch,
   useRefreshMlflowCache,
   type WorkspaceSummary,
@@ -422,7 +421,6 @@ function SharedWorkspaceTab({ currentWsId }: { currentWsId: string | null }) {
   const refreshMlflow = useRefreshMlflowCache()
   const syncTools = useSyncTools()
   const refreshGateway = useRefreshGateway()
-  const refreshOps = useRefreshOperations()
 
 
   return (
@@ -515,15 +513,13 @@ function SharedWorkspaceTab({ currentWsId }: { currentWsId: string | null }) {
             onRun={() => syncTools.mutate()}
           />
           <SharedJobCard
-            title="Gateway / Operations cache"
-            description="Clear in-memory live caches so the next request fetches fresh home-workspace status."
+            title="Gateway cache"
+            description="Clear the in-memory Unity Gateway caches so the next request fetches fresh home-workspace status."
             lastSynced={gwServices?.as_of ?? null}
-            isPending={refreshGateway.isPending || refreshOps.isPending}
+            isPending={refreshGateway.isPending}
             onRun={() => {
               refreshGateway.mutate()
-              refreshOps.mutate()
               queryClient.invalidateQueries({ queryKey: ['gateway'] })
-              queryClient.invalidateQueries({ queryKey: ['operations'] })
             }}
           />
         </div>

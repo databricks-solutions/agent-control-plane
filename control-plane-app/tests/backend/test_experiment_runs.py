@@ -1,4 +1,4 @@
-"""One experiment's runs are read live (all of them), scoped, with a cache fallback."""
+"""One experiment's runs: from the per-experiment Lakebase cache, live when that has none."""
 from unittest.mock import patch
 
 SVC = "backend.services.mlflow_service"
@@ -8,7 +8,8 @@ def test_live_read_is_validated_scoped_and_parsed():
     from backend.services import mlflow_service as m
     rows = [{"run_id": "r1", "experiment_id": "42", "workspace_id": "1", "status": "FINISHED", "start_time": "1700",
              "end_time": None, "tags": '{"a": "b"}', "params": "{}", "metrics": '[{"key": "acc"}]'}]
-    with patch(f"{SVC}._execute_system_sql", return_value=rows) as q:
+    with patch(f"{SVC}._cached_experiment_runs", return_value=[]), \
+         patch(f"{SVC}._execute_system_sql", return_value=rows) as q:
         out = m.get_experiment_runs("42", allowed_workspace_ids=["1", "2"])
     sql = q.call_args.args[0]
     assert "experiment_id AS STRING) = '42'" in sql and "IN ('1', '2')" in sql
@@ -25,7 +26,8 @@ def test_rejects_non_numeric_ids_without_querying():
 
 def test_falls_back_to_cache_for_that_experiment():
     from backend.services import mlflow_service as m
-    with patch(f"{SVC}._execute_system_sql", side_effect=Exception("no warehouse")), \
+    with patch(f"{SVC}._cached_experiment_runs", return_value=[]), \
+         patch(f"{SVC}._execute_system_sql", side_effect=Exception("no warehouse")), \
          patch(f"{SVC}.execute_query", return_value=[{"run_id": "r9"}]) as eq:
         out = m.get_experiment_runs("42", allowed_workspace_ids=["1"])
     sql, params = eq.call_args.args
@@ -110,3 +112,34 @@ def test_ai_audit_activity_route(app_client):
     with patch("backend.services.mlflow_service.get_ai_audit_activity", return_value={"ok": 1}) as fn:
         r = app_client.get("/api/v1/mlflow/ai-audit/activity", params={"grain": "month"})
     assert r.status_code == 200 and fn.call_args.args[2] == "month"
+
+
+def test_reads_the_per_experiment_cache_and_skips_the_live_read():
+    from backend.services import mlflow_service as m
+    rows = [{"run_id": "r1", "experiment_id": "42", "workspace_id": "1", "status": "FINISHED", "start_time": 1700,
+             "end_time": 1800, "user_id": "a", "run_name": "x", "tags": {"a": "b"}, "params": {}, "metrics": []}]
+    with patch(f"{SVC}.execute_query", return_value=rows) as eq, patch(f"{SVC}._execute_system_sql") as live:
+        out = m.get_experiment_runs("42", allowed_workspace_ids=["1"])
+    live.assert_not_called()
+    sql, params = eq.call_args.args
+    assert "FROM observability_experiment_runs" in sql and "workspace_id = ANY(%s)" in sql
+    assert params == ("42", ["1"], 1000)
+    assert out[0]["tags"] == {"a": "b"} and out[0]["end_time"] == 1800 and out[0]["data_source"] == "system_table"
+
+
+def test_reads_live_when_the_cache_has_nothing_for_the_experiment():
+    from backend.services import mlflow_service as m
+    live_rows = [{"run_id": "new", "start_time": "5", "end_time": None, "tags": "{}", "params": "{}", "metrics": "[]"}]
+    with patch(f"{SVC}.execute_query", side_effect=[[]]), \
+         patch(f"{SVC}._execute_system_sql", return_value=live_rows) as live:
+        out = m.get_experiment_runs("42")
+    live.assert_called_once()
+    assert out[0]["run_id"] == "new"
+
+
+def test_missing_cache_table_reads_live():
+    from backend.services import mlflow_service as m
+    with patch(f"{SVC}.execute_query", side_effect=Exception('relation "observability_experiment_runs" does not exist')), \
+         patch(f"{SVC}._execute_system_sql", return_value=[{"run_id": "r", "start_time": "1"}]) as live:
+        assert m.get_experiment_runs("42")[0]["run_id"] == "r"
+    live.assert_called_once()

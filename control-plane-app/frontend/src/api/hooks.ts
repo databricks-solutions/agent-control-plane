@@ -1258,29 +1258,7 @@ export function useUnityTimeseries() {
   })
 }
 
-export function useGatewayInferenceLogs(limit = 50, endpointName?: string) {
-  return useQuery({
-    queryKey: ['gateway', 'inference-logs', limit, endpointName],
-    queryFn: async () => {
-      const { data } = await apiClient.get('/gateway/inference-logs', {
-        params: { limit, ...(endpointName ? { endpoint_name: endpointName } : {}) },
-      })
-      return data
-    },
-    staleTime: GW_STALE,
-  })
-}
 
-export function useGatewayMetrics(hours = 24) {
-  return useQuery({
-    queryKey: ['gateway', 'metrics', hours],
-    queryFn: async () => {
-      const { data } = await apiClient.get('/gateway/metrics', { params: { hours } })
-      return data
-    },
-    staleTime: GW_STALE,
-  })
-}
 
 // ── Discovered Agents (cross-workspace) ─────────────────────────
 
@@ -1783,81 +1761,6 @@ export function useWorkspacesPageData(range: RangeParams) {
 // force=true is sent to the backend whenever refreshKey > 0 (any user-triggered rebuild).
 // ── Real-time Operations ─────────────────────────────────────────
 
-export interface OperationsAgent {
-  agent_id: string
-  name: string
-  endpoint_name: string
-  state: string
-  health: 'healthy' | 'degraded' | 'down' | 'pending' | 'unknown'
-  agent_type: string
-  model_name: string
-  creator: string
-  description: string
-  source: string
-  has_pending_config: boolean
-  pending_reason: string
-  scale_to_zero: boolean | null
-  workload_size: string
-  served_entity_count: number
-  tags: Record<string, string>
-  created_at: number | string | null
-  updated_at: number | string | null
-  request_count: number | null
-  error_count: number | null
-  avg_latency_ms: number | null
-  p95_latency_ms: number | null
-  error_rate: number | null
-}
-
-export interface OperationsStatus {
-  agents: OperationsAgent[]
-  summary: {
-    total: number
-    healthy: number
-    degraded: number
-    down: number
-    pending: number
-  }
-  last_refreshed: string
-}
-
-export interface OperationsUsage {
-  usage: Array<{
-    endpoint_name: string
-    request_count: number
-    error_count: number
-    avg_latency_ms: number
-    p95_latency_ms: number
-    p99_latency_ms: number
-    total_tokens: number
-  }>
-  hours: number
-  last_refreshed: string
-}
-
-export function useOperationsStatus() {
-  return useQuery({
-    queryKey: ['operations', 'status'],
-    queryFn: async () => {
-      const { data } = await apiClient.get('/operations/status')
-      return data as OperationsStatus
-    },
-    refetchInterval: 30_000, // match 30s backend cache TTL
-  })
-}
-
-export function useRefreshOperations() {
-  const queryClient = useQueryClient()
-  return useMutation({
-    mutationFn: async () => {
-      const { data } = await apiClient.post('/operations/cache/refresh')
-      return data
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['operations'] })
-    },
-  })
-}
 
 // Gateway cache refresh
 export function useRefreshGateway() {
