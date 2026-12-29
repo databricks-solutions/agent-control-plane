@@ -1712,12 +1712,23 @@ else:  # unreadable / empty: the snapshots below fail and keep the previous copy
 # 19. Cost per day × workspace × model × token type / flavour / tier (Usage › spend by
 #     token type, long-context premium). list_usd = Databricks-billed (list price);
 #     external_usd = estimated provider cost for external models.
+#     The cost table spells some models both ways (CLAUDE_OPUS_5 and claude-opus-5): fold
+#     them into the usage table's form so one model is one row (and one Lakebase key).
 _queue_snapshot("n_cost_daily", f"""
-    SELECT CAST(event_date AS STRING) AS usage_date, workspace_id, model,
-           {_creator_case("model")}   AS model_creator,
+    WITH c AS (
+        SELECT CAST(event_date AS STRING) AS usage_date, workspace_id,
+               lower(replace(model, '_', '-')) AS model,
+               token_type, token_flavor, service_tier, usage_unit, charge_type, billing_origin_product,
+               quantity, list_usd, external_usd, requests
+        FROM {_COST_DAILY_SRC}
+    )
+    SELECT usage_date, workspace_id, model, {_creator_case("model")} AS model_creator,
            token_type, token_flavor, service_tier, usage_unit, charge_type, billing_origin_product,
-           quantity, list_usd, external_usd, requests
-    FROM {_COST_DAILY_SRC}
+           SUM(quantity) AS quantity, SUM(list_usd) AS list_usd, SUM(external_usd) AS external_usd,
+           SUM(requests) AS requests
+    FROM c
+    GROUP BY usage_date, workspace_id, model, token_type, token_flavor, service_tier, usage_unit,
+             charge_type, billing_origin_product
 """, T("uag_cost_daily"),
     "usage_date STRING, workspace_id STRING, model STRING, model_creator STRING, token_type STRING, "
     "token_flavor STRING, service_tier STRING, usage_unit STRING, charge_type STRING, "
