@@ -1471,7 +1471,7 @@ function ExperimentsPanel({ workspaceUrl, workspaceId, workspaceHosts }: { works
   }), [expList])
 
   if (selectedExpId) {
-    const exp = expList.find((e: any) => e.experiment_id === selectedExpId)
+    const exp = expList.find((e: any) => String(e.experiment_id) === selectedExpId)
     // Route the "Open in MLflow" link to the experiment's owning workspace.
     const expWorkspaceUrl = resolveWorkspaceUrl(exp?.workspace_id, workspaceHosts, workspaceUrl)
     return (
@@ -1604,7 +1604,7 @@ function ExperimentDetailView({
   // to the experiment's workspace in the parent panel, and runs in an
   // experiment share that workspace, so reuse it here.
   if (selectedRunId) {
-    const run = runList.find((r: any) => r.info?.run_id === selectedRunId)
+    const run = runList.find((r: any) => String(r.info?.run_id || '') === selectedRunId)
     return (
       <RunDetailView
         run={run}
