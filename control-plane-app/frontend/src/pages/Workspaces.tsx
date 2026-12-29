@@ -31,6 +31,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { KpiCard } from '@/components/KpiCard'
 import { TablePagination } from '@/components/TablePagination'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { BarChart } from '@/components/charts/BarChart'
 import {
   LayoutDashboard,
@@ -587,42 +588,6 @@ function WorkspaceDetail({
   const { summary: s, agents: wsAgents, products, types, services } = ws
   const delta = costDelta(Number(s.gateway_cost), Number(s.prev_gateway_cost))
 
-  const { sort: epSort, toggle: epToggle } = useSort('cost', 'desc')
-  const { sort: agentSort, toggle: agentToggle } = useSort('name', 'asc')
-
-  const svcAccessor = useCallback((row: { service_name: string; total_cost?: number; total_dbus?: number; requests?: number }, key: string) => {
-    switch (key) {
-      case 'service': return (row.service_name || '').toLowerCase()
-      case 'cost': return Number(row.total_cost || 0)
-      case 'dbus': return Number(row.total_dbus || 0)
-      case 'requests': return Number(row.requests || 0)
-      default: return null
-    }
-  }, [])
-  const agentAccessor = useCallback((row: { name?: string; type?: string; endpoint_name?: string; model_name?: string; source?: string }, key: string) => {
-    switch (key) {
-      case 'name': return (row.name || '').toLowerCase()
-      case 'type': return (row.type || '').toLowerCase()
-      case 'endpoint': return (row.endpoint_name || '').toLowerCase()
-      case 'model': return (row.model_name || '').toLowerCase()
-      case 'source': return (row.source || '').toLowerCase()
-      default: return null
-    }
-  }, [])
-
-  const sortedServices = useMemo(() => sortRows(services, epSort, svcAccessor), [services, epSort, svcAccessor])
-  const sortedAgents = useMemo(() => sortRows(wsAgents, agentSort, agentAccessor), [wsAgents, agentSort, agentAccessor])
-
-  // Pagination for detail services table
-  const [epPage, setEpPage] = useState(0)
-  const [epPageSize, setEpPageSize] = useState(10)
-  const pagedServices = sortedServices.slice(epPage * epPageSize, (epPage + 1) * epPageSize)
-
-  // Pagination for detail agent table
-  const [agentPage, setAgentPage] = useState(0)
-  const [agentPageSize, setAgentPageSize] = useState(10)
-  const pagedAgents = sortedAgents.slice(agentPage * agentPageSize, (agentPage + 1) * agentPageSize)
-
   return (
     <div className="space-y-6">
       {/* Back button */}
@@ -711,35 +676,18 @@ function WorkspaceDetail({
             <CardTitle className="text-sm font-medium dark:text-gray-300">Unity Gateway services by model spend ({services.length})</CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b dark:border-gray-700">
-                    <SortableHeader label="Service" sortKey="service" current={epSort} onToggle={epToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="Requests" sortKey="requests" current={epSort} onToggle={epToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="Cost" sortKey="cost" current={epSort} onToggle={epToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="DBUs" sortKey="dbus" current={epSort} onToggle={epToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  </tr>
-                </thead>
-                <tbody>
-                  {pagedServices.map((sv) => (
-                    <tr key={sv.service_name} className="border-b dark:border-gray-700/50 hover:bg-gray-50 dark:hover:bg-gray-800/40">
-                      <td className="py-2 px-3 font-mono text-xs dark:text-gray-300">{sv.service_name}</td>
-                      <td className="py-2 px-3 text-right dark:text-gray-300">{fmtNumber(Number(sv.requests || 0))}</td>
-                      <td className="py-2 px-3 text-right dark:text-gray-300">{fmtCost(Number(sv.total_cost))}</td>
-                      <td className="py-2 px-3 text-right dark:text-gray-300">{fmtNumber(Number(sv.total_dbus))}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <TablePagination
-              page={epPage}
-              totalItems={sortedServices.length}
-              pageSize={epPageSize}
-              onPageChange={setEpPage}
-              onPageSizeChange={setEpPageSize}
-            />
+            <SortablePagedTable rows={services} defaultSort="cost" rowKey={(sv) => sv.service_name}
+              search={(sv) => sv.service_name} searchPlaceholder="Search services…"
+              columns={[
+                { key: 'service', label: 'Service', className: 'font-mono text-xs dark:text-gray-300',
+                  sortValue: (sv) => sv.service_name || '', render: (sv) => sv.service_name },
+                { key: 'requests', label: 'Requests', align: 'right', sortValue: (sv) => Number(sv.requests || 0),
+                  render: (sv) => fmtNumber(Number(sv.requests || 0)) },
+                { key: 'cost', label: 'Cost', align: 'right', sortValue: (sv) => Number(sv.total_cost || 0),
+                  render: (sv) => fmtCost(Number(sv.total_cost)) },
+                { key: 'dbus', label: 'DBUs', align: 'right', sortValue: (sv) => Number(sv.total_dbus || 0),
+                  render: (sv) => fmtNumber(Number(sv.total_dbus)) },
+              ]} />
           </CardContent>
         </Card>
       )}
@@ -753,43 +701,21 @@ function WorkspaceDetail({
         </CardHeader>
         <CardContent>
           {wsAgents.length > 0 ? (
-            <>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b dark:border-gray-700">
-                    <SortableHeader label="Name" sortKey="name" current={agentSort} onToggle={agentToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="Type" sortKey="type" current={agentSort} onToggle={agentToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="Endpoint" sortKey="endpoint" current={agentSort} onToggle={agentToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="Model" sortKey="model" current={agentSort} onToggle={agentToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="Source" sortKey="source" current={agentSort} onToggle={agentToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  </tr>
-                </thead>
-                  <tbody>
-                    {pagedAgents.map((a, i) => (
-                      <tr key={i} className="border-b dark:border-gray-700/50 hover:bg-gray-50 dark:hover:bg-gray-800/40">
-                        <td className="py-2 px-3 font-medium dark:text-gray-200">{a.name}</td>
-                        <td className="py-2 px-3">
-                          <Badge variant="default" className="text-xs">{a.type?.replace(/_/g, ' ')}</Badge>
-                        </td>
-                        <td className="py-2 px-3 font-mono text-xs dark:text-gray-400">{a.endpoint_name || '—'}</td>
-                        <td className="py-2 px-3 font-mono text-xs dark:text-gray-400">{a.model_name || '—'}</td>
-                        <td className="py-2 px-3">
-                          <Badge variant={a.source === 'api' ? 'success' : 'default'} className="text-xs">{a.source}</Badge>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <TablePagination
-                page={agentPage}
-                totalItems={sortedAgents.length}
-                pageSize={agentPageSize}
-                onPageChange={setAgentPage}
-                onPageSizeChange={setAgentPageSize}
-              />
-            </>
+            <SortablePagedTable rows={wsAgents} defaultSort="name" defaultDir="asc" rowKey={(a, i) => `${a.name}-${i}`}
+              search={(a) => `${a.name ?? ''} ${a.endpoint_name ?? ''} ${a.model_name ?? ''}`}
+              searchPlaceholder="Search name, endpoint or model…"
+              filter={{ value: (a) => a.type?.replace(/_/g, ' ') || '—' }}
+              columns={[
+                { key: 'name', label: 'Name', className: 'font-medium dark:text-gray-200', sortValue: (a) => a.name || '' },
+                { key: 'type', label: 'Type', sortValue: (a) => a.type || '',
+                  render: (a) => <Badge variant="default" className="text-xs">{a.type?.replace(/_/g, ' ')}</Badge> },
+                { key: 'endpoint', label: 'Endpoint', className: 'font-mono text-xs dark:text-gray-400',
+                  sortValue: (a) => a.endpoint_name || '', render: (a) => a.endpoint_name || '—' },
+                { key: 'model', label: 'Model', className: 'font-mono text-xs dark:text-gray-400',
+                  sortValue: (a) => a.model_name || '', render: (a) => a.model_name || '—' },
+                { key: 'source', label: 'Source', sortValue: (a) => a.source || '',
+                  render: (a) => <Badge variant={a.source === 'api' ? 'success' : 'default'} className="text-xs">{a.source}</Badge> },
+              ]} />
           ) : (
             <p className="text-gray-400 text-sm">{detailLoading ? 'Loading agents…' : 'No agents discovered in this workspace'}</p>
           )}
@@ -803,10 +729,6 @@ function WorkspaceDetail({
 
 function CostBreakdownTab({ data }: { data: WorkspacePageData | undefined }) {
   const { data: wsDir } = useWorkspaceDirectory()
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const { sort: costSort, toggle: costToggle } = useSort('gateway', 'desc')
-
   const wsCosts = useMemo(() => {
     if (!data?.workspace_summaries) return []
     return data.workspace_summaries.map((ws) => ({
@@ -818,25 +740,10 @@ function CostBreakdownTab({ data }: { data: WorkspacePageData | undefined }) {
     }))
   }, [data?.workspace_summaries, wsDir])
 
-  const costAccessor = useCallback((row: { full_id: string; gateway: number; total: number; dbus: number }, key: string) => {
-    switch (key) {
-      case 'workspace_id': return (row.full_id || '').toLowerCase()
-      case 'gateway': return Number(row.gateway || 0)
-      case 'total': return Number(row.total || 0)
-      case 'dbus': return Number(row.dbus || 0)
-      default: return null
-    }
-  }, [])
-  const sortedCosts = useMemo(() => sortRows(wsCosts, costSort, costAccessor), [wsCosts, costSort, costAccessor])
-
-  if (!data) return null
-
-  const pagedCosts = sortedCosts.slice(page * pageSize, (page + 1) * pageSize)
-
   // Product cost aggregated
   const productTotals = useMemo(() => {
     const map: Record<string, number> = {}
-    for (const r of data.product_totals ?? []) {
+    for (const r of data?.product_totals ?? []) {
       const name = r.billing_origin_product
         .replace(/_/g, ' ')
         .replace(/\b\w/g, (c: string) => c.toUpperCase())
@@ -845,7 +752,9 @@ function CostBreakdownTab({ data }: { data: WorkspacePageData | undefined }) {
     return Object.entries(map)
       .map(([name, cost]) => ({ name, cost }))
       .sort((a, b) => b.cost - a.cost)
-  }, [data.product_totals])
+  }, [data?.product_totals])
+
+  if (!data) return null
 
   return (
     <div className="space-y-6">
@@ -883,40 +792,15 @@ function CostBreakdownTab({ data }: { data: WorkspacePageData | undefined }) {
           <CardTitle className="text-sm font-medium dark:text-gray-300">Workspace Cost Details</CardTitle>
         </CardHeader>
         <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b dark:border-gray-700">
-                  <SortableHeader label="Workspace ID" sortKey="workspace_id" current={costSort} onToggle={costToggle} className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  <SortableHeader label="Model Spend" sortKey="gateway" current={costSort} onToggle={costToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  <SortableHeader label="Total Cost" sortKey="total" current={costSort} onToggle={costToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                  <SortableHeader label="DBUs" sortKey="dbus" current={costSort} onToggle={costToggle} align="right" className="py-2 px-3 text-gray-500 dark:text-gray-400" />
-                </tr>
-              </thead>
-              <tbody>
-                {pagedCosts.map((r, i) => (
-                  <tr key={i} className="border-b dark:border-gray-700/50 hover:bg-gray-50 dark:hover:bg-gray-800/40">
-                    <td className="py-2 px-3 font-mono text-xs dark:text-gray-300">{r.full_id}</td>
-                    <td className="py-2 px-3 text-right dark:text-gray-300">{fmtCost(r.gateway)}</td>
-                    <td className="py-2 px-3 text-right dark:text-gray-300">{fmtCost(r.total)}</td>
-                    <td className="py-2 px-3 text-right dark:text-gray-300">{fmtNumber(r.dbus)}</td>
-                  </tr>
-                ))}
-                {sortedCosts.length === 0 && (
-                  <tr>
-                    <td colSpan={4} className="py-8 text-center text-gray-400">No cost data</td>
-                  </tr>
-                )}
-              </tbody>
-            </table>
-          </div>
-          <TablePagination
-            page={page}
-            totalItems={sortedCosts.length}
-            pageSize={pageSize}
-            onPageChange={setPage}
-            onPageSizeChange={setPageSize}
-          />
+          <SortablePagedTable rows={wsCosts} defaultSort="gateway" rowKey={(r) => r.full_id}
+            search={(r) => `${r.workspace} ${r.full_id}`} searchPlaceholder="Search workspaces…"
+            empty="No cost data"
+            columns={[
+              { key: 'full_id', label: 'Workspace ID', className: 'font-mono text-xs dark:text-gray-300' },
+              { key: 'gateway', label: 'Model Spend', align: 'right', render: (r) => fmtCost(r.gateway) },
+              { key: 'total', label: 'Total Cost', align: 'right', render: (r) => fmtCost(r.total) },
+              { key: 'dbus', label: 'DBUs', align: 'right', render: (r) => fmtNumber(r.dbus) },
+            ]} />
         </CardContent>
       </Card>
     </div>

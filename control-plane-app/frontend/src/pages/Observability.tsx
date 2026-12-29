@@ -66,6 +66,7 @@ import {
   ScrollText,
 } from 'lucide-react'
 import { DB_RED_SHADES } from '@/lib/brand'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
 
 /* ── helpers ─────────────────────────────────────────────────── */
 
@@ -294,30 +295,23 @@ function AiAuditPanel({ workspaceId }: { workspaceId?: string }) {
             <p className="text-[11px] text-gray-400 dark:text-gray-500">Most recent {Math.min(recent.length, 200).toLocaleString()} governed AI events (who did what).</p>
           </CardHeader>
           <CardContent>
-            <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
-              <table className="w-full text-sm">
-                <thead className="sticky top-0 bg-white dark:bg-gray-900">
-                  <tr className="text-left text-gray-500 dark:text-gray-400 border-b border-gray-100 dark:border-gray-700">
-                    <th className="py-1.5 font-medium">Time</th>
-                    <th className="py-1.5 font-medium">Service</th>
-                    <th className="py-1.5 font-medium">Action</th>
-                    <th className="py-1.5 font-medium">Actor</th>
-                    <th className="py-1.5 font-medium text-right">Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {recent.slice(0, 200).map((e, i) => (
-                    <tr key={`${e.event_time}-${i}`} className="border-b border-gray-50 dark:border-gray-800 last:border-0">
-                      <td className="py-1.5 text-xs text-gray-500 dark:text-gray-400 tabular-nums whitespace-nowrap">{e.event_time ? e.event_time.slice(0, 19).replace('T', ' ') : '—'}</td>
-                      <td className="py-1.5 text-xs">{e.service_name}</td>
-                      <td className="py-1.5 font-mono text-xs truncate max-w-[200px]" title={e.action_name}>{e.action_name || '—'}</td>
-                      <td className="py-1.5 text-xs truncate max-w-[200px]" title={e.actor || ''}>{e.actor || '—'}</td>
-                      <td className={`py-1.5 text-right tabular-nums text-xs ${e.status_code != null && e.status_code >= 400 ? 'text-red-600 dark:text-red-400' : 'text-gray-500 dark:text-gray-400'}`}>{e.status_code ?? '—'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <SortablePagedTable rows={recent.slice(0, 200)} defaultSort="event_time"
+              rowKey={(e, i) => `${e.event_time}-${i}`}
+              search={(e) => `${e.service_name ?? ''} ${e.action_name ?? ''} ${e.actor ?? ''}`}
+              searchPlaceholder="Search services, actions or actors…"
+              filter={{ value: (e) => e.service_name ?? '' }}
+              columns={[
+                { key: 'event_time', label: 'Time', className: 'text-xs text-gray-500 dark:text-gray-400 tabular-nums whitespace-nowrap',
+                  render: (e) => (e.event_time ? e.event_time.slice(0, 19).replace('T', ' ') : '—') },
+                { key: 'service_name', label: 'Service', className: 'text-xs' },
+                { key: 'action_name', label: 'Action', className: 'font-mono text-xs truncate max-w-[200px]',
+                  render: (e) => <span title={e.action_name}>{e.action_name || '—'}</span> },
+                { key: 'actor', label: 'Actor', className: 'text-xs truncate max-w-[200px]',
+                  render: (e) => <span title={e.actor || ''}>{e.actor || '—'}</span> },
+                { key: 'status_code', label: 'Status', align: 'right',
+                  className: (e) => `text-xs ${e.status_code != null && e.status_code >= 400 ? 'text-red-600 dark:text-red-400' : 'text-gray-500 dark:text-gray-400'}`,
+                  render: (e) => e.status_code ?? '—' },
+              ]} />
           </CardContent>
         </Card>
       )}

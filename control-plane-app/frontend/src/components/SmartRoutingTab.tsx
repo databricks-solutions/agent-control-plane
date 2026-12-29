@@ -7,7 +7,7 @@ import { KpiCard } from '@/components/KpiCard'
 import { LineChart } from '@/components/charts/LineChart'
 import { StackedBarChart } from '@/components/charts/StackedBarChart'
 import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
-import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { useSmartRouting, useWorkspaceDirectory, type SmartRoutingAgent } from '@/api/hooks'
 import { MODEL_CREATOR_COLORS, sortCreators } from '@/lib/modelCreator'
 import { DB_CHART } from '@/lib/brand'
@@ -84,9 +84,7 @@ export function SmartRoutingTab({ grain = 'day' }: { grain?: Grain }) {
     return { mix: rows, creators: all }
   }, [data])
 
-  const { sort, toggle } = useSort<string>('routed_requests', 'desc')
-  const agents = useMemo(() => sortRows((data?.agents ?? []).filter((a) => a.routed_requests > 0), sort,
-    (r: SmartRoutingAgent, key) => (key === 'coding_agent' ? r.coding_agent.toLowerCase() : Number((r as any)[key] ?? -Infinity))), [data, sort])
+  const agents = useMemo<SmartRoutingAgent[]>(() => (data?.agents ?? []).filter((a) => a.routed_requests > 0), [data])
 
   const filters = (
     <div className="flex flex-wrap items-center gap-2">
@@ -181,36 +179,20 @@ export function SmartRoutingTab({ grain = 'day' }: { grain?: Grain }) {
       <Card>
         <CardHeader><CardTitle className="text-sm">By Coding Agent</CardTitle></CardHeader>
         <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="border-b dark:border-gray-700">
-                <tr>
-                  <SortableHeader label="Agent" sortKey="coding_agent" current={sort} onToggle={toggle} />
-                  <th className="py-2 px-2 text-left text-xs text-gray-500 dark:text-gray-400">Baseline model</th>
-                  <SortableHeader label="Routed requests" sortKey="routed_requests" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Routed share" sortKey="routed_share" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Routed cost" sortKey="routed_spend_usd" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Baseline cost" sortKey="baseline_spend_usd" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Est. savings" sortKey="est_savings_usd" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Saved" sortKey="pct_saved" current={sort} onToggle={toggle} align="right" />
-                </tr>
-              </thead>
-              <tbody>
-                {agents.map((a) => (
-                  <tr key={a.coding_agent} className="border-b border-gray-100 dark:border-gray-700/50">
-                    <td className="py-1.5 px-2">{a.coding_agent}</td>
-                    <td className="py-1.5 px-2 font-mono text-xs text-gray-500 dark:text-gray-400">{a.baseline_model || 'none'}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(a.routed_requests)}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtPct(a.routed_share, 2)}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{a.baseline_model ? fmtUsd(a.routed_spend_usd) : '—'}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{a.baseline_model ? fmtUsd(a.baseline_spend_usd) : '—'}</td>
-                    <td className={`py-1.5 px-2 text-right tabular-nums ${a.est_savings_usd !== null && a.est_savings_usd < 0 ? 'text-red-600 dark:text-red-400' : ''}`}>{fmtUsd(a.est_savings_usd)}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtPct(a.pct_saved)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <SortablePagedTable rows={agents} rowKey={(a) => a.coding_agent} defaultSort="routed_requests"
+            search={(a) => `${a.coding_agent} ${a.baseline_model ?? ''}`} searchPlaceholder="Search agents or models…" columns={[
+              { key: 'coding_agent', label: 'Agent' },
+              { key: 'baseline_model', label: 'Baseline model', className: 'font-mono text-xs text-gray-500 dark:text-gray-400',
+                render: (a) => a.baseline_model || 'none' },
+              { key: 'routed_requests', label: 'Routed requests', align: 'right', render: (a) => fmtInt(a.routed_requests) },
+              { key: 'routed_share', label: 'Routed share', align: 'right', render: (a) => fmtPct(a.routed_share, 2) },
+              { key: 'routed_spend_usd', label: 'Routed cost', align: 'right', render: (a) => (a.baseline_model ? fmtUsd(a.routed_spend_usd) : '—') },
+              { key: 'baseline_spend_usd', label: 'Baseline cost', align: 'right', render: (a) => (a.baseline_model ? fmtUsd(a.baseline_spend_usd) : '—') },
+              { key: 'est_savings_usd', label: 'Est. savings', align: 'right',
+                className: (a) => (a.est_savings_usd !== null && a.est_savings_usd < 0 ? 'text-red-600 dark:text-red-400' : ''),
+                render: (a) => fmtUsd(a.est_savings_usd) },
+              { key: 'pct_saved', label: 'Saved', align: 'right', render: (a) => fmtPct(a.pct_saved) },
+            ]} />
         </CardContent>
       </Card>
 
@@ -229,26 +211,17 @@ export function SmartRoutingTab({ grain = 'day' }: { grain?: Grain }) {
         <Card>
           <CardHeader><CardTitle className="text-sm">Models the Router Picked</CardTitle></CardHeader>
           <CardContent>
-            <table className="w-full text-sm">
-              <thead className="border-b dark:border-gray-700 text-left text-xs text-gray-500 dark:text-gray-400">
-                <tr><th className="py-2 px-2">Model</th><th className="py-2 px-2 text-right">Requests</th><th className="py-2 px-2 text-right">Tokens</th><th className="py-2 px-2 text-right">Est. cost</th></tr>
-              </thead>
-              <tbody>
-                {data.top_routed_models.slice(0, 10).map((m) => (
-                  <tr key={m.destination_model} className="border-b border-gray-100 dark:border-gray-700/50">
-                    <td className="py-1.5 px-2 font-mono text-xs">
-                      <span className="inline-flex items-center gap-1.5">
-                        <span className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ backgroundColor: cc(MODEL_CREATOR_COLORS[m.creator] ?? '#90A5B1') }} />
-                        {m.destination_model}
-                      </span>
-                    </td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(m.requests)}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(m.tokens)}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtUsd(m.est_spend_usd)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <SortablePagedTable rows={data.top_routed_models} rowKey={(m) => m.destination_model} defaultSort="requests"
+              search={(m) => m.destination_model} searchPlaceholder="Search models…" filter={{ value: (m) => m.creator }} columns={[
+                { key: 'destination_model', label: 'Model', className: 'font-mono text-xs', render: (m) => (
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm shrink-0" style={{ backgroundColor: cc(MODEL_CREATOR_COLORS[m.creator] ?? '#90A5B1') }} />
+                    {m.destination_model}
+                  </span>) },
+                { key: 'requests', label: 'Requests', align: 'right', render: (m) => fmtInt(m.requests) },
+                { key: 'tokens', label: 'Tokens', align: 'right', render: (m) => fmtCompact(m.tokens) },
+                { key: 'est_spend_usd', label: 'Est. cost', align: 'right', render: (m) => fmtUsd(m.est_spend_usd) },
+              ]} />
           </CardContent>
         </Card>
       </div>
@@ -260,22 +233,16 @@ export function SmartRoutingTab({ grain = 'day' }: { grain?: Grain }) {
             <p className="text-[11px] text-gray-400 dark:text-gray-500">The smart-router name the gateway logged on each routed request.</p>
           </CardHeader>
           <CardContent>
-            <table className="w-full text-sm">
-              <thead className="border-b dark:border-gray-700 text-left text-xs text-gray-500 dark:text-gray-400">
-                <tr><th className="py-2 px-2">Router</th><th className="py-2 px-2 text-right">Requests</th><th className="py-2 px-2 text-right">Tokens</th><th className="py-2 px-2 text-right">Est. savings</th><th className="py-2 px-2">Seen</th></tr>
-              </thead>
-              <tbody>
-                {data.routers.map((r) => (
-                  <tr key={r.router_name} className="border-b border-gray-100 dark:border-gray-700/50">
-                    <td className="py-1.5 px-2 font-mono text-xs">{r.router_name}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(r.requests)}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(r.tokens)}</td>
-                    <td className={`py-1.5 px-2 text-right tabular-nums ${r.est_savings_usd < 0 ? 'text-red-600 dark:text-red-400' : ''}`}>{fmtUsd(r.est_savings_usd)}</td>
-                    <td className="py-1.5 px-2 text-xs text-gray-500 dark:text-gray-400">{r.first_seen} → {r.last_seen}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <SortablePagedTable rows={data.routers} rowKey={(r) => r.router_name} defaultSort="requests"
+              search={(r) => r.router_name} searchPlaceholder="Search routers…" columns={[
+                { key: 'router_name', label: 'Router', className: 'font-mono text-xs' },
+                { key: 'requests', label: 'Requests', align: 'right', render: (r) => fmtInt(r.requests) },
+                { key: 'tokens', label: 'Tokens', align: 'right', render: (r) => fmtCompact(r.tokens) },
+                { key: 'est_savings_usd', label: 'Est. savings', align: 'right',
+                  className: (r) => (r.est_savings_usd < 0 ? 'text-red-600 dark:text-red-400' : ''), render: (r) => fmtUsd(r.est_savings_usd) },
+                { key: 'last_seen', label: 'Seen', className: 'text-xs text-gray-500 dark:text-gray-400',
+                  render: (r) => `${r.first_seen} → ${r.last_seen}` },
+              ]} />
           </CardContent>
         </Card>
       )}

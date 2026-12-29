@@ -17,8 +17,7 @@ import { WorkspaceSelect, workspaceOption, type WorkspaceOption } from '@/compon
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { KpiCard } from '@/components/KpiCard'
-import { TablePagination } from '@/components/TablePagination'
-import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { BarChart } from '@/components/charts/BarChart'
 import { DB_CHART } from '@/lib/brand'
 import { ModelCreatorCard } from '@/components/ModelCreatorCard'
@@ -238,20 +237,11 @@ function OverviewTab({ data, loading, grain }: { data?: BillingPageData; loading
 function AiTopUsersCard({ users }: { users?: AiUsersSummary }) {
   const cc = useChartColor()
   const rows = users?.users || []
-  const { sort, toggle } = useSort<string>('total', 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
   const productKeys = useMemo(() => sortAiProducts([...new Set(rows.flatMap((u) => Object.keys(u.products)))]), [rows])
   const chart = useMemo(
     () => rows.slice(0, 15).map((u) => ({ user: u.principal, ...u.products })),
     [rows],
   )
-  const sorted = useMemo(() => sortRows(rows, sort, (u: AiUserRow, k) => {
-    if (k === 'principal') return u.principal.toLowerCase()
-    if (k === 'top') return AI_PRODUCT_LABEL[topProduct(u)] ?? topProduct(u)
-    if (k === 'products') return Object.keys(u.products).length
-    return u.total_cost_usd
-  }), [rows, sort])
   if (!rows.length) return null
   return (
     <Card>
@@ -266,36 +256,22 @@ function AiTopUsersCard({ users }: { users?: AiUsersSummary }) {
       <CardContent className="space-y-4">
         <StackedBarChart data={chart} nameKey="user" series={productKeys} colors={AI_PRODUCT_COLOR} seriesLabels={AI_PRODUCT_LABEL}
                          horizontal height={Math.max(260, chart.length * 28 + 60)} valueFormatter={(v) => fmtCost(Number(v))} />
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="border-b dark:border-gray-700">
-              <tr>
-                <SortableHeader label="User" sortKey="principal" current={sort} onToggle={toggle} />
-                <SortableHeader label="AI Spend" sortKey="total" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="Top Product" sortKey="top" current={sort} onToggle={toggle} />
-                <SortableHeader label="Products" sortKey="products" current={sort} onToggle={toggle} align="right" />
-                <th className="py-2 px-2 text-left text-xs text-gray-500 dark:text-gray-400">Attributed as</th>
-              </tr>
-            </thead>
-            <tbody>
-              {sorted.slice(page * pageSize, (page + 1) * pageSize).map((u) => (
-                <tr key={u.principal} className="border-b border-gray-100 dark:border-gray-700/50">
-                  <td className="py-2 px-2 truncate max-w-[280px]" title={u.principal}>{u.principal}</td>
-                  <td className="py-2 px-2 text-right tabular-nums">{fmtCost(u.total_cost_usd)}</td>
-                  <td className="py-2 px-2">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: cc(AI_PRODUCT_COLOR[topProduct(u)] ?? '#C4CCD6') }} />
-                      {AI_PRODUCT_LABEL[topProduct(u)] ?? topProduct(u)}
-                    </span>
-                  </td>
-                  <td className="py-2 px-2 text-right tabular-nums">{Object.keys(u.products).length}</td>
-                  <td className="py-2 px-2 text-xs text-gray-500 dark:text-gray-400">{ATTRIBUTION_LABEL[u.basis || 'none'] ?? u.basis}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+        <SortablePagedTable rows={rows} defaultSort="total" rowKey={(u) => u.principal}
+          search={(u) => u.principal} searchPlaceholder="Search users…"
+          filter={{ value: (u) => topProduct(u), labels: AI_PRODUCT_LABEL }}
+          columns={[
+            { key: 'principal', label: 'User', className: 'truncate max-w-[280px]', render: (u) => <span title={u.principal}>{u.principal}</span> },
+            { key: 'total', label: 'AI Spend', align: 'right', sortValue: (u) => u.total_cost_usd, render: (u) => fmtCost(u.total_cost_usd) },
+            { key: 'top', label: 'Top Product', sortValue: (u) => AI_PRODUCT_LABEL[topProduct(u)] ?? topProduct(u), render: (u) => (
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: cc(AI_PRODUCT_COLOR[topProduct(u)] ?? '#C4CCD6') }} />
+                {AI_PRODUCT_LABEL[topProduct(u)] ?? topProduct(u)}
+              </span>) },
+            { key: 'products', label: 'Products', align: 'right', sortValue: (u) => Object.keys(u.products).length,
+              render: (u) => Object.keys(u.products).length },
+            { key: 'basis', label: 'Attributed as', className: 'text-xs text-gray-500 dark:text-gray-400',
+              sortValue: (u) => ATTRIBUTION_LABEL[u.basis || 'none'] ?? u.basis, render: (u) => ATTRIBUTION_LABEL[u.basis || 'none'] ?? u.basis },
+          ]} />
       </CardContent>
     </Card>
   )
@@ -308,57 +284,32 @@ const topProduct = (u: AiUserRow) =>
 
 function AiProductTable({ products, total }: { products: BillingPageData['ai_products']; total: number }) {
   const cc = useChartColor()
-  const { sort, toggle } = useSort<string>('cost', 'desc')
-  const sorted = useMemo(() => sortRows(products, sort, (r: any, k) => {
-    if (k === 'product') return (AI_PRODUCT_LABEL[r.product] ?? r.product).toLowerCase()
-    if (k === 'dbus') return Number(r.total_dbus || 0)
-    if (k === 'workspaces') return Number(r.workspaces || 0)
-    return Number(r.total_cost_usd || 0)
-  }), [products, sort])
   if (!products.length) return null
+  const cost = (r: (typeof products)[number]) => Number(r.total_cost_usd || 0)
+  const pct = (r: (typeof products)[number]) => (total ? (cost(r) / total) * 100 : 0)
   return (
     <Card>
       <CardHeader><CardTitle className="text-base">AI Spend by Product</CardTitle></CardHeader>
       <CardContent>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="border-b dark:border-gray-700">
-              <tr>
-                <SortableHeader label="Product" sortKey="product" current={sort} onToggle={toggle} />
-                <SortableHeader label="Spend" sortKey="cost" current={sort} onToggle={toggle} align="right" />
-                <th className="py-2 px-2 text-right text-xs text-gray-500 dark:text-gray-400">Share</th>
-                <SortableHeader label="DBUs" sortKey="dbus" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="Workspaces" sortKey="workspaces" current={sort} onToggle={toggle} align="right" />
-              </tr>
-            </thead>
-            <tbody>
-              {sorted.map((r) => {
-                const pct = total ? (Number(r.total_cost_usd || 0) / total) * 100 : 0
-                return (
-                  <tr key={r.product} className="border-b border-gray-100 dark:border-gray-700/50">
-                    <td className="py-2 px-2">
-                      <span className="inline-flex items-center gap-1.5">
-                        <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: cc(AI_PRODUCT_COLOR[r.product] ?? '#C4CCD6') }} />
-                        {AI_PRODUCT_LABEL[r.product] ?? r.product}
-                      </span>
-                    </td>
-                    <td className="py-2 px-2 text-right tabular-nums">{fmtCost(Number(r.total_cost_usd || 0))}</td>
-                    <td className="py-2 px-2 text-right">
-                      <div className="flex items-center justify-end gap-2">
-                        <div className="w-20 h-2 bg-gray-100 dark:bg-gray-700 rounded-full overflow-hidden">
-                          <div className="h-full rounded-full" style={{ width: `${Math.min(pct, 100)}%`, backgroundColor: cc(AI_PRODUCT_COLOR[r.product] ?? DB_CHART.primary) }} />
-                        </div>
-                        <span className="text-gray-500 dark:text-gray-400 w-12 text-right text-xs tabular-nums">{pct.toFixed(1)}%</span>
-                      </div>
-                    </td>
-                    <td className="py-2 px-2 text-right tabular-nums">{fmtNumber(Number(r.total_dbus || 0))}</td>
-                    <td className="py-2 px-2 text-right tabular-nums">{r.workspaces}</td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
-        </div>
+        <SortablePagedTable rows={products} defaultSort="cost" rowKey={(r) => r.product}
+          search={(r) => `${AI_PRODUCT_LABEL[r.product] ?? r.product} ${r.product}`} searchPlaceholder="Search products…"
+          columns={[
+            { key: 'product', label: 'Product', sortValue: (r) => AI_PRODUCT_LABEL[r.product] ?? r.product, render: (r) => (
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: cc(AI_PRODUCT_COLOR[r.product] ?? '#C4CCD6') }} />
+                {AI_PRODUCT_LABEL[r.product] ?? r.product}
+              </span>) },
+            { key: 'cost', label: 'Spend', align: 'right', sortValue: cost, render: (r) => fmtCost(cost(r)) },
+            { key: 'share', label: 'Share', align: 'right', sortValue: pct, render: (r) => (
+              <div className="flex items-center justify-end gap-2">
+                <div className="w-20 h-2 bg-gray-100 dark:bg-gray-700 rounded-full overflow-hidden">
+                  <div className="h-full rounded-full" style={{ width: `${Math.min(pct(r), 100)}%`, backgroundColor: cc(AI_PRODUCT_COLOR[r.product] ?? DB_CHART.primary) }} />
+                </div>
+                <span className="text-gray-500 dark:text-gray-400 w-12 text-right text-xs tabular-nums">{pct(r).toFixed(1)}%</span>
+              </div>) },
+            { key: 'dbus', label: 'DBUs', align: 'right', sortValue: (r) => Number(r.total_dbus || 0), render: (r) => fmtNumber(Number(r.total_dbus || 0)) },
+            { key: 'workspaces', label: 'Workspaces', align: 'right', sortValue: (r) => Number(r.workspaces || 0), render: (r) => r.workspaces },
+          ]} />
       </CardContent>
     </Card>
   )
@@ -393,10 +344,7 @@ function ServiceCostTab({ data, workspaceIds, range }: { data?: BillingPageData;
   })), [data])
   // Totals from the summary: cost_by_service lists only the top 50 services.
   const total = Number(data?.summary?.total_cost_usd || 0) || rows.reduce((s, r) => s + r.cost, 0)
-  const { sort, toggle } = useSort<string>('cost', 'desc')
-  const sorted = useMemo(() => sortRows(rows, sort, (r: any, k) => (k === 'service_name' ? String(r.service_name).toLowerCase() : Number(r[k] ?? 0))), [rows, sort])
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
+  const topCost = rows.reduce((m, r) => Math.max(m, r.cost), 0)
 
   if (rows.length === 0) {
     return (
@@ -417,7 +365,7 @@ function ServiceCostTab({ data, workspaceIds, range }: { data?: BillingPageData;
       <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
         <KpiCard title="Model Spend via Unity Gateway" value={fmtCost(total)} />
         <KpiCard title="Services Billed" value={rows.length} format="number" />
-        <KpiCard title="Top Service Share" value={total ? `${Math.round((sorted[0]?.cost || 0) / total * 100)}%` : '—'} />
+        <KpiCard title="Top Service Share" value={total ? `${Math.round(topCost / total * 100)}%` : '—'} />
       </div>
       <CreatorSpendCard workspaceIds={workspaceIds} range={range} />
       <UserServiceStackCard rows={data?.cost_by_user_service || []} />
@@ -425,33 +373,20 @@ function ServiceCostTab({ data, workspaceIds, range }: { data?: BillingPageData;
       <Card>
         <CardHeader><CardTitle className="text-base">Cost by Service</CardTitle></CardHeader>
         <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="border-b dark:border-gray-700">
-                <tr>
-                  <SortableHeader label="Service" sortKey="service_name" current={sort} onToggle={toggle} />
-                  <th className="py-2 px-2 text-left text-xs text-gray-500 dark:text-gray-400">Type</th>
-                  <SortableHeader label="Cost" sortKey="cost" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="DBUs" sortKey="dbus" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Users" sortKey="users" current={sort} onToggle={toggle} align="right" />
-                  <th className="py-2 px-2 text-right text-xs text-gray-500 dark:text-gray-400">Share</th>
-                </tr>
-              </thead>
-              <tbody>
-                {sorted.slice(page * pageSize, (page + 1) * pageSize).map((r) => (
-                  <tr key={r.service_name} className="border-b border-gray-100 dark:border-gray-700/50">
-                    <td className="py-2 px-2 font-mono text-xs truncate max-w-[340px]" title={r.service_name}>{r.service_name}</td>
-                    <td className="py-2 px-2"><Badge variant="default" className="text-[10px]">{SVC_TYPE_LABEL[r.service_type || ''] || r.service_type || '—'}</Badge></td>
-                    <td className="py-2 px-2 text-right tabular-nums">{fmtCost(r.cost)}</td>
-                    <td className="py-2 px-2 text-right tabular-nums">{fmtNumber(r.dbus)}</td>
-                    <td className="py-2 px-2 text-right tabular-nums">{r.users}</td>
-                    <td className="py-2 px-2 text-right tabular-nums">{total ? `${(r.cost / total * 100).toFixed(1)}%` : '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+          <SortablePagedTable rows={rows} defaultSort="cost" rowKey={(r) => r.service_name}
+            search={(r) => r.service_name} searchPlaceholder="Search services…"
+            filter={{ value: (r) => r.service_type || '', labels: SVC_TYPE_LABEL }}
+            columns={[
+              { key: 'service_name', label: 'Service', className: 'font-mono text-xs truncate max-w-[340px]',
+                render: (r) => <span title={r.service_name}>{r.service_name}</span> },
+              { key: 'service_type', label: 'Type', sortValue: (r) => SVC_TYPE_LABEL[r.service_type || ''] || r.service_type || '',
+                render: (r) => <Badge variant="default" className="text-[10px]">{SVC_TYPE_LABEL[r.service_type || ''] || r.service_type || '—'}</Badge> },
+              { key: 'cost', label: 'Cost', align: 'right', render: (r) => fmtCost(r.cost) },
+              { key: 'dbus', label: 'DBUs', align: 'right', render: (r) => fmtNumber(r.dbus) },
+              { key: 'users', label: 'Users', align: 'right' },
+              { key: 'share', label: 'Share', align: 'right', sortValue: (r) => r.cost,
+                render: (r) => (total ? `${(r.cost / total * 100).toFixed(1)}%` : '—') },
+            ]} />
         </CardContent>
       </Card>
       <UnitEconomicsCard range={range} workspaceIds={workspaceIds} />
@@ -513,12 +448,7 @@ function UserServiceStackCard({ rows }: { rows: UserServiceCostRow[] }) {
 
 function UnitEconomicsCard({ range, workspaceIds }: { range: RangeParams; workspaceIds: string[] }) {
   const { data, isLoading } = useUnitEconomics(range, workspaceIds)
-  const { sort, toggle } = useSort<string>('cost_usd', 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const rows = data?.services ?? []
-  const sorted = useMemo(() => sortRows(rows, sort, (r: UnitEconomicsRow, k) =>
-    k === 'service_name' ? r.service_name.toLowerCase() : Number((r as any)[k] ?? -1)), [rows, sort])
+  const rows: UnitEconomicsRow[] = data?.services ?? []
   if (isLoading || data?.restricted || rows.length === 0) return null
   return (
     <Card>
@@ -532,31 +462,18 @@ function UnitEconomicsCard({ range, workspaceIds }: { range: RangeParams; worksp
         </p>
       </CardHeader>
       <CardContent>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="border-b dark:border-gray-700">
-              <tr>
-                <SortableHeader label="Service" sortKey="service_name" current={sort} onToggle={toggle} />
-                <SortableHeader label="Cost" sortKey="cost_usd" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="Requests" sortKey="requests" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="Effective $/1M tokens" sortKey="usd_per_1m_tokens" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="$/1k requests" sortKey="usd_per_1k_requests" current={sort} onToggle={toggle} align="right" />
-              </tr>
-            </thead>
-            <tbody>
-              {sorted.slice(page * pageSize, (page + 1) * pageSize).map((r) => (
-                <tr key={r.service_name} className="border-b border-gray-100 dark:border-gray-700/50">
-                  <td className="py-2 px-2 font-mono text-xs truncate max-w-[340px]" title={r.service_name}>{r.service_name}</td>
-                  <td className="py-2 px-2 text-right tabular-nums">{fmtCost(Number(r.cost_usd || 0))}</td>
-                  <td className="py-2 px-2 text-right tabular-nums">{fmtNumber(Number(r.requests || 0))}</td>
-                  <td className="py-2 px-2 text-right tabular-nums">{r.usd_per_1m_tokens == null ? '—' : `$${Number(r.usd_per_1m_tokens).toFixed(2)}`}</td>
-                  <td className="py-2 px-2 text-right tabular-nums">{r.usd_per_1k_requests == null ? '—' : `$${Number(r.usd_per_1k_requests).toFixed(2)}`}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+        <SortablePagedTable rows={rows} defaultSort="cost_usd" rowKey={(r) => r.service_name}
+          search={(r) => r.service_name} searchPlaceholder="Search services…"
+          columns={[
+            { key: 'service_name', label: 'Service', className: 'font-mono text-xs truncate max-w-[340px]',
+              render: (r) => <span title={r.service_name}>{r.service_name}</span> },
+            { key: 'cost_usd', label: 'Cost', align: 'right', sortValue: (r) => Number(r.cost_usd || 0), render: (r) => fmtCost(Number(r.cost_usd || 0)) },
+            { key: 'requests', label: 'Requests', align: 'right', sortValue: (r) => Number(r.requests || 0), render: (r) => fmtNumber(Number(r.requests || 0)) },
+            { key: 'usd_per_1m_tokens', label: 'Effective $/1M tokens', align: 'right',
+              render: (r) => (r.usd_per_1m_tokens == null ? '—' : `$${Number(r.usd_per_1m_tokens).toFixed(2)}`) },
+            { key: 'usd_per_1k_requests', label: '$/1k requests', align: 'right',
+              render: (r) => (r.usd_per_1k_requests == null ? '—' : `$${Number(r.usd_per_1k_requests).toFixed(2)}`) },
+          ]} />
       </CardContent>
     </Card>
   )
@@ -568,15 +485,6 @@ function UnitEconomicsCard({ range, workspaceIds }: { range: RangeParams; worksp
 
 function ExternalModelSpendSection({ data }: { data?: BillingPageData }) {
   const rows = useMemo<ExternalModelSpendRow[]>(() => data?.external_model_spend || [], [data])
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const { sort, toggle } = useSort<string>('total_cost_usd')
-
-  const sorted = useMemo(() => sortRows(rows, sort, (r: ExternalModelSpendRow, k) => {
-    if (k === 'call_count' || k === 'total_cost_usd') return Number((r as any)[k] || 0)
-    return ((r as any)[k] || '').toString().toLowerCase()
-  }), [rows, sort])
-
   const total = useMemo(() => rows.reduce((s, r) => s + Number(r.total_cost_usd || 0), 0), [rows])
 
   // By-provider rollup for the bar chart.
@@ -588,8 +496,6 @@ function ExternalModelSpendSection({ data }: { data?: BillingPageData }) {
       .sort((a, b) => b.value - a.value)
       .slice(0, 10)
   }, [rows])
-
-  const paged = sorted.slice(page * pageSize, (page + 1) * pageSize)
 
   // Secondary section — render nothing when there's no external-model routing.
   if (rows.length === 0) return null
@@ -630,29 +536,21 @@ function ExternalModelSpendSection({ data }: { data?: BillingPageData }) {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b text-gray-500 dark:text-gray-400 dark:border-gray-700">
-                    <SortableHeader label="Provider" sortKey="provider" current={sort} onToggle={toggle} />
-                    <SortableHeader label="Model" sortKey="model" current={sort} onToggle={toggle} />
-                    <SortableHeader label="Calls" sortKey="call_count" current={sort} onToggle={toggle} align="right" />
-                    <SortableHeader label="Cost ($)" sortKey="total_cost_usd" current={sort} onToggle={toggle} align="right" />
-                  </tr>
-                </thead>
-                <tbody>
-                  {paged.map((r, i) => (
-                    <tr key={`${r.provider}-${r.model}-${r.endpoint_name}-${i}`} className="border-b border-gray-100 dark:border-gray-700/50">
-                      <td className="py-2 text-xs"><Badge variant="default" className="text-xs">{r.provider || '—'}</Badge></td>
-                      <td className="py-2 text-xs font-mono truncate max-w-[200px]" title={`${r.model} · ${r.endpoint_name}`}>{r.model || '—'}</td>
-                      <td className="py-2 text-right tabular-nums">{Number(r.call_count || 0).toLocaleString()}</td>
-                      <td className="py-2 text-right font-medium">{fmtCost(Number(r.total_cost_usd || 0))}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+            <SortablePagedTable rows={rows} defaultSort="total_cost_usd"
+              rowKey={(r, i) => `${r.provider}-${r.model}-${r.endpoint_name}-${i}`}
+              search={(r) => `${r.provider ?? ''} ${r.model ?? ''} ${r.endpoint_name ?? ''}`}
+              searchPlaceholder="Search provider, model or endpoint…"
+              filter={{ value: (r) => r.provider || '—' }}
+              columns={[
+                { key: 'provider', label: 'Provider', sortValue: (r) => r.provider || '',
+                  render: (r) => <Badge variant="default" className="text-xs">{r.provider || '—'}</Badge> },
+                { key: 'model', label: 'Model', className: 'text-xs font-mono truncate max-w-[200px]', sortValue: (r) => r.model || '',
+                  render: (r) => <span title={`${r.model} · ${r.endpoint_name}`}>{r.model || '—'}</span> },
+                { key: 'call_count', label: 'Calls', align: 'right', sortValue: (r) => Number(r.call_count || 0),
+                  render: (r) => Number(r.call_count || 0).toLocaleString() },
+                { key: 'total_cost_usd', label: 'Cost ($)', align: 'right', className: 'font-medium',
+                  sortValue: (r) => Number(r.total_cost_usd || 0), render: (r) => fmtCost(Number(r.total_cost_usd || 0)) },
+              ]} />
           </CardContent>
         </Card>
       </div>

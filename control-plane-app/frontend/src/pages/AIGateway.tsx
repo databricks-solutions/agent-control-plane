@@ -25,12 +25,8 @@ import {
   useCodingSessions,
   useModelPerformance,
   useWorkspaceDirectory,
-  type CodingSessionRow,
-  type ModelPerformanceRow,
   useTokenEfficiency,
-  type TokenEfficiencyRow,
   useRequestTagCoverage,
-  type RequestTagServiceRow,
 } from '@/api/hooks'
 import { useSearchParams } from 'react-router-dom'
 import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
@@ -294,25 +290,11 @@ function BudgetsTab({ range, grain }: { range: { start: string; end: string }; g
   const hasData = budgets.length > 0
   const isLive = (data as any)?.source === 'live'
 
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const { sort, toggle } = useSort<string>('max_threshold_usd')
-
   // Management state: which modal is open (create/edit) and the delete target.
   const [editing, setEditing] = useState<{ mode: 'create' } | { mode: 'edit'; row: BudgetRow } | null>(null)
   const [deleting, setDeleting] = useState<BudgetRow | null>(null)
   const [banner, setBanner] = useState<{ kind: 'ok' | 'err'; msg: string } | null>(null)
 
-  const sorted = useMemo(
-    () =>
-      sortRows(budgets, sort, (b: BudgetRow, k) => {
-        if (k === 'enforce') return b.enforce ? 2 : b.alerting ? 1 : 0
-        if (k === 'is_ai') return b.is_ai ? 1 : 0
-        return (b as any)[k]
-      }),
-    [budgets, sort],
-  )
-  const paged = sorted.slice(page * pageSize, (page + 1) * pageSize)
 
   return (
     <div className="space-y-6">
@@ -383,98 +365,51 @@ function BudgetsTab({ range, grain }: { range: { start: string; end: string }; g
                 <KpiCard title="≥80% of cap" value={(totals.near_cap_count ?? 0) + (totals.over_cap_count ?? 0)} />
                 <KpiCard title="Over cap" value={totals.over_cap_count ?? 0} />
               </div>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="border-b border-gray-200 dark:border-gray-700">
-                    <tr>
-                      <SortableHeader label="Budget" sortKey="display_name" current={sort} onToggle={toggle} />
-                      <SortableHeader label="Period" sortKey="time_period" current={sort} onToggle={toggle} />
-                      <SortableHeader label="Cap" sortKey="max_threshold_usd" current={sort} onToggle={toggle} align="right" />
-                      <SortableHeader label="Spent (MTD)" sortKey="spent_usd" current={sort} onToggle={toggle} align="right" />
-                      <SortableHeader label="% Used" sortKey="pct_used" current={sort} onToggle={toggle} align="right" />
-                      <SortableHeader label="Action" sortKey="enforce" current={sort} onToggle={toggle} />
-                      <SortableHeader label="Scope" sortKey="is_ai" current={sort} onToggle={toggle} />
-                      <th className="py-2 px-2 text-left text-xs text-gray-500 dark:text-gray-400">Filter</th>
-                      {canManage && <th className="py-2 px-2 text-right text-xs text-gray-500 dark:text-gray-400">Actions</th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {paged.map((b) => (
-                      <tr
-                        key={b.budget_id}
-                        className="border-b border-gray-100 dark:border-gray-700/50 last:border-0 hover:bg-gray-50 dark:hover:bg-gray-800/50"
-                      >
-                        <td className="py-2 px-2 font-medium">{b.display_name || b.budget_id}</td>
-                        <td className="py-2 px-2 text-gray-500 dark:text-gray-400">{b.time_period || '—'}</td>
-                        <td className="text-right py-2 px-2 tabular-nums">
-                          {b.max_threshold_usd ? fmtCost(b.max_threshold_usd) : '—'}
-                        </td>
-                        <td className="text-right py-2 px-2 tabular-nums">
-                          {fmtCost(b.spent_usd ?? 0)}
-                        </td>
-                        <td className="py-2 px-2">
-                          {(() => {
-                            const pct = b.pct_used ?? 0
-                            return (
-                              <div className="flex items-center gap-2">
-                                <div className="h-1.5 w-16 rounded bg-gray-200 dark:bg-gray-700 overflow-hidden">
-                                  <div
-                                    className={`h-full ${pct >= 100 ? 'bg-red-500' : pct >= 80 ? 'bg-amber-500' : 'bg-green-500'}`}
-                                    style={{ width: `${Math.min(pct, 100)}%` }}
-                                  />
-                                </div>
-                                <span className="tabular-nums text-xs">{pct.toFixed(0)}%</span>
-                              </div>
-                            )
-                          })()}
-                        </td>
-                        <td className="py-2 px-2">
-                          {b.enforce ? (
-                            <Badge variant="error" className="text-xs">Enforces</Badge>
-                          ) : b.alerting ? (
-                            <Badge variant="warning" className="text-xs">Alerts</Badge>
-                          ) : (
-                            <Badge variant="default" className="text-xs">None</Badge>
-                          )}
-                        </td>
-                        <td className="py-2 px-2">
-                          {b.is_ai && <Badge variant="info" className="text-xs">AI</Badge>}
-                        </td>
-                        <td className="py-2 px-2 text-xs text-gray-500 dark:text-gray-400 max-w-xs truncate" title={b.filter_summary}>
-                          {b.filter_summary}
-                        </td>
-                        {canManage && (
-                          <td className="py-2 px-2">
-                            <div className="flex items-center justify-end gap-1">
-                              <button
-                                onClick={() => { setBanner(null); setEditing({ mode: 'edit', row: b }) }}
-                                title="Edit budget"
-                                className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-500 dark:text-gray-400"
-                              >
-                                <Pencil className="w-3.5 h-3.5" />
-                              </button>
-                              <button
-                                onClick={() => { setBanner(null); setDeleting(b) }}
-                                title="Delete budget"
-                                className="p-1.5 rounded hover:bg-red-50 dark:hover:bg-red-900/30 text-gray-500 hover:text-red-600 dark:text-gray-400 dark:hover:text-red-400"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
-                            </div>
-                          </td>
-                        )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <TablePagination
-                page={page}
-                totalItems={sorted.length}
-                pageSize={pageSize}
-                onPageChange={setPage}
-                onPageSizeChange={setPageSize}
-              />
+              <SortablePagedTable rows={budgets} rowKey={(b) => b.budget_id} defaultSort="max_threshold_usd"
+                search={(b) => `${b.display_name ?? ''} ${b.budget_id} ${b.filter_summary ?? ''}`}
+                searchPlaceholder="Search budgets or filters…"
+                filter={{ value: (b) => (b.enforce ? 'enforce' : b.alerting ? 'alert' : 'none'),
+                          labels: { enforce: 'Enforces', alert: 'Alerts', none: 'No action' } }}
+                columns={[
+                  { key: 'display_name', label: 'Budget', className: 'font-medium',
+                    sortValue: (b) => b.display_name || b.budget_id, render: (b) => b.display_name || b.budget_id },
+                  { key: 'time_period', label: 'Period', className: 'text-gray-500 dark:text-gray-400', render: (b) => b.time_period || '—' },
+                  { key: 'max_threshold_usd', label: 'Cap', align: 'right', render: (b) => (b.max_threshold_usd ? fmtCost(b.max_threshold_usd) : '—') },
+                  { key: 'spent_usd', label: 'Spent (MTD)', align: 'right', render: (b) => fmtCost(b.spent_usd ?? 0) },
+                  { key: 'pct_used', label: '% Used', render: (b) => {
+                    const pct = b.pct_used ?? 0
+                    return (
+                      <div className="flex items-center gap-2">
+                        <div className="h-1.5 w-16 rounded bg-gray-200 dark:bg-gray-700 overflow-hidden">
+                          <div className={`h-full ${pct >= 100 ? 'bg-red-500' : pct >= 80 ? 'bg-amber-500' : 'bg-green-500'}`}
+                               style={{ width: `${Math.min(pct, 100)}%` }} />
+                        </div>
+                        <span className="tabular-nums text-xs">{pct.toFixed(0)}%</span>
+                      </div>
+                    )
+                  } },
+                  { key: 'enforce', label: 'Action', sortValue: (b) => (b.enforce ? 2 : b.alerting ? 1 : 0), render: (b) => (
+                    b.enforce ? <Badge variant="error" className="text-xs">Enforces</Badge>
+                      : b.alerting ? <Badge variant="warning" className="text-xs">Alerts</Badge>
+                      : <Badge variant="default" className="text-xs">None</Badge>) },
+                  { key: 'is_ai', label: 'Scope', sortValue: (b) => (b.is_ai ? 1 : 0),
+                    render: (b) => (b.is_ai ? <Badge variant="info" className="text-xs">AI</Badge> : null) },
+                  { key: 'filter_summary', label: 'Filter', unsortable: true,
+                    className: 'text-xs text-gray-500 dark:text-gray-400 max-w-xs truncate',
+                    render: (b) => <span title={b.filter_summary}>{b.filter_summary}</span> },
+                  ...(canManage ? [{ key: 'actions', label: 'Actions', align: 'right' as const, unsortable: true, render: (b: BudgetRow) => (
+                    <div className="flex items-center justify-end gap-1">
+                      <button onClick={() => { setBanner(null); setEditing({ mode: 'edit', row: b }) }} title="Edit budget"
+                              className="p-1.5 rounded hover:bg-gray-100 dark:hover:bg-gray-700 text-gray-500 dark:text-gray-400">
+                        <Pencil className="w-3.5 h-3.5" />
+                      </button>
+                      <button onClick={() => { setBanner(null); setDeleting(b) }} title="Delete budget"
+                              className="p-1.5 rounded hover:bg-red-50 dark:hover:bg-red-900/30 text-gray-500 hover:text-red-600 dark:text-gray-400 dark:hover:text-red-400">
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ) }] : []),
+                ]} />
             </>
           )}
         </CardContent>
@@ -1050,12 +985,7 @@ function ExplorerBreakdown({ dim, rows }: { dim: string; rows: Array<{ key: stri
 
 /** Per-tool MCP activity for the Explorer's filters (uag_mcp_tool_usage_daily). */
 function ExplorerMcpToolsCard({ data }: { data?: UsageExplorer['mcp_tools'] }) {
-  const { sort, toggle } = useSort<string>('requests', 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
   const rows = data?.tools ?? []
-  const sorted = useMemo(() => sortRows(rows, sort, (r: any, k) =>
-    typeof r[k] === 'number' ? r[k] : String(r[k] || '').toLowerCase()), [rows, sort])
   if (!rows.length) return null
   const tt = data!.totals
   return (
@@ -1068,33 +998,21 @@ function ExplorerMcpToolsCard({ data }: { data?: UsageExplorer['mcp_tools'] }) {
         </p>
       </CardHeader>
       <CardContent>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="border-b dark:border-gray-700">
-              <tr>
-                <SortableHeader label="Service" sortKey="service_name" current={sort} onToggle={toggle} />
-                <SortableHeader label="Tool" sortKey="tool_name" current={sort} onToggle={toggle} />
-                <SortableHeader label="Requests" sortKey="requests" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="Errors" sortKey="errors" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="Avg latency" sortKey="avg_latency_ms" current={sort} onToggle={toggle} align="right" />
-                <SortableHeader label="Users" sortKey="peak_daily_users" current={sort} onToggle={toggle} align="right" />
-              </tr>
-            </thead>
-            <tbody>
-              {sorted.slice(page * pageSize, (page + 1) * pageSize).map((r) => (
-                <tr key={`${r.service_name}|${r.tool_name}`} className="border-b border-gray-100 dark:border-gray-700/50">
-                  <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[280px]" title={r.service_name}>{r.service_name}</td>
-                  <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[220px]" title={r.tool_name ?? ''}>{r.tool_name || <span className="text-gray-400">other methods (list, initialize…)</span>}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(r.requests)}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{r.errors ? `${fmtInt(r.errors)} (${(r.errors * 100 / r.requests).toFixed(1)}%)` : '0'}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{r.avg_latency_ms == null ? '—' : `${fmtInt(r.avg_latency_ms)} ms`}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(r.peak_daily_users)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+        <SortablePagedTable rows={rows} rowKey={(r) => `${r.service_name}|${r.tool_name}`} defaultSort="requests"
+          search={(r) => `${r.service_name} ${r.tool_name ?? ''}`} searchPlaceholder="Search services or tools…"
+          filter={{ value: (r) => r.service_name, max: 5 }}
+          columns={[
+            { key: 'service_name', label: 'Service', className: 'font-mono text-xs truncate max-w-[280px]',
+              render: (r) => <span title={r.service_name}>{r.service_name}</span> },
+            { key: 'tool_name', label: 'Tool', className: 'font-mono text-xs truncate max-w-[220px]',
+              render: (r) => <span title={r.tool_name ?? ''}>{r.tool_name || <span className="text-gray-400">other methods (list, initialize…)</span>}</span> },
+            { key: 'requests', label: 'Requests', align: 'right', render: (r) => fmtInt(r.requests) },
+            { key: 'errors', label: 'Errors', align: 'right',
+              render: (r) => (r.errors ? `${fmtInt(r.errors)} (${(r.errors * 100 / r.requests).toFixed(1)}%)` : '0') },
+            { key: 'avg_latency_ms', label: 'Avg latency', align: 'right',
+              render: (r) => (r.avg_latency_ms == null ? '—' : `${fmtInt(r.avg_latency_ms)} ms`) },
+            { key: 'peak_daily_users', label: 'Users', align: 'right', render: (r) => fmtInt(r.peak_daily_users) },
+          ]} />
       </CardContent>
     </Card>
   )
@@ -1111,20 +1029,15 @@ function ExplorerGuardrailsCard({ rows }: { rows: NonNullable<UsageExplorer['gua
         <p className="text-[11px] text-gray-400 dark:text-gray-500">Requests a guardrail checked, and the judge models used. Outcomes (blocked / masked) aren't logged in usage.</p>
       </CardHeader>
       <CardContent>
-        <table className="w-full text-sm">
-          <thead className="border-b dark:border-gray-700 text-left text-xs text-gray-500 dark:text-gray-400">
-            <tr><th className="py-2 px-2">Service</th><th className="py-2 px-2">Judge models</th><th className="py-2 px-2 text-right">Checked requests</th></tr>
-          </thead>
-          <tbody>
-            {rows.slice(0, 20).map((r: NonNullable<UsageExplorer['guardrails']>[number]) => (
-              <tr key={r.service_name} className="border-b border-gray-100 dark:border-gray-700/50">
-                <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[320px]" title={r.service_name}>{r.service_name || '—'}</td>
-                <td className="py-1.5 px-2 text-xs text-gray-500 dark:text-gray-400 truncate max-w-[320px]" title={r.judge_models ?? ''}>{r.judge_models || '—'}</td>
-                <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(r.checked_requests)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+        <SortablePagedTable rows={rows} rowKey={(r) => r.service_name} defaultSort="checked_requests"
+          search={(r) => `${r.service_name} ${r.judge_models ?? ''}`} searchPlaceholder="Search services or judge models…"
+          columns={[
+            { key: 'service_name', label: 'Service', className: 'font-mono text-xs truncate max-w-[320px]',
+              render: (r) => <span title={r.service_name}>{r.service_name || '—'}</span> },
+            { key: 'judge_models', label: 'Judge models', className: 'text-xs text-gray-500 dark:text-gray-400 truncate max-w-[320px]',
+              render: (r) => <span title={r.judge_models ?? ''}>{r.judge_models || '—'}</span> },
+            { key: 'checked_requests', label: 'Checked requests', align: 'right', render: (r) => fmtInt(r.checked_requests) },
+          ]} />
       </CardContent>
     </Card>
   )
@@ -1225,22 +1138,19 @@ function UsageExplorerSection({ range, grain }: { range: GwRange; grain: Grain }
           <Card>
             <CardHeader><CardTitle className="text-sm">Top Services</CardTitle></CardHeader>
             <CardContent>
-              <table className="w-full text-sm">
-                <thead className="border-b dark:border-gray-700 text-left text-xs text-gray-500 dark:text-gray-400">
-                  <tr><th className="py-2 px-2">Service</th><th className="py-2 px-2">Type</th><th className="py-2 px-2 text-right">Requests</th><th className="py-2 px-2 text-right">Tokens</th><th className="py-2 px-2 text-right">Error %</th></tr>
-                </thead>
-                <tbody>
-                  {(data?.top_services ?? []).map((r) => (
-                    <tr key={r.service_name} className="border-b border-gray-100 dark:border-gray-700/50">
-                      <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[340px]" title={r.service_name}>{r.service_name}</td>
-                      <td className="py-1.5 px-2 text-xs">{SERVICE_TYPE_LABEL[r.service_type || ''] || r.service_type || '—'}</td>
-                      <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(r.requests)}</td>
-                      <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(r.tokens)}</td>
-                      <td className="py-1.5 px-2 text-right tabular-nums">{r.requests ? `${(r.errors * 100 / r.requests).toFixed(1)}%` : '—'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <SortablePagedTable rows={data?.top_services ?? []} rowKey={(r) => r.service_name} defaultSort="requests"
+                search={(r) => r.service_name} searchPlaceholder="Search services…"
+                filter={{ value: (r) => r.service_type || '', labels: { ...SERVICE_TYPE_LABEL, '': 'Unknown' } }}
+                columns={[
+                  { key: 'service_name', label: 'Service', className: 'font-mono text-xs truncate max-w-[340px]',
+                    render: (r) => <span title={r.service_name}>{r.service_name}</span> },
+                  { key: 'service_type', label: 'Type', className: 'text-xs',
+                    render: (r) => SERVICE_TYPE_LABEL[r.service_type || ''] || r.service_type || '—' },
+                  { key: 'requests', label: 'Requests', align: 'right', render: (r) => fmtInt(r.requests) },
+                  { key: 'tokens', label: 'Tokens', align: 'right', render: (r) => fmtCompact(r.tokens) },
+                  { key: 'error_rate', label: 'Error %', align: 'right', sortValue: (r) => (r.requests ? r.errors / r.requests : 0),
+                    render: (r) => (r.requests ? `${(r.errors * 100 / r.requests).toFixed(1)}%` : '—') },
+                ]} />
             </CardContent>
           </Card>
         </>
@@ -1278,12 +1188,7 @@ function DailyActivityCard({ range, grain }: { range: GwRange; grain: Grain }) {
 
 function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
   const { data, isLoading } = useCodingSessions(range)
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const { sort, toggle } = useSort<string>('est_cost_usd', 'desc')
   const sessions = data?.top_sessions ?? []
-  const sorted = useMemo(() => sortRows(sessions, sort, (r: CodingSessionRow, k) =>
-    typeof (r as any)[k] === 'number' ? (r as any)[k] : String((r as any)[k] || '').toLowerCase()), [sessions, sort])
   if (isLoading) return <div className="py-12 text-center text-gray-400 dark:text-gray-500">Loading…</div>
   if (data?.restricted) return <RestrictedNotice />
   if (!data || data.by_harness.length === 0) {
@@ -1307,23 +1212,18 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
         <Card className="lg:col-span-2">
           <CardHeader><CardTitle className="text-sm">By Harness &amp; Surface</CardTitle></CardHeader>
           <CardContent>
-            <table className="w-full text-sm">
-              <thead className="border-b dark:border-gray-700 text-left text-xs text-gray-500 dark:text-gray-400">
-                <tr><th className="py-2 px-2">Harness</th><th className="py-2 px-2">Surface</th><th className="py-2 px-2 text-right">Session-days</th><th className="py-2 px-2 text-right">Peak users/day</th><th className="py-2 px-2 text-right">Requests</th><th className="py-2 px-2 text-right">Est. $</th></tr>
-              </thead>
-              <tbody>
-                {data.by_harness.slice(0, 15).map((h) => (
-                  <tr key={`${h.coding_agent}|${h.surface}`} className="border-b border-gray-100 dark:border-gray-700/50">
-                    <td className="py-1.5 px-2">{h.coding_agent}</td>
-                    <td className="py-1.5 px-2 text-xs text-gray-500 dark:text-gray-400 truncate max-w-[220px]" title={h.surface}>{h.surface}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(h.session_days)}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(h.peak_daily_users)}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(h.requests)}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtUsd(h.est_cost_usd)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <SortablePagedTable rows={data.by_harness} rowKey={(h) => `${h.coding_agent}|${h.surface}`} defaultSort="est_cost_usd"
+              search={(h) => `${h.coding_agent} ${h.surface}`} searchPlaceholder="Search harnesses or surfaces…"
+              filter={{ value: (h) => h.coding_agent || '' }}
+              columns={[
+                { key: 'coding_agent', label: 'Harness' },
+                { key: 'surface', label: 'Surface', className: 'text-xs text-gray-500 dark:text-gray-400 truncate max-w-[220px]',
+                  render: (h) => <span title={h.surface}>{h.surface}</span> },
+                { key: 'session_days', label: 'Session-days', align: 'right', render: (h) => fmtInt(h.session_days) },
+                { key: 'peak_daily_users', label: 'Peak users/day', align: 'right', render: (h) => fmtInt(h.peak_daily_users) },
+                { key: 'requests', label: 'Requests', align: 'right', render: (h) => fmtCompact(h.requests) },
+                { key: 'est_cost_usd', label: 'Est. $', align: 'right', render: (h) => fmtUsd(h.est_cost_usd) },
+              ]} />
           </CardContent>
         </Card>
         <UagBreakdownCard title="Reasoning Effort" subtitle="Coding-agent requests by the reasoning effort the client asked for, in this date range"
@@ -1337,37 +1237,25 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
           </p>
         </CardHeader>
         <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="border-b dark:border-gray-700">
-                <tr>
-                  <SortableHeader label="User" sortKey="requester" current={sort} onToggle={toggle} />
-                  <SortableHeader label="Harness" sortKey="coding_agent" current={sort} onToggle={toggle} />
-                  <th className="py-2 px-2 text-left text-xs text-gray-500 dark:text-gray-400">Models</th>
-                  <SortableHeader label="Requests" sortKey="requests" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Subagents" sortKey="subagents" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Tokens" sortKey="input_tokens" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label={spendCol} sortKey="est_cost_usd" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Last Seen" sortKey="last_seen" current={sort} onToggle={toggle} />
-                </tr>
-              </thead>
-              <tbody>
-                {sorted.slice(page * pageSize, (page + 1) * pageSize).map((r) => (
-                  <tr key={r.session_id} className="border-b border-gray-100 dark:border-gray-700/50" title={`session ${r.session_id}${r.agent_version ? ` · v${r.agent_version}` : ''}${r.reasoning_effort ? ` · effort ${r.reasoning_effort}` : ''}`}>
-                    <td className="py-1.5 px-2 truncate max-w-[200px]" title={r.requester}>{r.requester}</td>
-                    <td className="py-1.5 px-2 text-xs">{r.coding_agent || '—'}<span className="text-gray-400"> · {r.surface || '—'}</span></td>
-                    <td className="py-1.5 px-2 text-xs text-gray-500 dark:text-gray-400 truncate max-w-[240px]" title={r.models}>{r.models || '—'}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(r.requests)}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(r.subagents)}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(r.input_tokens + r.output_tokens)}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtUsd(r.est_cost_usd)}</td>
-                    <td className="py-1.5 px-2 text-xs text-gray-500 dark:text-gray-400">{r.last_seen ? formatAsOf(r.last_seen) : '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+          <SortablePagedTable rows={sessions} rowKey={(r) => r.session_id} defaultSort="est_cost_usd"
+            search={(r) => `${r.requester} ${r.coding_agent ?? ''} ${r.surface ?? ''} ${r.models ?? ''} ${r.session_id}`}
+            searchPlaceholder="Search users, harnesses, models or session ids…"
+            filter={{ value: (r) => r.coding_agent || '' }}
+            columns={[
+              { key: 'requester', label: 'User', className: 'truncate max-w-[200px]', render: (r) => (
+                <span title={`${r.requester} · session ${r.session_id}${r.agent_version ? ` · v${r.agent_version}` : ''}${r.reasoning_effort ? ` · effort ${r.reasoning_effort}` : ''}`}>{r.requester}</span>) },
+              { key: 'coding_agent', label: 'Harness', className: 'text-xs',
+                render: (r) => <>{r.coding_agent || '—'}<span className="text-gray-400"> · {r.surface || '—'}</span></> },
+              { key: 'models', label: 'Models', unsortable: true, className: 'text-xs text-gray-500 dark:text-gray-400 truncate max-w-[240px]',
+                render: (r) => <span title={r.models}>{r.models || '—'}</span> },
+              { key: 'requests', label: 'Requests', align: 'right', render: (r) => fmtInt(r.requests) },
+              { key: 'subagents', label: 'Subagents', align: 'right', render: (r) => fmtInt(r.subagents) },
+              { key: 'tokens', label: 'Tokens', align: 'right', sortValue: (r) => r.input_tokens + r.output_tokens,
+                render: (r) => fmtCompact(r.input_tokens + r.output_tokens) },
+              { key: 'est_cost_usd', label: spendCol, align: 'right', render: (r) => fmtUsd(r.est_cost_usd) },
+              { key: 'last_seen', label: 'Last Seen', className: 'text-xs text-gray-500 dark:text-gray-400',
+                render: (r) => (r.last_seen ? formatAsOf(r.last_seen) : '—') },
+            ]} />
         </CardContent>
       </Card>
     </div>
@@ -1378,12 +1266,7 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
 
 function ModelPerformanceCard() {
   const { data, isLoading } = useModelPerformance()
-  const { sort, toggle } = useSort<string>('requests', 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(15)
   const models = data?.models ?? []
-  const sorted = useMemo(() => sortRows(models, sort, (r: ModelPerformanceRow, k) =>
-    k === 'destination_model' ? r.destination_model.toLowerCase() : Number((r as any)[k] ?? -1)), [models, sort])
   return (
     <Card>
       <CardHeader>
@@ -1398,39 +1281,27 @@ function ModelPerformanceCard() {
           : data?.restricted ? <RestrictedNotice />
           : models.length === 0 ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">No model traffic in the last 7 days.</div>
           : (
-            <>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="border-b dark:border-gray-700">
-                    <tr>
-                      <SortableHeader label="Model" sortKey="destination_model" current={sort} onToggle={toggle} />
-                      <SortableHeader label="Requests" sortKey="requests" current={sort} onToggle={toggle} align="right" />
-                      <SortableHeader label="p50 / p95 latency" sortKey="p95_latency_ms" current={sort} onToggle={toggle} align="right" />
-                      <SortableHeader label="p50 / p95 TTFB" sortKey="p95_ttfb_ms" current={sort} onToggle={toggle} align="right" />
-                      <SortableHeader label="Output tok/s" sortKey="p50_output_tps" current={sort} onToggle={toggle} align="right" />
-                      <SortableHeader label="Cache read" sortKey="cache_read_share" current={sort} onToggle={toggle} align="right" />
-                      <SortableHeader label="Error %" sortKey="error_rate" current={sort} onToggle={toggle} align="right" />
-                      <SortableHeader label="429 %" sortKey="throttle_rate" current={sort} onToggle={toggle} align="right" />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {sorted.slice(page * pageSize, (page + 1) * pageSize).map((m) => (
-                      <tr key={m.destination_model} className="border-b border-gray-100 dark:border-gray-700/50">
-                        <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[260px]" title={m.destination_model}>{m.destination_model}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(m.requests)}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums text-xs">{fmtInt(m.p50_latency_ms)} / {fmtInt(m.p95_latency_ms)} ms</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums text-xs">{m.streaming_requests ? `${fmtInt(m.p50_ttfb_ms)} / ${fmtInt(m.p95_ttfb_ms)} ms` : '—'}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{m.p50_output_tps == null ? '—' : m.p50_output_tps.toFixed(0)}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{m.cache_read_share == null ? '—' : `${m.cache_read_share}%`}</td>
-                        <td className={`py-1.5 px-2 text-right tabular-nums ${(m.error_rate ?? 0) >= 5 ? 'text-red-600 dark:text-red-400' : ''}`}>{m.error_rate == null ? '—' : `${m.error_rate.toFixed(1)}%`}</td>
-                        <td className={`py-1.5 px-2 text-right tabular-nums ${(m.throttle_rate ?? 0) > 0 ? 'text-amber-600 dark:text-amber-400' : ''}`}>{m.throttle_rate == null ? '—' : `${m.throttle_rate.toFixed(1)}%`}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-              <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-            </>
+            <SortablePagedTable rows={models} rowKey={(m) => m.destination_model} defaultSort="requests" pageSize={15}
+              search={(m) => m.destination_model} searchPlaceholder="Search models…"
+              columns={[
+                { key: 'destination_model', label: 'Model', className: 'font-mono text-xs truncate max-w-[260px]',
+                  render: (m) => <span title={m.destination_model}>{m.destination_model}</span> },
+                { key: 'requests', label: 'Requests', align: 'right', render: (m) => fmtCompact(m.requests) },
+                { key: 'p95_latency_ms', label: 'p50 / p95 latency', align: 'right', className: 'text-xs',
+                  sortValue: (m) => m.p95_latency_ms ?? -1, render: (m) => `${fmtInt(m.p50_latency_ms)} / ${fmtInt(m.p95_latency_ms)} ms` },
+                { key: 'p95_ttfb_ms', label: 'p50 / p95 TTFB', align: 'right', className: 'text-xs',
+                  sortValue: (m) => m.p95_ttfb_ms ?? -1, render: (m) => (m.streaming_requests ? `${fmtInt(m.p50_ttfb_ms)} / ${fmtInt(m.p95_ttfb_ms)} ms` : '—') },
+                { key: 'p50_output_tps', label: 'Output tok/s', align: 'right', sortValue: (m) => m.p50_output_tps ?? -1,
+                  render: (m) => (m.p50_output_tps == null ? '—' : m.p50_output_tps.toFixed(0)) },
+                { key: 'cache_read_share', label: 'Cache read', align: 'right', sortValue: (m) => m.cache_read_share ?? -1,
+                  render: (m) => (m.cache_read_share == null ? '—' : `${m.cache_read_share}%`) },
+                { key: 'error_rate', label: 'Error %', align: 'right', sortValue: (m) => m.error_rate ?? -1,
+                  className: (m) => ((m.error_rate ?? 0) >= 5 ? 'text-red-600 dark:text-red-400' : ''),
+                  render: (m) => (m.error_rate == null ? '—' : `${m.error_rate.toFixed(1)}%`) },
+                { key: 'throttle_rate', label: '429 %', align: 'right', sortValue: (m) => m.throttle_rate ?? -1,
+                  className: (m) => ((m.throttle_rate ?? 0) > 0 ? 'text-amber-600 dark:text-amber-400' : ''),
+                  render: (m) => (m.throttle_rate == null ? '—' : `${m.throttle_rate.toFixed(1)}%`) },
+              ]} />
           )}
       </CardContent>
     </Card>
@@ -1442,12 +1313,7 @@ function ModelPerformanceCard() {
 function TokenEfficiencyCard() {
   const [codingAgent, setCodingAgent] = useState('')
   const { data, isLoading } = useTokenEfficiency(codingAgent)
-  const { sort, toggle } = useSort<string>('requests', 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
   const models = data?.models ?? []
-  const sorted = useMemo(() => sortRows(models, sort, (r: TokenEfficiencyRow, k) =>
-    k === 'destination_model' ? r.destination_model.toLowerCase() : Number((r as any)[k] ?? -1)), [models, sort])
   const totals = data?.totals
   const pct = (v: number | null | undefined) => (v == null ? '—' : `${v.toFixed(1)}%`)
   return (
@@ -1461,7 +1327,7 @@ function TokenEfficiencyCard() {
         <div className="pt-2">
           <select
             value={codingAgent}
-            onChange={(e) => { setCodingAgent(e.target.value); setPage(0) }}
+            onChange={(e) => setCodingAgent(e.target.value)}
             className="border dark:border-gray-600 rounded-lg px-3 py-1.5 text-xs dark:bg-gray-800 dark:text-gray-200"
           >
             <option value="">All traffic</option>
@@ -1479,47 +1345,28 @@ function TokenEfficiencyCard() {
               No model token usage in the last 30 days{codingAgent ? ` for ${codingAgent}` : ''}.
             </div>
           : (
-            <>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="border-b dark:border-gray-700">
-                    <tr>
-                      <SortableHeader label="Model" sortKey="destination_model" current={sort} onToggle={toggle} />
-                      <SortableHeader label="Requests" sortKey="requests" current={sort} onToggle={toggle} align="right" />
-                      <SortableHeader label="Tokens / request" sortKey="tokens_per_request" current={sort} onToggle={toggle} align="right" />
-                      <SortableHeader label="Reasoning % of output" sortKey="reasoning_share" current={sort} onToggle={toggle} align="right" />
-                      <SortableHeader label="Cache-read % of input" sortKey="cache_read_share" current={sort} onToggle={toggle} align="right" />
-                      <SortableHeader label="Cache-write tokens" sortKey="cache_write_tokens" current={sort} onToggle={toggle} align="right" />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {sorted.slice(page * pageSize, (page + 1) * pageSize).map((m) => (
-                      <tr key={m.destination_model} className="border-b border-gray-100 dark:border-gray-700/50">
-                        <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[260px]" title={m.destination_model}>{m.destination_model}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(m.requests)}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{m.tokens_per_request == null ? '—' : fmtInt(m.tokens_per_request)}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{pct(m.reasoning_share)}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{pct(m.cache_read_share)}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(m.cache_write_tokens)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                  {totals && (
-                    <tfoot className="border-t dark:border-gray-700 font-medium">
-                      <tr>
-                        <td className="py-1.5 px-2 text-xs text-gray-500">All models</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(totals.requests ?? 0)}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{totals.tokens_per_request == null ? '—' : fmtInt(totals.tokens_per_request)}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{pct(totals.reasoning_share)}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{pct(totals.cache_read_share)}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(totals.cache_write_tokens ?? 0)}</td>
-                      </tr>
-                    </tfoot>
-                  )}
-                </table>
-              </div>
-              <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-            </>
+            <SortablePagedTable rows={models} rowKey={(m) => m.destination_model} defaultSort="requests"
+              search={(m) => m.destination_model} searchPlaceholder="Search models…"
+              columns={[
+                { key: 'destination_model', label: 'Model', className: 'font-mono text-xs truncate max-w-[260px]',
+                  render: (m) => <span title={m.destination_model}>{m.destination_model}</span> },
+                { key: 'requests', label: 'Requests', align: 'right', render: (m) => fmtCompact(m.requests) },
+                { key: 'tokens_per_request', label: 'Tokens / request', align: 'right', sortValue: (m) => m.tokens_per_request ?? -1,
+                  render: (m) => (m.tokens_per_request == null ? '—' : fmtInt(m.tokens_per_request)) },
+                { key: 'reasoning_share', label: 'Reasoning % of output', align: 'right', sortValue: (m) => m.reasoning_share ?? -1, render: (m) => pct(m.reasoning_share) },
+                { key: 'cache_read_share', label: 'Cache-read % of input', align: 'right', sortValue: (m) => m.cache_read_share ?? -1, render: (m) => pct(m.cache_read_share) },
+                { key: 'cache_write_tokens', label: 'Cache-write tokens', align: 'right', render: (m) => fmtCompact(m.cache_write_tokens) },
+              ]}
+              footer={totals && (
+                <tr className="border-t dark:border-gray-700 font-medium">
+                  <td className="py-2 px-2 text-xs text-gray-500">All models</td>
+                  <td className="py-2 px-2 text-right tabular-nums">{fmtCompact(totals.requests ?? 0)}</td>
+                  <td className="py-2 px-2 text-right tabular-nums">{totals.tokens_per_request == null ? '—' : fmtInt(totals.tokens_per_request)}</td>
+                  <td className="py-2 px-2 text-right tabular-nums">{pct(totals.reasoning_share)}</td>
+                  <td className="py-2 px-2 text-right tabular-nums">{pct(totals.cache_read_share)}</td>
+                  <td className="py-2 px-2 text-right tabular-nums">{fmtCompact(totals.cache_write_tokens ?? 0)}</td>
+                </tr>
+              )} />
           )}
       </CardContent>
     </Card>
@@ -1530,10 +1377,7 @@ function TokenEfficiencyCard() {
 
 function RequestTagCoverageCard() {
   const { data, isLoading } = useRequestTagCoverage()
-  const { sort, toggle } = useSort<string>('coverage_pct', 'asc')
   const services = data?.services ?? []
-  const sorted = useMemo(() => sortRows(services, sort, (s: RequestTagServiceRow, k) =>
-    k === 'service_name' ? (s.service_name || '').toLowerCase() : Number((s as any)[k] ?? 0)), [services, sort])
   const t = data?.totals ?? {}
   return (
     <Card>
@@ -1560,27 +1404,19 @@ function RequestTagCoverageCard() {
                   {t.untagged_services ?? 0} of {t.services ?? 0} services have no tagged requests
                 </p>
               </div>
-              <div className="lg:col-span-2 overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead className="border-b dark:border-gray-700">
-                    <tr>
-                      <SortableHeader label="Service" sortKey="service_name" current={sort} onToggle={toggle} />
-                      <SortableHeader label="Requests" sortKey="requests" current={sort} onToggle={toggle} align="right" />
-                      <SortableHeader label="Tagged" sortKey="coverage_pct" current={sort} onToggle={toggle} align="right" />
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {sorted.slice(0, 15).map((s) => (
-                      <tr key={s.service_name} className="border-b border-gray-100 dark:border-gray-700/50">
-                        <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[280px]" title={s.service_name}>{s.service_name}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(s.requests)}</td>
-                        <td className={`py-1.5 px-2 text-right tabular-nums ${s.coverage_pct === 0 ? 'text-red-600 dark:text-red-400' : s.coverage_pct < 50 ? 'text-amber-600 dark:text-amber-400' : ''}`}>
-                          {s.coverage_pct.toFixed(1)}%
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+              <div className="lg:col-span-2">
+                <SortablePagedTable rows={services} rowKey={(s) => s.service_name} defaultSort="coverage_pct" defaultDir="asc"
+                  search={(s) => s.service_name} searchPlaceholder="Search services…"
+                  filter={{ value: (s) => (s.coverage_pct === 0 ? 'none' : s.coverage_pct < 50 ? 'low' : 'ok'),
+                            labels: { none: 'Untagged', low: 'Under 50%', ok: '50% or more' } }}
+                  columns={[
+                    { key: 'service_name', label: 'Service', className: 'font-mono text-xs truncate max-w-[280px]',
+                      sortValue: (s) => s.service_name || '', render: (s) => <span title={s.service_name}>{s.service_name}</span> },
+                    { key: 'requests', label: 'Requests', align: 'right', render: (s) => fmtCompact(s.requests) },
+                    { key: 'coverage_pct', label: 'Tagged', align: 'right',
+                      className: (s) => (s.coverage_pct === 0 ? 'text-red-600 dark:text-red-400' : s.coverage_pct < 50 ? 'text-amber-600 dark:text-amber-400' : ''),
+                      render: (s) => `${s.coverage_pct.toFixed(1)}%` },
+                  ]} />
                 {(data?.tag_keys?.length ?? 0) > 0 && (
                   <div className="mt-4">
                     <div className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-1.5">Top tag keys</div>
@@ -1612,18 +1448,7 @@ function RequestTagCoverageCard() {
 /* Throttling / reliability — HTTP 429 + 5xx per endpoint from system.ai_gateway.usage. */
 function ThrottlingCard() {
   const { data, isLoading } = useThrottling()
-  const sort = useSort('throttled_count', 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
   const endpoints = data?.endpoints || []
-  const sorted = useMemo(() => sortRows(endpoints, sort.sort, (e: any, k) => {
-    if (k === 'endpoint_name') return (e.endpoint_name || '').toLowerCase()
-    // per-endpoint throttle_rate is always a number here (every row has ≥1
-    // request); pass null through so sortRows' null convention applies if that
-    // ever changes, rather than a sentinel that would misorder.
-    if (k === 'throttle_rate') return e.throttle_rate == null ? null : Number(e.throttle_rate)
-    return Number(e[k] || 0)
-  }), [endpoints, sort.sort])
   if (isLoading || endpoints.length === 0) return null
   const t = data!.totals
   // NOTE: no blended fleet-wide throttle-rate badge — the underlying table is
@@ -1633,9 +1458,6 @@ function ThrottlingCard() {
   // COUNT of affected endpoints instead, and keep the accurate PER-endpoint rate
   // in the table.
   const affected = t.endpoints ?? endpoints.length
-  const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize))
-  const safePage = Math.min(page, totalPages - 1)
-  const paged = sorted.slice(safePage * pageSize, (safePage + 1) * pageSize)
   const pct = (v: number | null) => (v == null ? '—' : `${(v * 100).toFixed(1)}%`)
   return (
     <Card>
@@ -1653,31 +1475,19 @@ function ThrottlingCard() {
         </p>
       </CardHeader>
       <CardContent>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-left text-gray-500 dark:text-gray-400 border-b border-gray-100 dark:border-gray-700">
-                <SortableHeader label="Endpoint" sortKey="endpoint_name" current={sort.sort} onToggle={sort.toggle} />
-                <SortableHeader label="Requests" sortKey="total_requests" current={sort.sort} onToggle={sort.toggle} align="right" />
-                <SortableHeader label="429" sortKey="throttled_count" current={sort.sort} onToggle={sort.toggle} align="right" />
-                <SortableHeader label="5xx" sortKey="server_error_count" current={sort.sort} onToggle={sort.toggle} align="right" />
-                <SortableHeader label="Throttle Rate" sortKey="throttle_rate" current={sort.sort} onToggle={sort.toggle} align="right" />
-              </tr>
-            </thead>
-            <tbody>
-              {paged.map((e: any, i: number) => (
-                <tr key={`${e.endpoint_name}-${i}`} className="border-b border-gray-50 dark:border-gray-800 last:border-0">
-                  <td className="py-1.5 font-mono text-xs truncate max-w-[260px]" title={e.endpoint_name}>{e.endpoint_name}</td>
-                  <td className="py-1.5 text-right tabular-nums">{e.total_requests.toLocaleString()}</td>
-                  <td className="py-1.5 text-right tabular-nums text-red-600 dark:text-red-400">{e.throttled_count.toLocaleString()}</td>
-                  <td className="py-1.5 text-right tabular-nums text-amber-600 dark:text-amber-400">{e.server_error_count.toLocaleString()}</td>
-                  <td className="py-1.5 text-right tabular-nums font-medium">{pct(e.throttle_rate)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <TablePagination page={safePage} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+        <SortablePagedTable rows={endpoints as any[]} rowKey={(e, i) => `${e.endpoint_name}-${i}`} defaultSort="throttled_count"
+          search={(e) => e.endpoint_name || ''} searchPlaceholder="Search endpoints…"
+          columns={[
+            { key: 'endpoint_name', label: 'Endpoint', className: 'font-mono text-xs truncate max-w-[260px]',
+              sortValue: (e) => e.endpoint_name || '', render: (e) => <span title={e.endpoint_name}>{e.endpoint_name}</span> },
+            { key: 'total_requests', label: 'Requests', align: 'right', sortValue: (e) => Number(e.total_requests || 0), render: (e) => e.total_requests.toLocaleString() },
+            { key: 'throttled_count', label: '429', align: 'right', className: 'text-red-600 dark:text-red-400',
+              sortValue: (e) => Number(e.throttled_count || 0), render: (e) => e.throttled_count.toLocaleString() },
+            { key: 'server_error_count', label: '5xx', align: 'right', className: 'text-amber-600 dark:text-amber-400',
+              sortValue: (e) => Number(e.server_error_count || 0), render: (e) => e.server_error_count.toLocaleString() },
+            { key: 'throttle_rate', label: 'Throttle Rate', align: 'right', className: 'font-medium',
+              sortValue: (e) => (e.throttle_rate == null ? null : Number(e.throttle_rate)), render: (e) => pct(e.throttle_rate) },
+          ]} />
       </CardContent>
     </Card>
   )
@@ -1686,20 +1496,9 @@ function ThrottlingCard() {
 /* Fallback routing — smart-routing backup-model fallbacks from routing_information.attempts[]. */
 function FallbackRoutingCard() {
   const { data, isLoading } = useFallbackRouting()
-  const sort = useSort('fallback_requests', 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
   const endpoints = data?.endpoints || []
-  const sorted = useMemo(() => sortRows(endpoints, sort.sort, (e: any, k) => {
-    if (k === 'endpoint_name' || k === 'fallback_destinations') return (e[k] || '').toLowerCase()
-    if (k === 'recovery_rate') return e.recovery_rate == null ? null : Number(e.recovery_rate)
-    return Number(e[k] || 0)
-  }), [endpoints, sort.sort])
   if (isLoading || endpoints.length === 0) return null
   const affected = data!.totals.endpoints ?? endpoints.length
-  const totalPages = Math.max(1, Math.ceil(sorted.length / pageSize))
-  const safePage = Math.min(page, totalPages - 1)
-  const paged = sorted.slice(safePage * pageSize, (safePage + 1) * pageSize)
   const pct = (v: number | null) => (v == null ? '—' : `${(v * 100).toFixed(1)}%`)
   return (
     <Card>
@@ -1717,31 +1516,19 @@ function FallbackRoutingCard() {
         </p>
       </CardHeader>
       <CardContent>
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead>
-              <tr className="text-left text-gray-500 dark:text-gray-400 border-b border-gray-100 dark:border-gray-700">
-                <SortableHeader label="Endpoint" sortKey="endpoint_name" current={sort.sort} onToggle={sort.toggle} />
-                <SortableHeader label="Fallbacks" sortKey="fallback_requests" current={sort.sort} onToggle={sort.toggle} align="right" />
-                <SortableHeader label="Recovered" sortKey="fallback_recovered" current={sort.sort} onToggle={sort.toggle} align="right" />
-                <SortableHeader label="Recovery Rate" sortKey="recovery_rate" current={sort.sort} onToggle={sort.toggle} align="right" />
-                <SortableHeader label="Backup Model(s)" sortKey="fallback_destinations" current={sort.sort} onToggle={sort.toggle} />
-              </tr>
-            </thead>
-            <tbody>
-              {paged.map((e: any, i: number) => (
-                <tr key={`${e.endpoint_name}-${i}`} className="border-b border-gray-50 dark:border-gray-800 last:border-0">
-                  <td className="py-1.5 font-mono text-xs truncate max-w-[220px]" title={e.endpoint_name}>{e.endpoint_name}</td>
-                  <td className="py-1.5 text-right tabular-nums">{e.fallback_requests.toLocaleString()}</td>
-                  <td className="py-1.5 text-right tabular-nums text-green-600 dark:text-green-400">{e.fallback_recovered.toLocaleString()}</td>
-                  <td className="py-1.5 text-right tabular-nums font-medium">{pct(e.recovery_rate)}</td>
-                  <td className="py-1.5 text-gray-600 dark:text-gray-400 text-xs truncate max-w-[240px]" title={e.fallback_destinations}>{e.fallback_destinations || '—'}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-        <TablePagination page={safePage} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+        <SortablePagedTable rows={endpoints as any[]} rowKey={(e, i) => `${e.endpoint_name}-${i}`} defaultSort="fallback_requests"
+          search={(e) => `${e.endpoint_name || ''} ${e.fallback_destinations || ''}`} searchPlaceholder="Search endpoints or backup models…"
+          columns={[
+            { key: 'endpoint_name', label: 'Endpoint', className: 'font-mono text-xs truncate max-w-[220px]',
+              sortValue: (e) => e.endpoint_name || '', render: (e) => <span title={e.endpoint_name}>{e.endpoint_name}</span> },
+            { key: 'fallback_requests', label: 'Fallbacks', align: 'right', sortValue: (e) => Number(e.fallback_requests || 0), render: (e) => e.fallback_requests.toLocaleString() },
+            { key: 'fallback_recovered', label: 'Recovered', align: 'right', className: 'text-green-600 dark:text-green-400',
+              sortValue: (e) => Number(e.fallback_recovered || 0), render: (e) => e.fallback_recovered.toLocaleString() },
+            { key: 'recovery_rate', label: 'Recovery Rate', align: 'right', className: 'font-medium',
+              sortValue: (e) => (e.recovery_rate == null ? null : Number(e.recovery_rate)), render: (e) => pct(e.recovery_rate) },
+            { key: 'fallback_destinations', label: 'Backup Model(s)', className: 'text-gray-600 dark:text-gray-400 text-xs truncate max-w-[240px]',
+              sortValue: (e) => e.fallback_destinations || '', render: (e) => <span title={e.fallback_destinations}>{e.fallback_destinations || '—'}</span> },
+          ]} />
       </CardContent>
     </Card>
   )

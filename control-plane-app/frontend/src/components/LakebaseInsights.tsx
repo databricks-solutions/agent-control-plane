@@ -1,9 +1,9 @@
-import { useMemo, useState } from 'react'
+import { useMemo } from 'react'
 import { CartesianGrid, Legend, Line, LineChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts'
 import { Info, Loader2 } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { LazyChart } from '@/components/charts/LazyChart'
-import { TablePagination } from '@/components/TablePagination'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { workspaceOption, type WorkspaceDirMeta } from '@/components/WorkspaceSelect'
 import {
   useLakebaseCoverage, useLakebaseSessions, useLakebaseErrors, useLakebaseTopQueries, type VsRange,
@@ -118,8 +118,6 @@ export function LakebaseSessionsCard({ days, grain, wsIds, wsDir }: { days: VsRa
     sessions: a.sessions + d.sessions, failed: a.failed + d.fatal + d.killed + d.abandoned,
     bp: a.bp + d.backpressure_seconds, cpu: a.cpu + d.cpu_seconds,
   }), { commits: 0, rollbacks: 0, deadlocks: 0, sessions: 0, failed: 0, bp: 0, cpu: 0 })
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
   const projects = data?.projects ?? []
 
   return (
@@ -161,34 +159,25 @@ export function LakebaseSessionsCard({ days, grain, wsIds, wsDir }: { days: VsRa
               </LazyChart>
             )}
             {projects.length > 0 && (
-              <div className="overflow-x-auto">
+              <div>
                 <div className="mb-2 text-sm font-medium text-gray-700 dark:text-gray-200">Projects needing attention</div>
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                      <th className="pb-2 pr-3 font-medium">Project</th>
-                      <th className="pb-2 pr-3 font-medium text-right">Backpressure</th>
-                      <th className="pb-2 pr-3 font-medium text-right">Failed sessions</th>
-                      <th className="pb-2 pr-3 font-medium text-right">Deadlocks</th>
-                      <th className="pb-2 font-medium text-right">Rollback rate</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                    {projects.slice(page * pageSize, (page + 1) * pageSize).map((p) => (
-                      <tr key={`${p.workspace_id}-${p.project_id}`}>
-                        <td className="py-2 pr-3">
-                          <div className="text-xs font-medium text-gray-900 dark:text-gray-100" title={p.project_id}>{projectLabel(p.project_name, p.project_id)}</div>
-                          <div className="text-[11px] text-gray-400 truncate max-w-[240px]">{workspaceOption(p.workspace_id, wsDir).label}</div>
-                        </td>
-                        <td className="py-2 pr-3 text-right tabular-nums text-gray-700 dark:text-gray-300">{p.backpressure_seconds > 0 ? fmtMs(p.backpressure_seconds * 1000) : '—'}</td>
-                        <td className="py-2 pr-3 text-right tabular-nums text-gray-700 dark:text-gray-300">{p.failed_sessions ? fmtNum(p.failed_sessions) : '—'}</td>
-                        <td className="py-2 pr-3 text-right tabular-nums text-gray-700 dark:text-gray-300">{p.deadlocks ? fmtNum(p.deadlocks) : '—'}</td>
-                        <td className="py-2 text-right tabular-nums text-gray-500">{pct(p.rollbacks, p.commits + p.rollbacks)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-                <TablePagination page={page} totalItems={projects.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+                <SortablePagedTable rows={projects} defaultSort="backpressure_seconds"
+                  rowKey={(p) => `${p.workspace_id}-${p.project_id}`}
+                  search={(p) => `${p.project_name} ${p.project_id} ${workspaceOption(p.workspace_id, wsDir).label}`}
+                  searchPlaceholder="Search projects or workspaces…"
+                  columns={[
+                    { key: 'project_name', label: 'Project', sortValue: (p) => projectLabel(p.project_name, p.project_id), render: (p) => (
+                      <>
+                        <div className="text-xs font-medium text-gray-900 dark:text-gray-100" title={p.project_id}>{projectLabel(p.project_name, p.project_id)}</div>
+                        <div className="text-[11px] text-gray-400 truncate max-w-[240px]">{workspaceOption(p.workspace_id, wsDir).label}</div>
+                      </>) },
+                    { key: 'backpressure_seconds', label: 'Backpressure', align: 'right', render: (p) => (p.backpressure_seconds > 0 ? fmtMs(p.backpressure_seconds * 1000) : '—') },
+                    { key: 'failed_sessions', label: 'Failed sessions', align: 'right', render: (p) => (p.failed_sessions ? fmtNum(p.failed_sessions) : '—') },
+                    { key: 'deadlocks', label: 'Deadlocks', align: 'right', render: (p) => (p.deadlocks ? fmtNum(p.deadlocks) : '—') },
+                    { key: 'rollback_rate', label: 'Rollback rate', align: 'right', className: 'text-gray-500',
+                      sortValue: (p) => (p.commits + p.rollbacks > 0 ? p.rollbacks / (p.commits + p.rollbacks) : null),
+                      render: (p) => pct(p.rollbacks, p.commits + p.rollbacks) },
+                  ]} />
               </div>
             )}
           </>
@@ -214,60 +203,41 @@ export function LakebaseErrorsCard({ wsIds, wsDir }: { wsIds: string[]; wsDir?: 
           <p className="py-8 text-center text-sm text-gray-400">No ERROR / FATAL log lines in the last 7 days</p>
         ) : (
           <div className="grid grid-cols-1 xl:grid-cols-5 gap-6">
-            <div className="xl:col-span-3 overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                    <th className="pb-2 pr-3 font-medium">Class</th>
-                    <th className="pb-2 pr-3 font-medium text-right">Errors</th>
-                    <th className="pb-2 font-medium text-right">Projects</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                  {classes.slice(0, 12).map((c) => (
-                    <tr key={`${c.sqlstate_class}-${c.severity}`} className="align-top">
-                      <td className="py-2 pr-3">
-                        <div className="flex items-center gap-2 text-xs">
-                          <span className="font-mono font-semibold text-gray-900 dark:text-gray-100">{c.sqlstate_class || '—'}</span>
-                          <span className="text-gray-700 dark:text-gray-200">{c.label}</span>
-                          {c.severity !== 'ERROR' && (
-                            <span className="rounded bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700 dark:bg-red-900/30 dark:text-red-300">{c.severity}</span>
-                          )}
-                        </div>
-                        <div className="mt-0.5 text-[11px] text-gray-400 line-clamp-2 max-w-[520px]" title={c.sample_message}>{c.sample_message}</div>
-                      </td>
-                      <td className="py-2 pr-3 text-right tabular-nums text-gray-700 dark:text-gray-300">
-                        {fmtNum(c.errors)} <span className="text-[11px] text-gray-400">({pct(c.errors, total)})</span>
-                      </td>
-                      <td className="py-2 text-right tabular-nums text-gray-500">{c.projects.toLocaleString()}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+            <div className="xl:col-span-3">
+              <SortablePagedTable rows={classes} defaultSort="errors" rowKey={(c) => `${c.sqlstate_class}-${c.severity}`}
+                search={(c) => `${c.sqlstate_class} ${c.label} ${c.sample_message}`} searchPlaceholder="Search classes or messages…"
+                filter={{ value: (c) => c.severity }}
+                columns={[
+                  { key: 'sqlstate_class', label: 'Class', sortValue: (c) => `${c.sqlstate_class} ${c.label}`, render: (c) => (
+                    <>
+                      <div className="flex items-center gap-2 text-xs">
+                        <span className="font-mono font-semibold text-gray-900 dark:text-gray-100">{c.sqlstate_class || '—'}</span>
+                        <span className="text-gray-700 dark:text-gray-200">{c.label}</span>
+                        {c.severity !== 'ERROR' && (
+                          <span className="rounded bg-red-50 px-1.5 py-0.5 text-[10px] font-semibold text-red-700 dark:bg-red-900/30 dark:text-red-300">{c.severity}</span>
+                        )}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-gray-400 line-clamp-2 max-w-[520px]" title={c.sample_message}>{c.sample_message}</div>
+                    </>) },
+                  { key: 'errors', label: 'Errors', align: 'right', render: (c) => (
+                    <>{fmtNum(c.errors)} <span className="text-[11px] text-gray-400">({pct(c.errors, total)})</span></>) },
+                  { key: 'projects', label: 'Projects', align: 'right', className: 'text-gray-500', render: (c) => c.projects.toLocaleString() },
+                ]} />
             </div>
-            <div className="xl:col-span-2 overflow-x-auto">
+            <div className="xl:col-span-2">
               <div className="mb-2 text-sm font-medium text-gray-700 dark:text-gray-200">Noisiest projects</div>
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                    <th className="pb-2 pr-3 font-medium">Project</th>
-                    <th className="pb-2 pr-3 font-medium text-right">Errors</th>
-                    <th className="pb-2 font-medium text-right">Fatal</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                  {(data?.projects ?? []).slice(0, 10).map((p) => (
-                    <tr key={`${p.workspace_id}-${p.project_id}`}>
-                      <td className="py-2 pr-3">
-                        <div className="text-xs font-medium text-gray-900 dark:text-gray-100" title={p.project_id}>{projectLabel(p.project_name, p.project_id)}</div>
-                        <div className="text-[11px] text-gray-400 truncate max-w-[220px]">{p.top_class} · {workspaceOption(p.workspace_id, wsDir).label}</div>
-                      </td>
-                      <td className="py-2 pr-3 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtNum(p.errors)}</td>
-                      <td className="py-2 text-right tabular-nums text-gray-500">{p.fatal ? fmtNum(p.fatal) : '—'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
+              <SortablePagedTable rows={data?.projects ?? []} defaultSort="errors" rowKey={(p) => `${p.workspace_id}-${p.project_id}`}
+                search={(p) => `${p.project_name} ${p.project_id} ${p.top_class} ${workspaceOption(p.workspace_id, wsDir).label}`}
+                searchPlaceholder="Search projects…"
+                columns={[
+                  { key: 'project_name', label: 'Project', sortValue: (p) => projectLabel(p.project_name, p.project_id), render: (p) => (
+                    <>
+                      <div className="text-xs font-medium text-gray-900 dark:text-gray-100" title={p.project_id}>{projectLabel(p.project_name, p.project_id)}</div>
+                      <div className="text-[11px] text-gray-400 truncate max-w-[220px]">{p.top_class} · {workspaceOption(p.workspace_id, wsDir).label}</div>
+                    </>) },
+                  { key: 'errors', label: 'Errors', align: 'right', render: (p) => fmtNum(p.errors) },
+                  { key: 'fatal', label: 'Fatal', align: 'right', className: 'text-gray-500', render: (p) => (p.fatal ? fmtNum(p.fatal) : '—') },
+                ]} />
             </div>
           </div>
         )}
@@ -280,8 +250,6 @@ export function LakebaseErrorsCard({ wsIds, wsDir }: { wsIds: string[]; wsDir?: 
 
 export function LakebaseTopQueriesCard({ wsIds, wsDir }: { wsIds: string[]; wsDir?: Record<string, WorkspaceDirMeta> }) {
   const { data, isLoading } = useLakebaseTopQueries(wsIds)
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
   const rows = data ?? []
   return (
     <Card>
@@ -292,34 +260,21 @@ export function LakebaseTopQueriesCard({ wsIds, wsDir }: { wsIds: string[]; wsDi
         {isLoading ? <Loading what="queries" /> : rows.length === 0 ? (
           <p className="py-8 text-center text-sm text-gray-400">No pg_stat_statements samples in the last 7 days</p>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead>
-                <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                  <th className="pb-2 pr-3 font-medium">Query</th>
-                  <th className="pb-2 pr-3 font-medium text-right">Total time</th>
-                  <th className="pb-2 pr-3 font-medium text-right">Calls</th>
-                  <th className="pb-2 font-medium text-right">Mean</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                {rows.slice(page * pageSize, (page + 1) * pageSize).map((q) => (
-                  <tr key={`${q.workspace_id}-${q.project_id}-${q.queryid}`} className="align-top">
-                    <td className="py-2 pr-3">
-                      <code className="block max-w-[640px] truncate text-xs text-gray-900 dark:text-gray-100" title={q.query}>{q.query.replace(/\s+/g, ' ')}</code>
-                      <div className="text-[11px] text-gray-400 truncate max-w-[640px]">
-                        {projectLabel(q.project_name, q.project_id)}{q.branch_name ? ` · ${q.branch_name}` : ''} · {workspaceOption(q.workspace_id, wsDir).label}
-                      </div>
-                    </td>
-                    <td className="py-2 pr-3 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtMs(q.total_exec_ms)}</td>
-                    <td className="py-2 pr-3 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtNum(q.calls)}</td>
-                    <td className="py-2 text-right tabular-nums text-gray-500">{q.mean_ms != null ? fmtMs(q.mean_ms) : '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            <TablePagination page={page} totalItems={rows.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-          </div>
+          <SortablePagedTable rows={rows} defaultSort="total_exec_ms" rowKey={(q) => `${q.workspace_id}-${q.project_id}-${q.queryid}`}
+            search={(q) => `${q.query} ${q.project_name} ${q.project_id} ${q.branch_name ?? ''} ${workspaceOption(q.workspace_id, wsDir).label}`}
+            searchPlaceholder="Search queries or projects…"
+            columns={[
+              { key: 'query', label: 'Query', render: (q) => (
+                <>
+                  <code className="block max-w-[640px] truncate text-xs text-gray-900 dark:text-gray-100" title={q.query}>{q.query.replace(/\s+/g, ' ')}</code>
+                  <div className="text-[11px] text-gray-400 truncate max-w-[640px]">
+                    {projectLabel(q.project_name, q.project_id)}{q.branch_name ? ` · ${q.branch_name}` : ''} · {workspaceOption(q.workspace_id, wsDir).label}
+                  </div>
+                </>) },
+              { key: 'total_exec_ms', label: 'Total time', align: 'right', render: (q) => fmtMs(q.total_exec_ms) },
+              { key: 'calls', label: 'Calls', align: 'right', render: (q) => fmtNum(q.calls) },
+              { key: 'mean_ms', label: 'Mean', align: 'right', className: 'text-gray-500', render: (q) => (q.mean_ms != null ? fmtMs(q.mean_ms) : '—') },
+            ]} />
         )}
       </CardContent>
     </Card>
