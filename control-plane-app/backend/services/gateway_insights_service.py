@@ -258,7 +258,7 @@ def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None,
     harness × model per day (`mix`), and the top sessions by estimated spend, within [start_date, end_date] (the
     cache holds the last 30 days)."""
     if allowed_workspace_ids is not None:
-        return {"restricted": True, "totals": {}, "trend": [], "by_harness": [], "top_sessions": [], "mix": []}
+        return {"restricted": True, "totals": {}, "trend": [], "by_harness": [], "top_sessions": [], "mix": [], "reasoning_effort": []}
     from backend.utils.time_window import resolve_window
     w = resolve_window(start_date, end_date, 30, max_days=30)
     # first_seen / last_seen are ISO text: compare their date prefix (empty never fails)
@@ -305,6 +305,12 @@ def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None,
                           FROM uag_coding_model_daily
                           WHERE usage_date BETWEEN %(lo)s AND %(hi)s
                           GROUP BY 1, 2, 3 ORDER BY 1""", win, "coding agents by model")]
+    effort = _q("""SELECT key, SUM(request_count) AS n FROM uag_usage_dims_daily
+                   WHERE usage_date BETWEEN %(lo)s AND %(hi)s AND dimension = 'reasoning_effort'
+                   GROUP BY key ORDER BY n DESC""", win, "coding reasoning effort")
+    effort_total = sum(_int(r.get("n")) for r in effort)
+    reasoning_effort = [{"key": r["key"], "request_count": _int(r.get("n")),
+                         "share": _pct(_int(r.get("n")), effort_total)} for r in effort]
     by_harness = sorted(harness.values(), key=lambda h: -h["requests"])
     for h in by_harness:
         h["est_cost_usd"] = round(h["est_cost_usd"], 2)
@@ -325,6 +331,7 @@ def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None,
         "by_harness": by_harness,
         "top_sessions": [{**r, "est_cost_usd": round(_num(r.get("est_cost_usd")), 4)} for r in top],
         "mix": mix,
+        "reasoning_effort": reasoning_effort,
         "spend_source": get_spend_source(),
     }
 
@@ -1467,7 +1474,7 @@ def _daily_where(start_date: Optional[str], end_date: Optional[str],
     """(window, WHERE clause on usage_date / workspace_id, params) or (window, None, None)
     when a scoped caller has no workspaces."""
     from backend.utils.time_window import resolve_window
-    win = resolve_window(start_date, end_date, days, "day")
+    win = resolve_window(start_date, end_date, days, "day", max_days=USAGE_FIELDS_DAYS)
     if allowed_workspace_ids is not None and not allowed_workspace_ids:
         return win, None, None
     p: Dict[str, Any] = {"lo": win.start, "hi": win.end}
@@ -1476,6 +1483,18 @@ def _daily_where(start_date: Optional[str], end_date: Optional[str],
         w += " AND workspace_id = ANY(%(ws)s)"
         p["ws"] = list(allowed_workspace_ids)
     return win, w, p
+
+
+def _principal_names(ids) -> Dict[str, str]:
+    """Service principal application id → display name (workflow 11 lists the workspace's
+    SPs); ids that aren't SPs, or a missing table, map to nothing."""
+    ids = sorted({i for i in ids if i and "@" not in i})
+    if not ids:
+        return {}
+    return {r["application_id"]: r["display_name"] for r in _q(
+        """SELECT application_id, display_name FROM uag_service_principal_names
+           WHERE application_id = ANY(%(ids)s) AND COALESCE(display_name, '') != ''""",
+        {"ids": ids}, "service principal names")}
 
 
 def get_budget_denials(start_date: Optional[str] = None, end_date: Optional[str] = None,
@@ -1517,6 +1536,9 @@ def get_budget_denials(start_date: Optional[str] = None, end_date: Optional[str]
                                 FROM uag_budget_denied_daily WHERE {w}
                                 GROUP BY {col} ORDER BY n DESC LIMIT {_TOP}""", p, f"budget denials by {col}")]
     out["by_requester"] = _top("requester", ", COUNT(DISTINCT service_name) AS services")
+    names = _principal_names(r["requester"] for r in out["by_requester"])
+    for r in out["by_requester"]:
+        r["requester_name"] = names.get(r["requester"])
     out["by_service"] = _top("service_name")
     out["by_source"] = _top("source")
     return out
@@ -1556,6 +1578,12 @@ def get_identity_delegation(start_date: Optional[str] = None, end_date: Optional
                         FROM uag_identity_delegation_daily WHERE {w}
                         GROUP BY run_by, run_as, source, service_type ORDER BY n DESC LIMIT 100""",
                     p, "delegation pairs")]
+    names = _principal_names([r["run_by"] for r in out["by_run_by"]]
+                             + [x for r in out["pairs"] for x in (r["run_by"], r["run_as"])])
+    for r in out["by_run_by"] + out["pairs"]:
+        r["run_by_name"] = r.get("run_by_name") or names.get(r["run_by"])
+        if "run_as" in r:
+            r["run_as_name"] = names.get(r["run_as"])
     return out
 
 
@@ -1565,7 +1593,8 @@ def get_ai_functions(start_date: Optional[str] = None, end_date: Optional[str] =
     """AI Functions (ai_classify, ai_extract, ai_parse_document, ai_query, ...) over the
     range: calls, failures, latency and pages parsed per function and per calling
     context, billed spend (system.billing.usage, AI_FUNCTIONS), the daily series and
-    the top callers. Latency p95 per function is the worst daily p95 in the range."""
+    the top callers. Latency p95 per function is the median of its daily p95s (per
+    calling context), so one slow backlog day doesn't dominate it."""
     win, w, p = _daily_where(start_date, end_date, allowed_workspace_ids, days)
     out: Dict[str, Any] = {"window": win.as_dict(), "scoped": allowed_workspace_ids is not None,
                            "retention_days": USAGE_FIELDS_DAYS,
@@ -1575,7 +1604,8 @@ def get_ai_functions(start_date: Optional[str] = None, end_date: Optional[str] =
     if w is None:
         return out
     fn = _q(f"""SELECT function_name, SUM(requests) AS n, SUM(errors) AS e, SUM(latency_ms_sum) AS lat,
-                       SUM(latency_count) AS lc, MAX(p95_latency_ms) AS p95, SUM(pages_ok) AS pok,
+                       SUM(latency_count) AS lc,
+                       PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY p95_latency_ms) AS p95, SUM(pages_ok) AS pok,
                        SUM(pages_failed) AS pf, SUM(input_tokens) + SUM(output_tokens) AS tokens
                 FROM uag_ai_function_daily WHERE {w} GROUP BY function_name ORDER BY n DESC""", p,
             "ai functions")
@@ -1632,6 +1662,9 @@ def get_ai_functions(start_date: Optional[str] = None, end_date: Optional[str] =
                                SUM(errors) AS e, SUM(pages_ok) AS pok, MAX(last_seen) AS last_seen
                         FROM uag_ai_function_callers_daily WHERE {w}
                         GROUP BY 1, 2, 3, 4 ORDER BY n DESC LIMIT 100""", p, "ai function callers")]
+    names = _principal_names(c["requester"] for c in out["callers"])
+    for c in out["callers"]:
+        c["requester_name"] = names.get(c["requester"])
     return out
 
 

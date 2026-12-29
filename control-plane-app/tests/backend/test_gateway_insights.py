@@ -591,7 +591,8 @@ class TestUsageFields:
         assert out["totals"] == {"denied": 10, "allowed": 90, "no_match": 900, "denied_share_of_matched": 10.0,
                                  "requesters": 2}
         assert out["daily"] == [{"usage_date": "2026-12-20", "allowed": 90, "denied": 10}]
-        assert out["by_requester"][0] == {"requester": "a@x", "requests": 8, "last_denied": "t", "services": 1}
+        assert out["by_requester"][0] == {"requester": "a@x", "requests": 8, "last_denied": "t", "services": 1,
+                                          "requester_name": None}
 
     def test_usage_fields_are_workspace_scoped(self):
         from backend.services import gateway_insights_service as g
@@ -636,3 +637,16 @@ def test_coding_sessions_model_mix():
                            "model_creator": "OpenAI", "sessions": 3, "requests": 40, "tokens": 900,
                            "est_cost_usd": 1.2346}]
     assert g.get_coding_sessions(allowed_workspace_ids=["ws1"])["mix"] == []
+
+
+def test_usage_fields_clamp_to_retention_and_coding_reasoning_effort():
+    from backend.services import gateway_insights_service as g
+    rec = _Recorder()
+    with patch(f"{SVC}.execute_query", rec):
+        out = g.get_budget_denials("2026-01-01", None, allowed_workspace_ids=None)
+    assert out["window"]["days"] <= g.USAGE_FIELDS_DAYS
+    rec = _Recorder({"dimension = 'reasoning_effort'": [{"key": "high", "n": 30}, {"key": "low", "n": 10}]})
+    with patch(f"{SVC}.execute_query", rec):
+        out = g.get_coding_sessions(allowed_workspace_ids=None)
+    assert out["reasoning_effort"] == [{"key": "high", "request_count": 30, "share": 75.0},
+                                       {"key": "low", "request_count": 10, "share": 25.0}]

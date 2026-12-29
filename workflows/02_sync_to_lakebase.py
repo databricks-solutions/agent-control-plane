@@ -2823,6 +2823,9 @@ _PARITY = [
         PRIMARY KEY (usage_date, workspace_id, coding_agent, model))""",
      ["usage_date", "workspace_id", "coding_agent", "model", "model_creator", "sessions", "users", "requests",
       "input_tokens", "output_tokens", "est_cost_usd", "discovered_at"]),
+    ("uag_service_principal_names", f"""CREATE TABLE IF NOT EXISTS uag_service_principal_names (
+        application_id TEXT PRIMARY KEY, display_name TEXT, {_TS})""",
+     ["application_id", "display_name", "discovered_at"]),
     ("uag_budget_denied_daily", f"""CREATE TABLE IF NOT EXISTS uag_budget_denied_daily (
         usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', requester TEXT NOT NULL DEFAULT '',
         service_name TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', requests BIGINT DEFAULT 0,

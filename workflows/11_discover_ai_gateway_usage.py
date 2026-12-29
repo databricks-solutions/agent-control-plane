@@ -1310,7 +1310,9 @@ _queue_snapshot("n_dims", f"""
                COALESCE(CAST(workspace_id AS STRING), '') AS workspace_id,
                COALESCE(service_name, '')                 AS service_name,
                service_type, status_code, mcp_metadata.json_rpc_method AS mcp_method,
-               routing_information, {_BUDGET_DECISION} AS budget_decision
+               routing_information, {_BUDGET_DECISION} AS budget_decision,
+               CASE WHEN session_metadata.client_session_id IS NOT NULL
+                    THEN COALESCE(NULLIF(session_metadata.reasoning_effort, ''), 'not set') END AS reasoning_effort
         FROM {_U}
     )
     SELECT usage_date, workspace_id, service_name, 'status_code' AS dimension,
@@ -1330,9 +1332,13 @@ _queue_snapshot("n_dims", f"""
     -- budget policy result: ALLOWED / DENIED (matched a budget) or NO_MATCH; model calls only
     SELECT usage_date, workspace_id, service_name, 'budget_decision', budget_decision, COUNT(*)
     FROM u WHERE budget_decision IS NOT NULL GROUP BY 1, 2, 3, 5
+    UNION ALL
+    -- coding-agent requests by the reasoning effort the client asked for
+    SELECT usage_date, workspace_id, service_name, 'reasoning_effort', reasoning_effort, COUNT(*)
+    FROM u WHERE reasoning_effort IS NOT NULL GROUP BY 1, 2, 3, 5
 """, T("uag_usage_dims_daily"),
     "usage_date STRING, workspace_id STRING, service_name STRING, dimension STRING, key STRING, request_count BIGINT",
-    "Usage dims daily (status / MCP method / routing / budget)")
+    "Usage dims daily (status / MCP method / routing / budget / reasoning effort)")
 
 _queue_snapshot("n_mcp_daily", f"""
     SELECT CAST(CAST(event_time AS DATE) AS STRING)              AS usage_date,
@@ -1851,19 +1857,22 @@ _queue_snapshot("n_spend_source", f"""
 # 24–28. Usage fields added in December 2026: budget denials, who ran a request for whom
 #     (identity_metadata), AI Functions, and requesters by calling source.
 
-# Service principal names: run_by is often an SP's application id. Listed from this
-# workspace (account SPs assigned to it included); a failure leaves ids unresolved.
-SP_NAMES_LOCAL = f"{CATALOG}.{SCHEMA}._uag_sp_names"
+# Service principal names: run_by / requester is often an SP's application id. Listed
+# from this workspace (account SPs assigned to it included) and kept as a table (synced
+# to Lakebase) so the app shows names; a failure keeps the previous list.
+SP_NAMES_LOCAL = f"{CATALOG}.{SCHEMA}.uag_service_principal_names"
 try:
     _sps = [(sp.application_id, sp.display_name or "")
             for sp in WorkspaceClient().service_principals.list(attributes="applicationId,displayName")
             if sp.application_id]
-    (spark.createDataFrame(_sps or [("", "")], "application_id STRING, display_name STRING")
+    if not _sps:
+        raise RuntimeError("no service principals listed")
+    (spark.createDataFrame(_sps, "application_id STRING, display_name STRING")
         .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(SP_NAMES_LOCAL))
     print(f"▸ {len(_sps)} service principal names → {SP_NAMES_LOCAL}")
 except Exception as exc:
-    spark.sql(f"CREATE OR REPLACE TABLE {SP_NAMES_LOCAL} (application_id STRING, display_name STRING)")
-    print(f"  ⚠️  service principal names unavailable — ids stay unresolved: {str(exc)[:200]}")
+    spark.sql(f"CREATE TABLE IF NOT EXISTS {SP_NAMES_LOCAL} (application_id STRING, display_name STRING)")
+    print(f"  ⚠️  service principal names unavailable — keeping the previous list: {str(exc)[:200]}")
 
 # 24. Requests a budget policy blocked (budget_decision = DENIED → HTTP 403), per day ×
 #     requester × service × source. The usage row does not say which budget denied it.
@@ -2021,7 +2030,7 @@ parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_acti
 
 # COMMAND ----------
 
-for _tmp in (UAG_SNAPSHOT_TABLE, COST_LOCAL, SP_NAMES_LOCAL):
+for _tmp in (UAG_SNAPSHOT_TABLE, COST_LOCAL):
     try:
         spark.sql(f"DROP TABLE IF EXISTS {_tmp}")
     except Exception as exc:

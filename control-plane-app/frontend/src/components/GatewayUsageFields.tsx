@@ -33,7 +33,7 @@ const sourceLabel = (s: string | null) =>
   !s ? '—' : SOURCE_LABELS[s] ?? (s.startsWith('AI_') ? `${fnLabel(s)} (AI Function)` : s)
 const CONTEXT_LABELS: Record<string, string> = {
   PIPELINE: 'Pipeline', JOB: 'Job', SQL_WAREHOUSE: 'SQL warehouse', NOTEBOOK: 'Notebook',
-  CLUSTER: 'Cluster (interactive)', OTHER: 'Other',
+  CLUSTER: 'Cluster (interactive)', OTHER: 'Not reported',
 }
 const PALETTE = [BRAND.navy800, BRAND.lava600, BRAND.green600, BRAND.yellow600, BRAND.maroon500, BRAND.navy500,
   BRAND.yellow800, BRAND.maroon300]
@@ -79,7 +79,7 @@ export function AiFunctionsTab({ range, grain }: { range: RangeParams; grain: Gr
           <KpiCard title="Failed Calls" value={`${fmtCompact(t.errors)} · ${fmtPct(t.error_rate_pct, 2)}`} />
           <KpiCard title="Pages Parsed" value={t.pages_ok ? `${fmtCompact(t.pages_ok)}${t.pages_failed ? ` · ${fmtCompact(t.pages_failed)} failed` : ''}` : '—'} />
           <KpiCard title="Billed Spend" value={fmtUsd(t.billed_usd)} />
-          <KpiCard title="Callers" value={`${t.users} across ${t.functions} functions`} />
+          <KpiCard title={`Callers · ${t.functions} functions`} value={t.users.toLocaleString()} />
         </div>
         <Note>
           Calls and latency from <code>system.ai_gateway.usage</code> (rows whose source is an AI Function). Billed spend is
@@ -134,7 +134,7 @@ function AiFunctionTable({ data }: { data: AiFunctions }) {
       <CardHeader>
         <CardTitle className="text-sm">By Function</CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500">
-          p95 latency is the slowest day’s p95 in the range. Task functions report no tokens.
+          p95 latency is the typical day’s p95 (median across days). Task functions report no tokens.
         </p>
       </CardHeader>
       <CardContent className="overflow-x-auto">
@@ -223,7 +223,7 @@ function AiFunctionCallers({ data }: { data: AiFunctions }) {
           <tbody>
             {data.callers.map((c, i) => (
               <tr key={i} className={row}>
-                <td className={`${td} text-xs truncate max-w-[220px]`} title={c.requester}>{c.requester || '—'}</td>
+                <td className={`${td} text-xs truncate max-w-[220px]`} title={c.requester}>{c.requester_name || c.requester || '—'}</td>
                 <td className={`${td} font-mono text-xs`}>{fnLabel(c.function_name)}</td>
                 <td className={`${td} text-xs`}>
                   {CONTEXT_LABELS[c.context_type] ?? c.context_type}
@@ -243,23 +243,24 @@ function AiFunctionCallers({ data }: { data: AiFunctions }) {
 
 /* ── Budgets › requests blocked by budgets ───────────────────────────────── */
 
-/** Model calls a budget policy refused (HTTP 403) over the last 30 days. */
-export function BudgetDenialsCard() {
-  const end = new Date().toISOString().slice(0, 10)
-  const start = new Date(Date.now() - 29 * 86_400_000).toISOString().slice(0, 10)
-  const { data } = useBudgetDenials({ start, end })
+/** Model calls a budget policy refused (HTTP 403) in the page's date range. */
+export function BudgetDenialsCard({ range, grain }: { range: RangeParams; grain: Grain }) {
+  const { data } = useBudgetDenials(range)
   const cc = useChartColor()
   if (!data || (!data.totals.denied && !data.totals.allowed)) return null
   const t = data.totals
-  const rows = data.daily.map((d) => ({ period: bucketLabel(d.usage_date, 'day'), Allowed: d.allowed, Denied: d.denied }))
+  const rows = rollupByGrain(data.daily.map((d) => ({ date: d.usage_date, Allowed: d.allowed, Denied: d.denied })), grain)
+    .map((r) => ({ ...r, period: bucketLabel(r.date, grain) }))
+  const clipped = data.window.start_date > range.start
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="text-base">Requests Blocked by Budgets (last 30 days)</CardTitle>
+        <CardTitle className="text-base">Requests Blocked by Budgets</CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500 max-w-3xl">
           Model calls a budget matched, and the ones it refused with HTTP 403 because the budget was at its cap
           (<code>budget_decision</code> in <code>system.ai_gateway.usage</code>). The usage row doesn’t say which budget
           refused a call.{data.scoped ? ' Only calls from the workspaces you administer.' : ''}
+          {clipped && ` Usage is kept for ${data.retention_days} days, so this starts on ${data.window.start_date}.`}
         </p>
       </CardHeader>
       <CardContent className="space-y-5">
@@ -281,7 +282,7 @@ export function BudgetDenialsCard() {
                 <tbody>
                   {data.by_requester.map((r) => (
                     <tr key={r.requester} className={row}>
-                      <td className={`${td} text-xs truncate max-w-[260px]`} title={r.requester}>{r.requester || '—'}</td>
+                      <td className={`${td} text-xs truncate max-w-[260px]`} title={r.requester}>{r.requester_name || r.requester || '—'}</td>
                       <td className={`${td} text-right tabular-nums`}>{fmtCompact(r.requests)}</td>
                       <td className={`${td} text-xs text-gray-500 whitespace-nowrap`}>{fmtWhen(r.last_denied)}</td>
                     </tr>
@@ -409,7 +410,7 @@ export function DelegationCard({ range }: { range: RangeParams }) {
               {data.pairs.map((p, i) => (
                 <tr key={i} className={row}>
                   <td className={`${td} text-xs truncate max-w-[180px]`}>{name(p.run_by, p.run_by_name)}</td>
-                  <td className={`${td} text-xs truncate max-w-[200px]`} title={p.run_as}>{p.run_as}</td>
+                  <td className={`${td} text-xs truncate max-w-[200px]`} title={p.run_as}>{p.run_as_name || p.run_as}</td>
                   <td className={`${td} text-xs text-gray-500`}>{sourceLabel(p.source)}</td>
                   <td className={`${td} text-right tabular-nums`}>{fmtCompact(p.requests)}</td>
                 </tr>
