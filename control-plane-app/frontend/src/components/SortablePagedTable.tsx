@@ -28,10 +28,10 @@ export interface TableFilter<T> {
 
 /**
  * The app's standard table, after Unity Gateway › Services: search box, filter chips with
- * counts, sortable headers, 15 rows per page with TablePagination, hover rows.
+ * counts, sortable headers, 10 rows per page with TablePagination (10 / 25 / 50), hover rows.
  */
 export function SortablePagedTable<T>({
-  rows, columns, defaultSort, defaultDir = 'desc', rowKey, pageSize: initial = 15,
+  rows, columns, defaultSort, defaultDir = 'desc', rowKey, pageSize: initial = 10,
   search, searchPlaceholder = 'Search…', filter, onRowClick, empty = 'No rows.',
 }: {
   rows: T[]
@@ -108,9 +108,10 @@ export function SortablePagedTable<T>({
           <thead className="border-b dark:border-gray-700">
             <tr>
               {columns.map((c) => c.unsortable ? (
-                <th key={c.key} className={`pb-2 font-medium ${c.align === 'right' ? 'text-right' : 'text-left'}`}>{c.label}</th>
+                <th key={c.key} className={`pb-2 px-2 font-medium ${c.align === 'right' ? 'text-right' : 'text-left'}`}>{c.label}</th>
               ) : (
-                <SortableHeader key={c.key} label={c.label} sortKey={c.key} current={sort} onToggle={toggle} align={c.align} />
+                <SortableHeader key={c.key} label={c.label} sortKey={c.key} current={sort} onToggle={toggle} align={c.align}
+                  className="px-2 whitespace-nowrap" />
               ))}
             </tr>
           </thead>
