@@ -1110,7 +1110,7 @@ _queue_snapshot("n_coding_models", f"""
     LEFT JOIN rate r ON r.endpoint_id = u.endpoint_id
     WHERE u.event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
       AND u.session_metadata.client_session_id IS NOT NULL
-    GROUP BY 1, 2, 3, 4
+    GROUP BY 1, 2, 3, 4, 5
 """, T("uag_coding_model_daily"),
     "usage_date STRING, workspace_id STRING, coding_agent STRING, model STRING, model_creator STRING, sessions BIGINT, "
     "users BIGINT, requests BIGINT, input_tokens BIGINT, output_tokens BIGINT, est_cost_usd DOUBLE",
