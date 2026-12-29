@@ -1,5 +1,5 @@
-import { useEffect, useMemo, useState, type ReactNode } from 'react'
-import { Search } from 'lucide-react'
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from 'react'
+import { ChevronDown, ChevronRight, Search } from 'lucide-react'
 import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
 import { TablePagination } from '@/components/TablePagination'
 
@@ -32,7 +32,7 @@ export interface TableFilter<T> {
  */
 export function SortablePagedTable<T>({
   rows, columns, defaultSort, defaultDir = 'desc', rowKey, pageSize: initial = 10,
-  search, searchPlaceholder = 'Search…', filter, onRowClick, empty = 'No rows.',
+  search, searchPlaceholder = 'Search…', filter, onRowClick, empty = 'No rows.', expand, toolbar, footer,
 }: {
   rows: T[]
   columns: Column<T>[]
@@ -47,7 +47,14 @@ export function SortablePagedTable<T>({
   filter?: TableFilter<T>
   onRowClick?: (row: T) => void
   empty?: ReactNode
+  /** Expandable rows (like Services): clicking a row toggles this content under it. */
+  expand?: (row: T) => ReactNode
+  /** Extra controls on the search row (e.g. a select or toggle the card owns). */
+  toolbar?: ReactNode
+  /** Rows after the page (e.g. a totals row), rendered inside <tbody>. */
+  footer?: ReactNode
 }) {
+  const [open, setOpen] = useState<string | null>(null)
   const { sort, toggle } = useSort<string>(defaultSort, defaultDir)
   const [page, setPage] = useState(0)
   const [pageSize, setPageSize] = useState(initial)
@@ -80,7 +87,7 @@ export function SortablePagedTable<T>({
 
   return (
     <div>
-      {(search || chips.length > 1) && (
+      {(search || chips.length > 1 || toolbar) && (
         <div className="flex flex-wrap items-center gap-2 mb-3">
           {search && (
             <div className="relative max-w-xs flex-1 min-w-[180px]">
@@ -101,6 +108,7 @@ export function SortablePagedTable<T>({
               ))}
             </div>
           )}
+          {toolbar && <div className="ml-auto flex items-center gap-2">{toolbar}</div>}
         </div>
       )}
       <div className="overflow-x-auto">
@@ -120,17 +128,33 @@ export function SortablePagedTable<T>({
               <tr><td colSpan={columns.length} className="py-8 text-center text-sm text-gray-400 dark:text-gray-500">
                 {q || chip !== 'all' ? 'No rows match.' : empty}
               </td></tr>
-            ) : shown.map((r, i) => (
-              <tr key={rowKey(r, page * pageSize + i)} onClick={onRowClick ? () => onRowClick(r) : undefined}
-                className={`border-b border-gray-100 dark:border-gray-700/50 hover:bg-gray-50 dark:hover:bg-gray-800/50 ${onRowClick ? 'cursor-pointer' : ''}`}>
-                {columns.map((c) => (
-                  <td key={c.key} className={`py-2 px-2 ${c.align === 'right' ? 'text-right tabular-nums' : ''} ${
-                    typeof c.className === 'function' ? c.className(r) : (c.className ?? '')}`}>
-                    {c.render ? c.render(r) : ((r as any)[c.key] ?? '—')}
-                  </td>
-                ))}
-              </tr>
-            ))}
+            ) : shown.map((r, i) => {
+              const k = rowKey(r, page * pageSize + i)
+              const isOpen = !!expand && open === k
+              const click = expand ? () => setOpen(isOpen ? null : k) : onRowClick ? () => onRowClick(r) : undefined
+              return (
+                <Fragment key={k}>
+                  <tr onClick={click}
+                    className={`border-b border-gray-100 dark:border-gray-700/50 hover:bg-gray-50 dark:hover:bg-gray-800/50 ${click ? 'cursor-pointer' : ''}`}>
+                    {columns.map((c, ci) => (
+                      <td key={c.key} className={`py-2 px-2 ${c.align === 'right' ? 'text-right tabular-nums' : ''} ${
+                        typeof c.className === 'function' ? c.className(r) : (c.className ?? '')}`}>
+                        {expand && ci === 0 ? (
+                          <span className="inline-flex items-center gap-1">
+                            {isOpen ? <ChevronDown className="w-3 h-3 flex-shrink-0" /> : <ChevronRight className="w-3 h-3 flex-shrink-0" />}
+                            {c.render ? c.render(r) : ((r as any)[c.key] ?? '—')}
+                          </span>
+                        ) : (c.render ? c.render(r) : ((r as any)[c.key] ?? '—'))}
+                      </td>
+                    ))}
+                  </tr>
+                  {isOpen && (
+                    <tr className="bg-gray-50/60 dark:bg-gray-800/30"><td colSpan={columns.length}>{expand!(r)}</td></tr>
+                  )}
+                </Fragment>
+              )
+            })}
+            {footer}
           </tbody>
         </table>
       </div>
