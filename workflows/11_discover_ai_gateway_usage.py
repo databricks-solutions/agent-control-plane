@@ -859,6 +859,10 @@ DETAIL_DAYS = 30  # window for the filterable fact, sessions, unit cost, tag spe
 
 _U = f"{UAG_SRC} WHERE event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS"
 
+# Budget policy result on a model call (either metadata block carries it, by service type).
+_BUDGET_DECISION = ("COALESCE(model_metadata.gateway_feature_results.budget_decision, "
+                    "model_provider_metadata.gateway_feature_results.budget_decision)")
+
 # $/token per gateway endpoint from attributed billing (blended in+out).
 _RATE_CTE = f"""
     bill AS (
@@ -1280,7 +1284,7 @@ _queue_snapshot("n_dims", f"""
                COALESCE(CAST(workspace_id AS STRING), '') AS workspace_id,
                COALESCE(service_name, '')                 AS service_name,
                service_type, status_code, mcp_metadata.json_rpc_method AS mcp_method,
-               routing_information
+               routing_information, {_BUDGET_DECISION} AS budget_decision
         FROM {_U}
     )
     SELECT usage_date, workspace_id, service_name, 'status_code' AS dimension,
@@ -1296,9 +1300,13 @@ _queue_snapshot("n_dims", f"""
            COALESCE(a.action, 'unknown'), COUNT(*)
     FROM u LATERAL VIEW explode(routing_information.attempts) t AS a
     GROUP BY 1, 2, 3, 5
+    UNION ALL
+    -- budget policy result: ALLOWED / DENIED (matched a budget) or NO_MATCH; model calls only
+    SELECT usage_date, workspace_id, service_name, 'budget_decision', budget_decision, COUNT(*)
+    FROM u WHERE budget_decision IS NOT NULL GROUP BY 1, 2, 3, 5
 """, T("uag_usage_dims_daily"),
     "usage_date STRING, workspace_id STRING, service_name STRING, dimension STRING, key STRING, request_count BIGINT",
-    "Usage dims daily (status / MCP method / routing)")
+    "Usage dims daily (status / MCP method / routing / budget)")
 
 _queue_snapshot("n_mcp_daily", f"""
     SELECT CAST(CAST(event_time AS DATE) AS STRING)              AS usage_date,
@@ -1814,6 +1822,157 @@ _queue_snapshot("n_spend_source", f"""
            {"true" if PRICED else "false"}                                  AS priced
 """, T("uag_spend_source"), "cost_start STRING, priced BOOLEAN", "Spend source")
 
+# 24–28. Usage fields added in December 2026: budget denials, who ran a request for whom
+#     (identity_metadata), AI Functions, and requesters by calling source.
+
+# Service principal names: run_by is often an SP's application id. Listed from this
+# workspace (account SPs assigned to it included); a failure leaves ids unresolved.
+SP_NAMES_LOCAL = f"{CATALOG}.{SCHEMA}._uag_sp_names"
+try:
+    _sps = [(sp.application_id, sp.display_name or "")
+            for sp in WorkspaceClient().service_principals.list(attributes="applicationId,displayName")
+            if sp.application_id]
+    (spark.createDataFrame(_sps or [("", "")], "application_id STRING, display_name STRING")
+        .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(SP_NAMES_LOCAL))
+    print(f"▸ {len(_sps)} service principal names → {SP_NAMES_LOCAL}")
+except Exception as exc:
+    spark.sql(f"CREATE OR REPLACE TABLE {SP_NAMES_LOCAL} (application_id STRING, display_name STRING)")
+    print(f"  ⚠️  service principal names unavailable — ids stay unresolved: {str(exc)[:200]}")
+
+# 24. Requests a budget policy blocked (budget_decision = DENIED → HTTP 403), per day ×
+#     requester × service × source. The usage row does not say which budget denied it.
+_queue_snapshot("n_budget_denied", f"""
+    SELECT CAST(CAST(event_time AS DATE) AS STRING)     AS usage_date,
+           COALESCE(CAST(workspace_id AS STRING), '')  AS workspace_id,
+           COALESCE(requester, '')                     AS requester,
+           COALESCE(service_name, endpoint_name, '')   AS service_name,
+           COALESCE(invocation_metadata.source, '')    AS source,
+           COUNT(*)                                    AS requests,
+           CAST(MAX(event_time) AS STRING)             AS last_denied
+    FROM {_U} AND {_BUDGET_DECISION} = 'DENIED'
+    GROUP BY 1, 2, 3, 4, 5
+""", T("uag_budget_denied_daily"),
+    "usage_date STRING, workspace_id STRING, requester STRING, service_name STRING, source STRING, "
+    "requests BIGINT, last_denied STRING",
+    "Budget-denied requests daily")
+
+# 25. Delegated requests: run_by (who started it — often an app or job SP) ≠ run_as (whose
+#     permissions it used; = requester). Per day so the app can sum any window.
+_queue_snapshot("n_delegation", f"""
+    SELECT CAST(CAST(u.event_time AS DATE) AS STRING)     AS usage_date,
+           COALESCE(CAST(u.workspace_id AS STRING), '')  AS workspace_id,
+           u.identity_metadata.run_by                    AS run_by,
+           MAX(sp.display_name)                          AS run_by_name,
+           u.identity_metadata.run_as                    AS run_as,
+           COALESCE(u.invocation_metadata.source, '')    AS source,
+           COALESCE(u.service_type, '')                  AS service_type,
+           COUNT(*)                                      AS requests,
+           CAST(MAX(u.event_time) AS STRING)             AS last_seen
+    FROM {UAG_SRC} u
+    LEFT JOIN {SP_NAMES_LOCAL} sp ON sp.application_id = u.identity_metadata.run_by
+    WHERE u.event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
+      AND u.identity_metadata.run_by IS NOT NULL AND u.identity_metadata.run_as IS NOT NULL
+      AND u.identity_metadata.run_by != u.identity_metadata.run_as
+    GROUP BY 1, 2, 3, 5, 6, 7
+""", T("uag_identity_delegation_daily"),
+    "usage_date STRING, workspace_id STRING, run_by STRING, run_by_name STRING, run_as STRING, source STRING, "
+    "service_type STRING, requests BIGINT, last_seen STRING",
+    "Delegated requests daily (run_by ≠ run_as)")
+
+# 26. AI Functions (ai_classify, ai_extract, ai_parse_document, ai_query, ...): calls,
+#     failures, latency and pages parsed per day × function × where they ran from. Most
+#     task functions carry no tokens or model; context comes from source_details.
+_AI_FN_WHERE = ("startswith(invocation_metadata.source, 'AI_') "
+                "AND invocation_metadata.source != 'AI_PLAYGROUND'")
+_AI_FN_CONTEXT = """CASE
+        WHEN invocation_metadata.source_details.dlt_pipeline_id IS NOT NULL THEN 'PIPELINE'
+        WHEN invocation_metadata.source_details.job_id IS NOT NULL THEN 'JOB'
+        WHEN invocation_metadata.source_details.warehouse_id IS NOT NULL THEN 'SQL_WAREHOUSE'
+        WHEN invocation_metadata.source_details.notebook_id IS NOT NULL THEN 'NOTEBOOK'
+        WHEN invocation_metadata.source_details.cluster_id IS NOT NULL THEN 'CLUSTER'
+        ELSE 'OTHER' END"""
+_AI_FN_CONTEXT_ID = """COALESCE(invocation_metadata.source_details.dlt_pipeline_id,
+                 invocation_metadata.source_details.job_id,
+                 invocation_metadata.source_details.warehouse_id,
+                 invocation_metadata.source_details.notebook_id, '')"""
+_queue_snapshot("n_ai_fn_daily", f"""
+    SELECT CAST(CAST(event_time AS DATE) AS STRING)                      AS usage_date,
+           COALESCE(CAST(workspace_id AS STRING), '')                   AS workspace_id,
+           invocation_metadata.source                                   AS function_name,
+           {_AI_FN_CONTEXT}                                             AS context_type,
+           COUNT(*)                                                     AS requests,
+           SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END)          AS errors,
+           COALESCE(SUM(latency_ms), 0)                                 AS latency_ms_sum,
+           COUNT(latency_ms)                                            AS latency_count,
+           CAST(PERCENTILE_APPROX(latency_ms, 0.95) AS BIGINT)          AS p95_latency_ms,
+           COALESCE(SUM(input_tokens), 0)                               AS input_tokens,
+           COALESCE(SUM(output_tokens), 0)                              AS output_tokens,
+           COALESCE(SUM(invocation_metadata.source_details.succeeded_page_count), 0) AS pages_ok,
+           COALESCE(SUM(invocation_metadata.source_details.failed_page_count), 0)    AS pages_failed
+    FROM {_U} AND {_AI_FN_WHERE}
+    GROUP BY 1, 2, 3, 4
+""", T("uag_ai_function_daily"),
+    "usage_date STRING, workspace_id STRING, function_name STRING, context_type STRING, requests BIGINT, "
+    "errors BIGINT, latency_ms_sum BIGINT, latency_count BIGINT, p95_latency_ms BIGINT, input_tokens BIGINT, "
+    "output_tokens BIGINT, pages_ok BIGINT, pages_failed BIGINT",
+    "AI Functions daily")
+
+# 27. AI Function callers per day: who ran which function from which pipeline / job /
+#     warehouse / notebook (all-purpose cluster ids are per-run noise, so not kept).
+_queue_snapshot("n_ai_fn_callers", f"""
+    SELECT CAST(CAST(event_time AS DATE) AS STRING)              AS usage_date,
+           COALESCE(CAST(workspace_id AS STRING), '')           AS workspace_id,
+           invocation_metadata.source                           AS function_name,
+           COALESCE(requester, '')                              AS requester,
+           {_AI_FN_CONTEXT}                                     AS context_type,
+           {_AI_FN_CONTEXT_ID}                                  AS context_id,
+           COUNT(*)                                             AS requests,
+           SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END)  AS errors,
+           COALESCE(SUM(invocation_metadata.source_details.succeeded_page_count), 0) AS pages_ok,
+           CAST(MAX(event_time) AS STRING)                      AS last_seen
+    FROM {_U} AND {_AI_FN_WHERE}
+    GROUP BY 1, 2, 3, 4, 5, 6
+""", T("uag_ai_function_callers_daily"),
+    "usage_date STRING, workspace_id STRING, function_name STRING, requester STRING, context_type STRING, "
+    "context_id STRING, requests BIGINT, errors BIGINT, pages_ok BIGINT, last_seen STRING",
+    "AI Function callers daily")
+
+# 28. Billed AI Functions spend per day × function (system.billing.usage, list price).
+#     Covers task functions that never pass through a serving endpoint.
+_queue_snapshot("n_ai_fn_billing", f"""
+    SELECT CAST(u.usage_date AS STRING)                                    AS usage_date,
+           COALESCE(CAST(u.workspace_id AS STRING), '')                   AS workspace_id,
+           COALESCE(u.product_features.ai_functions.ai_function, '')      AS function_name,
+           CAST(SUM(u.usage_quantity) AS DOUBLE)                          AS dbus,
+           CAST(SUM(u.usage_quantity * COALESCE(lp.pricing.effective_list.default, lp.pricing.default))
+                AS DOUBLE)                                                AS list_usd
+    FROM system.billing.usage u
+    LEFT JOIN system.billing.list_prices lp
+        ON u.sku_name = lp.sku_name AND u.cloud = lp.cloud
+        AND u.usage_unit = lp.usage_unit AND lp.price_end_time IS NULL
+    WHERE u.billing_origin_product = 'AI_FUNCTIONS'
+      AND u.usage_date >= date_sub(current_date(), {DETAIL_DAYS})
+    GROUP BY 1, 2, 3
+""", T("uag_ai_function_billing_daily"),
+    "usage_date STRING, workspace_id STRING, function_name STRING, dbus DOUBLE, list_usd DOUBLE",
+    "AI Functions billing daily")
+
+# 29. Requesters by calling source per day (EXTERNAL_CLIENT, DATABRICKS_APPS, GENIE_CODE,
+#     AI_CLASSIFY, ...) so the app counts distinct active users per source for any window.
+#     mcp_metadata.client_name is kept for when it is populated (null on prod so far).
+_queue_snapshot("n_requester_source", f"""
+    SELECT CAST(CAST(event_time AS DATE) AS STRING)      AS usage_date,
+           COALESCE(CAST(workspace_id AS STRING), '')   AS workspace_id,
+           requester,
+           COALESCE(invocation_metadata.source, 'UNKNOWN') AS source,
+           COALESCE(mcp_metadata.client_name, '')       AS client_name,
+           COUNT(*)                                     AS requests
+    FROM {_U} AND requester IS NOT NULL AND requester != ''
+    GROUP BY 1, 2, 3, 4, 5
+""", T("uag_requester_source_daily"),
+    "usage_date STRING, workspace_id STRING, requester STRING, source STRING, client_name STRING, requests BIGINT",
+    "Requesters by source daily")
+
 _run_snapshot_queue()
 
 parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_activity": n_activity,
@@ -1828,11 +1987,14 @@ parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_acti
                  "usage_dims_daily": n_dims, "mcp_tool_usage_daily": n_mcp_daily,
                  "guardrail_usage_daily": n_guard_daily, "cost_daily": n_cost_daily,
                  "cost_budget_daily": n_cost_budget, "request_tag_spend_daily": n_req_tag_spend,
-                 "cost_coverage_daily": n_cost_cov, "spend_source": n_spend_source}
+                 "cost_coverage_daily": n_cost_cov, "spend_source": n_spend_source,
+                 "budget_denied_daily": n_budget_denied, "identity_delegation_daily": n_delegation,
+                 "ai_function_daily": n_ai_fn_daily, "ai_function_callers_daily": n_ai_fn_callers,
+                 "ai_function_billing_daily": n_ai_fn_billing, "requester_source_daily": n_requester_source}
 
 # COMMAND ----------
 
-for _tmp in (UAG_SNAPSHOT_TABLE, COST_LOCAL):
+for _tmp in (UAG_SNAPSHOT_TABLE, COST_LOCAL, SP_NAMES_LOCAL):
     try:
         spark.sql(f"DROP TABLE IF EXISTS {_tmp}")
     except Exception as exc:

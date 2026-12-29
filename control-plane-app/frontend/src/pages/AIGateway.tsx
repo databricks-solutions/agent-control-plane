@@ -40,6 +40,7 @@ import { TimeRangePicker } from '@/components/TimeRangePicker'
 import { GRAINS, useTimeRange, rollupTimestamps, type Grain } from '@/lib/timeRange'
 import { SmartRoutingTab } from '@/components/SmartRoutingTab'
 import { GatewaySpendTab } from '@/components/GatewaySpendTab'
+import { AiFunctionsTab, BudgetDenialsCard, DelegationCard, UsersBySourceCard } from '@/components/GatewayUsageFields'
 import { MigrationHelper } from '@/components/MigrationHelper'
 import { RefreshButton } from '@/components/RefreshButton'
 import { formatAsOf } from '@/lib/formatters'
@@ -70,6 +71,7 @@ import {
   Layers,
   Activity,
   Terminal,
+  SquareFunction,
   Gauge,
   Tag,
   Shuffle,
@@ -83,6 +85,7 @@ const baseTabs = [
   { id: 'unity', label: 'Usage', icon: Activity },
   { id: 'spend', label: 'Spend', icon: Receipt },
   { id: 'coding', label: 'Coding Agents', icon: Terminal },
+  { id: 'aifunctions', label: 'AI Functions', icon: SquareFunction },
   { id: 'routing', label: 'Smart Routing', icon: Shuffle },
   { id: 'performance', label: 'Performance', icon: Gauge },
   { id: 'budgets', label: 'Budgets', icon: Wallet },
@@ -108,7 +111,7 @@ function fmtCost(v: number): string {
 
 
 
-type TabId = 'services' | 'unity' | 'spend' | 'coding' | 'routing' | 'performance' | 'budgets' | 'migration'
+type TabId = 'services' | 'unity' | 'spend' | 'coding' | 'aifunctions' | 'routing' | 'performance' | 'budgets' | 'migration'
 
 export default function AIGatewayPage() {
   // Deep links such as /ai-gateway?tab=unity (used by the Tools and AgentDetail pages).
@@ -151,9 +154,9 @@ export default function AIGatewayPage() {
           </p>
         </div>
         <div className="flex items-center gap-3">
-          {(activeTab === 'unity' || activeTab === 'coding') && (
+          {(activeTab === 'unity' || activeTab === 'coding' || activeTab === 'aifunctions') && (
             <TimeRangePicker state={time.state} onChange={time.setState} range={time.range} maxDays={30}
-              historyNote="Unity Gateway usage, coding sessions and daily activity are cached for 30 days." />
+              historyNote="Unity Gateway usage, coding sessions, AI Functions and daily activity are cached for 30 days." />
           )}
           {activeTab === 'spend' && (
             <TimeRangePicker state={spendTime.state} onChange={spendTime.setState} range={spendTime.range} maxDays={365}
@@ -211,6 +214,8 @@ export default function AIGatewayPage() {
       {activeTab === 'unity' && (
         <div className="space-y-6">
           <UsageExplorerSection range={range} grain={grain} />
+          <UsersBySourceCard range={range} grain={grain} />
+          <DelegationCard range={range} />
           <RequestTagCoverageCard />
         </div>
       )}
@@ -222,6 +227,9 @@ export default function AIGatewayPage() {
 
       {/* Coding agents — session_metadata */}
       {activeTab === 'coding' && <CodingAgentsTab range={range} grain={grain} />}
+
+      {/* AI Functions — ai_classify, ai_parse_document, ai_query, ... */}
+      {activeTab === 'aifunctions' && <AiFunctionsTab range={range} grain={grain} />}
 
       {/* Smart routing — savings vs baseline, routed share, model mix */}
       {activeTab === 'routing' && <SmartRoutingTab grain={grain} />}
@@ -463,6 +471,7 @@ function BudgetsTab() {
       </Card>
 
       <BudgetGatewaySpendCard />
+      <BudgetDenialsCard />
 
       {editing && (
         <BudgetFormModal

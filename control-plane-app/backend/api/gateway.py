@@ -587,3 +587,43 @@ def budget_spend(
     """Actual spend attributed to each Unity Gateway budget, with its limit."""
     return gateway_insights_service.get_budget_spend(
         start_date, end_date, allowed_workspace_ids=get_allowed_workspace_ids(user))
+
+
+@router.get("/budget-denials")
+def budget_denials(
+    start_date: Optional[str] = Query(None), end_date: Optional[str] = Query(None),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Model calls a budget policy blocked (HTTP 403), with top requesters and services."""
+    return gateway_insights_service.get_budget_denials(
+        start_date, end_date, allowed_workspace_ids=get_allowed_workspace_ids(user))
+
+
+@router.get("/identity-delegation")
+def identity_delegation(
+    start_date: Optional[str] = Query(None), end_date: Optional[str] = Query(None),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Requests an app or job principal (run_by) made on behalf of another identity (run_as)."""
+    return gateway_insights_service.get_identity_delegation(
+        start_date, end_date, allowed_workspace_ids=get_allowed_workspace_ids(user))
+
+
+@router.get("/ai-functions")
+def ai_functions(
+    start_date: Optional[str] = Query(None), end_date: Optional[str] = Query(None),
+    user: UserInfo = Depends(get_current_user),
+):
+    """AI Functions calls, failures, latency, pages parsed, billed spend and callers."""
+    return gateway_insights_service.get_ai_functions(
+        start_date, end_date, allowed_workspace_ids=get_allowed_workspace_ids(user))
+
+
+@router.get("/users-by-source")
+def users_by_source(
+    start_date: Optional[str] = Query(None), end_date: Optional[str] = Query(None),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Distinct active requesters per calling source."""
+    return gateway_insights_service.get_users_by_source(
+        start_date, end_date, allowed_workspace_ids=get_allowed_workspace_ids(user))

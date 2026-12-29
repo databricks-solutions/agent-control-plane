@@ -2812,6 +2812,51 @@ _PARITY = [
     ("uag_spend_source", f"""CREATE TABLE IF NOT EXISTS uag_spend_source (
         cost_start DATE, priced BOOLEAN DEFAULT FALSE, {_TS})""",
      ["cost_start", "priced", "discovered_at"]),
+    # December 2026 usage fields — workflow 11, 30d daily: budget-denied requests, delegated
+    # requests (run_by ≠ run_as), AI Functions (usage, callers, billed spend) and
+    # requesters by calling source.
+    ("uag_budget_denied_daily", f"""CREATE TABLE IF NOT EXISTS uag_budget_denied_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', requester TEXT NOT NULL DEFAULT '',
+        service_name TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', requests BIGINT DEFAULT 0,
+        last_denied TEXT, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, requester, service_name, source))""",
+     ["usage_date", "workspace_id", "requester", "service_name", "source", "requests", "last_denied",
+      "discovered_at"]),
+    ("uag_identity_delegation_daily", f"""CREATE TABLE IF NOT EXISTS uag_identity_delegation_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', run_by TEXT NOT NULL, run_by_name TEXT,
+        run_as TEXT NOT NULL, source TEXT NOT NULL DEFAULT '', service_type TEXT NOT NULL DEFAULT '',
+        requests BIGINT DEFAULT 0, last_seen TEXT, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, run_by, run_as, source, service_type))""",
+     ["usage_date", "workspace_id", "run_by", "run_by_name", "run_as", "source", "service_type", "requests",
+      "last_seen", "discovered_at"]),
+    ("uag_ai_function_daily", f"""CREATE TABLE IF NOT EXISTS uag_ai_function_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', function_name TEXT NOT NULL,
+        context_type TEXT NOT NULL DEFAULT '', requests BIGINT DEFAULT 0, errors BIGINT DEFAULT 0,
+        latency_ms_sum BIGINT DEFAULT 0, latency_count BIGINT DEFAULT 0, p95_latency_ms BIGINT,
+        input_tokens BIGINT DEFAULT 0, output_tokens BIGINT DEFAULT 0, pages_ok BIGINT DEFAULT 0,
+        pages_failed BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, function_name, context_type))""",
+     ["usage_date", "workspace_id", "function_name", "context_type", "requests", "errors", "latency_ms_sum",
+      "latency_count", "p95_latency_ms", "input_tokens", "output_tokens", "pages_ok", "pages_failed",
+      "discovered_at"]),
+    ("uag_ai_function_callers_daily", f"""CREATE TABLE IF NOT EXISTS uag_ai_function_callers_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', function_name TEXT NOT NULL,
+        requester TEXT NOT NULL DEFAULT '', context_type TEXT NOT NULL DEFAULT '', context_id TEXT NOT NULL DEFAULT '',
+        requests BIGINT DEFAULT 0, errors BIGINT DEFAULT 0, pages_ok BIGINT DEFAULT 0, last_seen TEXT, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, function_name, requester, context_type, context_id))""",
+     ["usage_date", "workspace_id", "function_name", "requester", "context_type", "context_id", "requests",
+      "errors", "pages_ok", "last_seen", "discovered_at"]),
+    ("uag_ai_function_billing_daily", f"""CREATE TABLE IF NOT EXISTS uag_ai_function_billing_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', function_name TEXT NOT NULL DEFAULT '',
+        dbus DOUBLE PRECISION DEFAULT 0, list_usd DOUBLE PRECISION DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, function_name))""",
+     ["usage_date", "workspace_id", "function_name", "dbus", "list_usd", "discovered_at"]),
+    ("uag_requester_source_daily", f"""CREATE TABLE IF NOT EXISTS uag_requester_source_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', requester TEXT NOT NULL,
+        source TEXT NOT NULL DEFAULT '', client_name TEXT NOT NULL DEFAULT '', requests BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, requester, source, client_name));
+        CREATE INDEX IF NOT EXISTS idx_ursd_date ON uag_requester_source_daily (usage_date)""",
+     ["usage_date", "workspace_id", "requester", "source", "client_name", "requests", "discovered_at"]),
     # Spend per user, 30d (Governance › By Gateway Service).
     ("uag_user_spend", f"""CREATE TABLE IF NOT EXISTS uag_user_spend (
         requester TEXT NOT NULL, workspace_id TEXT NOT NULL, requests BIGINT DEFAULT 0, mcp_requests BIGINT DEFAULT 0,
