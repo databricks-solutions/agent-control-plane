@@ -388,7 +388,7 @@ export default function AdminPage() {
   const sortedUserAgentGrouped = useMemo(() => {
     const q = matrixSearch.trim().toLowerCase()
     const rows = userAgentGrouped.filter((u: any) => !q || (u.user_id || '').toLowerCase().includes(q) ||
-      (u.agents || []).some((a: any) => JSON.stringify(a).toLowerCase().includes(q)))
+      (u.agents || []).some((a: any) => (a.agent_id || '').toLowerCase().includes(q)))
     return sortRows(rows, matrixSort.sort, (r: any, k) => {
       if (k === 'user_id') return (r.user_id || '').toLowerCase()
       if (k === 'total') return Number(r.total || 0)
@@ -773,7 +773,7 @@ export default function AdminPage() {
                                 <Fragment key={agent.agent_id}>
                                   <tr
                                     className="border-b border-gray-100 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800/40 cursor-pointer"
-                                    onClick={() => { setAgentExpanded(isExpanded ? null : agent.agent_id); setAgentShowGrant(null); setAgentAclPage(0); setAgentAclSearch('') }}
+                                    onClick={() => { setAgentExpanded(isExpanded ? null : agent.agent_id); setAgentShowGrant(null); setAgentAclPage(0); setAgentAclPageSize(5); setAgentAclSearch('') }}
                                   >
                                     <td className="py-2.5 w-6">{isExpanded ? <ChevronDown className="w-4 h-4 text-gray-400" /> : <ChevronRight className="w-4 h-4 text-gray-400" />}</td>
                                     <td className="py-2.5">
@@ -814,7 +814,7 @@ export default function AdminPage() {
                                           <>
                                             {directAcl.length > 0 ? (
                                               <>
-                                                {directAcl.length > agentAclPageSize && (
+                                                {directAcl.length > 5 && (
                                                   <div className="flex justify-end mb-2">
                                                     <TableSearch small value={agentAclSearch} onChange={(v) => { setAgentAclSearch(v); setAgentAclPage(0) }} placeholder="Filter grants…" />
                                                   </div>
@@ -882,7 +882,7 @@ export default function AdminPage() {
                                                     )}
                                                   </tbody>
                                                 </table>
-                                                {directAcl.length > agentAclPageSize && (
+                                                {directAcl.length > 5 && (
                                                   <TablePagination page={aclSafePage} totalItems={sortedAcl.length} pageSize={agentAclPageSize} onPageChange={setAgentAclPage} onPageSizeChange={(s) => { setAgentAclPageSize(s); setAgentAclPage(0) }} />
                                                 )}
                                               </>
