@@ -11,7 +11,7 @@ type Metric = 'requests' | 'tokens' | 'est_spend_usd'
 const METRICS: Array<{ key: Metric; label: string }> = [
   { key: 'requests', label: 'Requests' },
   { key: 'tokens', label: 'Tokens' },
-  { key: 'est_spend_usd', label: 'Est. spend' },
+  { key: 'est_spend_usd', label: 'Spend' },
 ]
 
 const fmt = (m: Metric, v: number) => {
@@ -21,7 +21,8 @@ const fmt = (m: Metric, v: number) => {
 
 /**
  * Usage by model creator: a metric toggle, the daily series stacked by creator, and each
- * creator's share. Spend is an estimate (tokens × the gateway endpoint's $/token).
+ * creator's share. Spend is the actual request cost from the Unity Gateway cost table where it
+ * exists, tokens × $/token before (callers pass the note via `subtitle`).
  */
 export function ModelCreatorCard({
   title = 'By Model Creator',

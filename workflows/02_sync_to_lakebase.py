@@ -2776,6 +2776,42 @@ _PARITY = [
         PRIMARY KEY (usage_date, workspace_id, provider, model, endpoint_name))""",
      ["usage_date", "workspace_id", "provider", "model", "endpoint_name", "call_count", "total_cost_usd",
       "last_seen", "discovered_at"]),
+    # Request-level cost (system.ai_gateway.cost) — workflow 11. Daily cost by model × token
+    # type (365d), spend per budget, spend by request tag (30d), coverage vs billing, and
+    # the date actual spend starts (estimates before).
+    ("uag_cost_daily", f"""CREATE TABLE IF NOT EXISTS uag_cost_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', model TEXT NOT NULL DEFAULT '',
+        model_creator TEXT, token_type TEXT NOT NULL DEFAULT '', token_flavor TEXT NOT NULL DEFAULT '',
+        service_tier TEXT NOT NULL DEFAULT '', usage_unit TEXT NOT NULL DEFAULT '', charge_type TEXT NOT NULL DEFAULT '',
+        billing_origin_product TEXT NOT NULL DEFAULT '', quantity DOUBLE PRECISION DEFAULT 0,
+        list_usd DOUBLE PRECISION DEFAULT 0, external_usd DOUBLE PRECISION DEFAULT 0, requests BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, model, token_type, token_flavor, service_tier, usage_unit,
+                     charge_type, billing_origin_product));
+        CREATE INDEX IF NOT EXISTS idx_ucd_date ON uag_cost_daily (usage_date)""",
+     ["usage_date", "workspace_id", "model", "model_creator", "token_type", "token_flavor", "service_tier",
+      "usage_unit", "charge_type", "billing_origin_product", "quantity", "list_usd", "external_usd", "requests",
+      "discovered_at"]),
+    ("uag_cost_budget_daily", f"""CREATE TABLE IF NOT EXISTS uag_cost_budget_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', budget_id TEXT NOT NULL,
+        spend_usd DOUBLE PRECISION DEFAULT 0, requests BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, budget_id))""",
+     ["usage_date", "workspace_id", "budget_id", "spend_usd", "requests", "discovered_at"]),
+    ("uag_request_tag_spend_daily", f"""CREATE TABLE IF NOT EXISTS uag_request_tag_spend_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', tag_key TEXT NOT NULL,
+        tag_value TEXT NOT NULL DEFAULT '', requests BIGINT DEFAULT 0, tokens BIGINT DEFAULT 0,
+        spend_usd DOUBLE PRECISION DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, tag_key, tag_value))""",
+     ["usage_date", "workspace_id", "tag_key", "tag_value", "requests", "tokens", "spend_usd", "discovered_at"]),
+    ("uag_cost_coverage_daily", f"""CREATE TABLE IF NOT EXISTS uag_cost_coverage_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', attributed_usd DOUBLE PRECISION DEFAULT 0,
+        external_usd DOUBLE PRECISION DEFAULT 0, billed_usd DOUBLE PRECISION DEFAULT 0,
+        billed_gateway_usd DOUBLE PRECISION DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id))""",
+     ["usage_date", "workspace_id", "attributed_usd", "external_usd", "billed_usd", "billed_gateway_usd",
+      "discovered_at"]),
+    ("uag_spend_source", f"""CREATE TABLE IF NOT EXISTS uag_spend_source (
+        cost_start DATE, priced BOOLEAN DEFAULT FALSE, {_TS})""",
+     ["cost_start", "priced", "discovered_at"]),
     # Spend per user, 30d (Governance › By Gateway Service).
     ("uag_user_spend", f"""CREATE TABLE IF NOT EXISTS uag_user_spend (
         requester TEXT NOT NULL, workspace_id TEXT NOT NULL, requests BIGINT DEFAULT 0, mcp_requests BIGINT DEFAULT 0,

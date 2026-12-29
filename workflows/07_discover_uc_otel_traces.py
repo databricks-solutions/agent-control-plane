@@ -958,8 +958,8 @@ import time as _time
 from concurrent.futures import ThreadPoolExecutor
 AUDIT_STEP_SECONDS: Dict[str, float] = {}
 
-# Incremental cache of a system-table slice (same helper as 01_discover_agents.py and
-# 03_discover_knowledge_bases.py — keep the three copies in sync). Normal runs replace only the
+# Incremental cache of a system-table slice (same helper as 01_discover_agents.py,
+# 03_discover_knowledge_bases.py and 11 — keep the four copies in sync). Normal runs replace only the
 # last CACHE_LOOKBACK_DAYS (late-arriving rows included); a full reload runs when the cache
 # is missing, its window changed, or weekly. Any failure returns `source`.
 CACHE_LOOKBACK_DAYS = 3

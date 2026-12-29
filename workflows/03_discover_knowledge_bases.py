@@ -932,7 +932,7 @@ def _f(v) -> float:
 # missing, its window changed, or weekly. The window and last full load are table
 # properties on the cache itself (tasks run in parallel; no shared state table). Any
 # failure returns the source table, so the queries read it exactly as before.
-# Copy of the helper in 01_discover_agents.py (also in 07_discover_uc_otel_traces.py) — keep the three in sync.
+# Copy of the helper in 01_discover_agents.py (also in 07 and 11) — keep the four in sync.
 CACHE_LOOKBACK_DAYS = 3
 CACHE_FULL_EVERY_DAYS = 7
 CACHE_SECONDS: Dict[str, float] = {}

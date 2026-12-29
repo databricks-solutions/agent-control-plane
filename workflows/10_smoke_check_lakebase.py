@@ -145,6 +145,11 @@ EXPECTED = [
     "genie_usage_daily",             # Genie messages per space per day (30d, audit)
     "uag_user_spend",                # est. spend, cache hit, active days, long-context per user (30d)
     "uag_user_mix",                  # per-user model / service mix (30d)
+    "uag_cost_daily",                # request-level cost by model x token type (365d); empty without system.ai_gateway.cost
+    "uag_cost_budget_daily",         # spend per budget per day; empty when no budgets match charges
+    "uag_request_tag_spend_daily",   # spend by request tag (30d); empty until callers send request_tags
+    "uag_cost_coverage_daily",       # attributed vs billed foundation-model spend per day
+    "uag_spend_source",              # date actual request cost starts (one row)
     "observability_trace_daily_uc",  # exact UC trace counts per table / workspace / day
     "billing_external_model_spend_daily",  # external LLM $ per day and workspace
     "observability_experiment_runs",  # newest 1,000 runs per experiment (drill-down)

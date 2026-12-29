@@ -6,6 +6,7 @@ import {
   useFallbackRouting,
   type UagBreakdownRow,
   useUagBudgetStatus,
+  useBudgetSpend,
   type UagBudgetStatus,
   useCreateBudget,
   useUpdateBudget,
@@ -34,9 +35,11 @@ import {
 import { useSearchParams } from 'react-router-dom'
 import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
 import { ModelCreatorCard } from '@/components/ModelCreatorCard'
+import { spendLabel, spendSourceNote } from '@/lib/spendSource'
 import { TimeRangePicker } from '@/components/TimeRangePicker'
 import { GRAINS, useTimeRange, rollupTimestamps, type Grain } from '@/lib/timeRange'
 import { SmartRoutingTab } from '@/components/SmartRoutingTab'
+import { GatewaySpendTab } from '@/components/GatewaySpendTab'
 import { MigrationHelper } from '@/components/MigrationHelper'
 import { RefreshButton } from '@/components/RefreshButton'
 import { formatAsOf } from '@/lib/formatters'
@@ -71,12 +74,14 @@ import {
   Tag,
   Shuffle,
   ArrowRightLeft,
+  Receipt,
 } from 'lucide-react'
 
 /* ── tab definitions ─────────────────────────────────────────── */
 const baseTabs = [
   { id: 'services', label: 'Services', icon: Layers },
   { id: 'unity', label: 'Usage', icon: Activity },
+  { id: 'spend', label: 'Spend', icon: Receipt },
   { id: 'coding', label: 'Coding Agents', icon: Terminal },
   { id: 'routing', label: 'Smart Routing', icon: Shuffle },
   { id: 'performance', label: 'Performance', icon: Gauge },
@@ -103,7 +108,7 @@ function fmtCost(v: number): string {
 
 
 
-type TabId = 'services' | 'unity' | 'coding' | 'routing' | 'performance' | 'budgets' | 'migration'
+type TabId = 'services' | 'unity' | 'spend' | 'coding' | 'routing' | 'performance' | 'budgets' | 'migration'
 
 export default function AIGatewayPage() {
   // Deep links such as /ai-gateway?tab=unity (used by the Tools and AgentDetail pages).
@@ -122,6 +127,8 @@ export default function AIGatewayPage() {
   const range = { start: time.range.start, end: time.range.end, days: time.range.days }
   const grain = time.range.grain
   const setGrain = (g: Grain) => time.setState({ ...time.state, grain: g })
+  // Spend reads the request-level cost cache (12 months), so it has its own range.
+  const spendTime = useTimeRange('gateway-spend', { preset: 'last28', grain: 'day' }, 365)
 
   const tabs = baseTabs
 
@@ -147,6 +154,10 @@ export default function AIGatewayPage() {
           {(activeTab === 'unity' || activeTab === 'coding') && (
             <TimeRangePicker state={time.state} onChange={time.setState} range={time.range} maxDays={30}
               historyNote="Unity Gateway usage, coding sessions and daily activity are cached for 30 days." />
+          )}
+          {activeTab === 'spend' && (
+            <TimeRangePicker state={spendTime.state} onChange={spendTime.setState} range={spendTime.range} maxDays={365}
+              historyNote="Request-level cost is kept for 12 months, from the day the Unity Gateway cost table started." />
           )}
           {activeTab === 'routing' && <GrainToggle grain={grain} onChange={setGrain} />}
           <RefreshButton
@@ -202,6 +213,11 @@ export default function AIGatewayPage() {
           <UsageExplorerSection range={range} grain={grain} />
           <RequestTagCoverageCard />
         </div>
+      )}
+
+      {/* Spend — actual request cost (system.ai_gateway.cost) */}
+      {activeTab === 'spend' && (
+        <GatewaySpendTab range={{ start: spendTime.range.start, end: spendTime.range.end }} grain={spendTime.range.grain} />
       )}
 
       {/* Coding agents — session_metadata */}
@@ -446,6 +462,8 @@ function BudgetsTab() {
         </CardContent>
       </Card>
 
+      <BudgetGatewaySpendCard />
+
       {editing && (
         <BudgetFormModal
           mode={editing.mode}
@@ -486,6 +504,59 @@ function sanitizeAlert(a: any) {
       ...(ac.target ? { target: ac.target } : {}),
     })),
   }
+}
+
+/** Month-to-date spend the gateway itself attributed to each budget (system.ai_gateway.cost
+ *  budget_ids) — minutes fresh, unlike billing-based "Spent (MTD)" above. */
+function BudgetGatewaySpendCard() {
+  const today = new Date()
+  const monthStart = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1)).toISOString().slice(0, 10)
+  const { data } = useBudgetSpend({ start: monthStart, end: today.toISOString().slice(0, 10) })
+  const rows = data?.budgets ?? []
+  if (!rows.length) return null
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">Gateway Spend by Budget (month to date)</CardTitle>
+        <p className="text-[11px] text-gray-400 dark:text-gray-500 max-w-3xl">
+          Spend Unity Gateway attributed to each budget, from the request-level cost table (list price; estimated provider
+          cost for external models). A request counts toward every budget whose scope matches it, so these don’t add up
+          to total spend.{data?.scoped ? ' Only spend from the workspaces you administer.' : ''}
+          {rows.some((r) => !r.display_name) && ' Budgets show their id when the discovery job can’t read the account budget list.'}
+        </p>
+      </CardHeader>
+      <CardContent className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead className="border-b dark:border-gray-700 text-left text-xs text-gray-500">
+            <tr>
+              <th className="py-2 px-2">Budget</th><th className="py-2 px-2 text-right">Spend</th>
+              <th className="py-2 px-2 text-right">Cap</th><th className="py-2 px-2 text-right">% of cap</th>
+              <th className="py-2 px-2 text-right">Requests</th><th className="py-2 px-2">Action</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.map((r) => {
+              const pct = r.limit_usd ? (r.spend_usd * 100) / r.limit_usd : null
+              return (
+                <tr key={r.budget_id} className="border-b border-gray-100 dark:border-gray-700/50">
+                  <td className="py-1.5 px-2">
+                    {r.display_name ?? <span className="font-mono text-xs text-gray-500">{r.budget_id}</span>}
+                  </td>
+                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtUsd(r.spend_usd)}</td>
+                  <td className="py-1.5 px-2 text-right tabular-nums">{r.limit_usd ? fmtUsd(r.limit_usd) : '—'}</td>
+                  <td className={`py-1.5 px-2 text-right tabular-nums ${pct !== null && pct >= 100 ? 'text-red-600 font-semibold' : pct !== null && pct >= 80 ? 'text-amber-600' : ''}`}>
+                    {pct === null ? '—' : `${pct.toFixed(0)}%`}
+                  </td>
+                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(r.requests)}</td>
+                  <td className="py-1.5 px-2 text-xs">{r.display_name ? (r.enforce ? 'Blocks at cap' : 'Alerts only') : '—'}</td>
+                </tr>
+              )
+            })}
+          </tbody>
+        </table>
+      </CardContent>
+    </Card>
+  )
 }
 
 function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
@@ -1122,7 +1193,8 @@ function UsageExplorerSection({ range, grain }: { range: GwRange; grain: Grain }
             ))}
           </div>
           {data?.by_creator && (
-            <ModelCreatorCard totals={data.by_creator.totals} trend={data.by_creator.trend} grain={grain} />
+            <ModelCreatorCard totals={data.by_creator.totals} trend={data.by_creator.trend} grain={grain}
+              subtitle={`Anthropic, OpenAI, Google, xAI, open-source and other models, by the model the gateway routed to. ${spendSourceNote(data.spend_source, data.filters.start_date)}`} />
           )}
           <Card>
             <CardHeader><CardTitle className="text-sm">Top Services</CardTitle></CardHeader>
@@ -1195,6 +1267,7 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
     </CardContent></Card>
   }
   const t = data.totals
+  const spendCol = spendLabel(data.spend_source, range.start)
   const trendSessions = rollupTimestamps(data.trend.map((r) => ({ timestamp: r.usage_date, value: r.sessions })), grain)
   const trendCost = rollupTimestamps(data.trend.map((r) => ({ timestamp: r.usage_date, value: Math.round(r.est_cost_usd * 100) / 100 })), grain)
   return (
@@ -1202,15 +1275,15 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
         <KpiCard title={`Session-days (${range.days}d)`} value={fmtCompact(t.session_days)} />
         <KpiCard title="Requests" value={fmtCompact(t.requests)} />
-        <KpiCard title="Est. Spend" value={fmtUsd(t.est_cost_usd)} />
+        <KpiCard title={spendCol} value={fmtUsd(t.est_cost_usd)} />
         <KpiCard title="Reasoning Tokens" value={fmtCompact(t.reasoning_tokens)} />
         <KpiCard title="Harnesses" value={t.harnesses ?? 0} format="number" />
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <Card><CardHeader><CardTitle className="text-sm">{grain === 'day' ? 'Sessions per Day' : `Session-days per ${perGrain(grain)}`}</CardTitle></CardHeader>
           <CardContent><LineChart data={trendSessions} name={grain === 'day' ? 'Sessions' : 'Session-days'} color={DB_CHART.primary} height={220} grain={grain} valueFormatter={(v) => fmtCompact(Number(v))} /></CardContent></Card>
-        <Card><CardHeader><CardTitle className="text-sm">Estimated Spend per {grain === 'day' ? 'Day' : grain === 'week' ? 'Week' : 'Month'}</CardTitle></CardHeader>
-          <CardContent><LineChart data={trendCost} name="Est. $" color={DB_CHART.success} height={220} valueFormatter={(v) => fmtUsd(Number(v))} grain={grain} /></CardContent></Card>
+        <Card><CardHeader><CardTitle className="text-sm">{spendCol} per {grain === 'day' ? 'Day' : grain === 'week' ? 'Week' : 'Month'}</CardTitle></CardHeader>
+          <CardContent><LineChart data={trendCost} name={spendCol} color={DB_CHART.success} height={220} valueFormatter={(v) => fmtUsd(Number(v))} grain={grain} /></CardContent></Card>
       </div>
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <Card className="lg:col-span-2">
@@ -1239,9 +1312,9 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
       </div>
       <Card>
         <CardHeader>
-          <CardTitle className="text-sm">Top Sessions by Estimated Spend</CardTitle>
+          <CardTitle className="text-sm">Top Sessions by Spend</CardTitle>
           <p className="text-[11px] text-gray-400 dark:text-gray-500">
-            Estimated = session tokens × a blended $/token per gateway endpoint from attributed billing (system.billing.usage). Top 200 sessions active in this date range.
+            {spendSourceNote(data.spend_source, range.start)} Top 200 sessions active in this date range.
           </p>
         </CardHeader>
         <CardContent>
@@ -1255,7 +1328,7 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
                   <SortableHeader label="Requests" sortKey="requests" current={sort} onToggle={toggle} align="right" />
                   <SortableHeader label="Subagents" sortKey="subagents" current={sort} onToggle={toggle} align="right" />
                   <SortableHeader label="Tokens" sortKey="input_tokens" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Est. $" sortKey="est_cost_usd" current={sort} onToggle={toggle} align="right" />
+                  <SortableHeader label={spendCol} sortKey="est_cost_usd" current={sort} onToggle={toggle} align="right" />
                   <SortableHeader label="Last Seen" sortKey="last_seen" current={sort} onToggle={toggle} />
                 </tr>
               </thead>
