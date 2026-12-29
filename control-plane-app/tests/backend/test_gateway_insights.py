@@ -623,3 +623,16 @@ class TestUsageFields:
         assert f["billed_usd"] == 45.5 and f["error_rate_pct"] == 2.0 and f["pages_failed"] == 3
         assert out["by_function"][1]["function_name"] == "AI_SEARCH" and out["by_function"][1]["requests"] == 0
         assert out["totals"]["billed_usd"] == 46.5 and out["totals"]["functions"] == 1
+
+
+def test_coding_sessions_model_mix():
+    from backend.services import gateway_insights_service as g
+    rec = _Recorder({"FROM uag_coding_model_daily": [
+        {"usage_date": date(2026, 12, 20), "coding_agent": "claude-code", "model": "gpt-6-3-astra",
+         "model_creator": "OpenAI", "sessions": 3, "requests": 40, "tokens": 900, "usd": 1.23456}]})
+    with patch(f"{SVC}.execute_query", rec):
+        out = g.get_coding_sessions(allowed_workspace_ids=None)
+    assert out["mix"] == [{"usage_date": "2026-12-20", "coding_agent": "claude-code", "model": "gpt-6-3-astra",
+                           "model_creator": "OpenAI", "sessions": 3, "requests": 40, "tokens": 900,
+                           "est_cost_usd": 1.2346}]
+    assert g.get_coding_sessions(allowed_workspace_ids=["ws1"])["mix"] == []

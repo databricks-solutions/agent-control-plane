@@ -1090,6 +1090,32 @@ _queue_snapshot("n_coding_daily", f"""
     "input_tokens BIGINT, output_tokens BIGINT, reasoning_tokens BIGINT, est_cost_usd DOUBLE",
     "Coding sessions daily")
 
+# 4b. Coding-agent traffic per day × harness × model (Coding Agents › mix over time):
+#     which models each harness sends to (Claude Code also routes to GPT / Gemini / GLM
+#     models through the gateway). sessions = distinct sessions that day using that model.
+_queue_snapshot("n_coding_models", f"""
+    WITH {_RATE_CTE}
+    SELECT CAST(CAST(u.event_time AS DATE) AS STRING)                    AS usage_date,
+           COALESCE(CAST(u.workspace_id AS STRING), '')                 AS workspace_id,
+           COALESCE(u.session_metadata.coding_agent, 'unknown')         AS coding_agent,
+           COALESCE(u.destination_model, 'unknown')                     AS model,
+           {_creator_case("COALESCE(u.destination_model, '')")}         AS model_creator,
+           COUNT(DISTINCT u.session_metadata.client_session_id)         AS sessions,
+           COUNT(DISTINCT u.requester)                                  AS users,
+           COUNT(*)                                                     AS requests,
+           COALESCE(SUM(u.input_tokens), 0)                             AS input_tokens,
+           COALESCE(SUM(u.output_tokens), 0)                            AS output_tokens,
+           ROUND(COALESCE(SUM({_spend('u.', _EP_EST)}), 0), 4)          AS est_cost_usd
+    FROM {UAG_SRC} u
+    LEFT JOIN rate r ON r.endpoint_id = u.endpoint_id
+    WHERE u.event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
+      AND u.session_metadata.client_session_id IS NOT NULL
+    GROUP BY 1, 2, 3, 4
+""", T("uag_coding_model_daily"),
+    "usage_date STRING, workspace_id STRING, coding_agent STRING, model STRING, model_creator STRING, sessions BIGINT, "
+    "users BIGINT, requests BIGINT, input_tokens BIGINT, output_tokens BIGINT, est_cost_usd DOUBLE",
+    "Coding agents by model daily")
+
 # 5. Top sessions by estimated spend (session drilldown).
 _queue_snapshot("n_coding_top", f"""
     WITH {_RATE_CTE},
@@ -1977,6 +2003,7 @@ _run_snapshot_queue()
 
 parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_activity": n_activity,
                  "coding_sessions_daily": n_coding_daily, "coding_sessions_top": n_coding_top,
+                 "coding_model_daily": n_coding_models,
                  "service_unit_cost": n_unit, "cost_by_service_tag": n_tag_cost,
                  "model_performance": n_perf, "skill_usage": n_skills, "skill_users": n_skill_users,
                  "token_efficiency": n_token_eff, "request_tag_coverage": n_tag_cov,

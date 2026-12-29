@@ -1000,6 +1000,9 @@ export interface CodingSessions {
     output_tokens: number; reasoning_tokens: number; est_cost_usd: number; peak_daily_users: number
   }>
   top_sessions: CodingSessionRow[]
+  /** Harness × model per day (sessions = distinct sessions that day using the model). */
+  mix?: Array<{ usage_date: string; coding_agent: string; model: string; model_creator: string
+    sessions: number; requests: number; tokens: number; est_cost_usd: number }>
   spend_source?: SpendSource
 }
 

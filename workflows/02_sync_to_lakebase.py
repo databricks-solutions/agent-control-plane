@@ -2815,6 +2815,14 @@ _PARITY = [
     # December 2026 usage fields — workflow 11, 30d daily: budget-denied requests, delegated
     # requests (run_by ≠ run_as), AI Functions (usage, callers, billed spend) and
     # requesters by calling source.
+    ("uag_coding_model_daily", f"""CREATE TABLE IF NOT EXISTS uag_coding_model_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', coding_agent TEXT NOT NULL,
+        model TEXT NOT NULL, model_creator TEXT, sessions BIGINT DEFAULT 0, users BIGINT DEFAULT 0,
+        requests BIGINT DEFAULT 0, input_tokens BIGINT DEFAULT 0, output_tokens BIGINT DEFAULT 0,
+        est_cost_usd DOUBLE PRECISION DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, coding_agent, model))""",
+     ["usage_date", "workspace_id", "coding_agent", "model", "model_creator", "sessions", "users", "requests",
+      "input_tokens", "output_tokens", "est_cost_usd", "discovered_at"]),
     ("uag_budget_denied_daily", f"""CREATE TABLE IF NOT EXISTS uag_budget_denied_daily (
         usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', requester TEXT NOT NULL DEFAULT '',
         service_name TEXT NOT NULL DEFAULT '', source TEXT NOT NULL DEFAULT '', requests BIGINT DEFAULT 0,

@@ -40,6 +40,7 @@ import { TimeRangePicker } from '@/components/TimeRangePicker'
 import { GRAINS, useTimeRange, rollupTimestamps, type Grain } from '@/lib/timeRange'
 import { SmartRoutingTab } from '@/components/SmartRoutingTab'
 import { GatewaySpendTab } from '@/components/GatewaySpendTab'
+import { CodingMixCard } from '@/components/CodingMixCard'
 import { AiFunctionsTab, BudgetDenialsCard, DelegationCard, UsersBySourceCard } from '@/components/GatewayUsageFields'
 import { MigrationHelper } from '@/components/MigrationHelper'
 import { RefreshButton } from '@/components/RefreshButton'
@@ -1277,8 +1278,6 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
   }
   const t = data.totals
   const spendCol = spendLabel(data.spend_source, range.start)
-  const trendSessions = rollupTimestamps(data.trend.map((r) => ({ timestamp: r.usage_date, value: r.sessions })), grain)
-  const trendCost = rollupTimestamps(data.trend.map((r) => ({ timestamp: r.usage_date, value: Math.round(r.est_cost_usd * 100) / 100 })), grain)
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
@@ -1288,12 +1287,7 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
         <KpiCard title="Reasoning Tokens" value={fmtCompact(t.reasoning_tokens)} />
         <KpiCard title="Harnesses" value={t.harnesses ?? 0} format="number" />
       </div>
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card><CardHeader><CardTitle className="text-sm">{grain === 'day' ? 'Sessions per Day' : `Session-days per ${perGrain(grain)}`}</CardTitle></CardHeader>
-          <CardContent><LineChart data={trendSessions} name={grain === 'day' ? 'Sessions' : 'Session-days'} color={DB_CHART.primary} height={220} grain={grain} valueFormatter={(v) => fmtCompact(Number(v))} /></CardContent></Card>
-        <Card><CardHeader><CardTitle className="text-sm">{spendCol} per {grain === 'day' ? 'Day' : grain === 'week' ? 'Week' : 'Month'}</CardTitle></CardHeader>
-          <CardContent><LineChart data={trendCost} name={spendCol} color={DB_CHART.success} height={220} valueFormatter={(v) => fmtUsd(Number(v))} grain={grain} /></CardContent></Card>
-      </div>
+      <CodingMixCard mix={data.mix ?? []} grain={grain} spendLabel={spendCol} />
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <Card className="lg:col-span-2">
           <CardHeader><CardTitle className="text-sm">By Harness &amp; Surface</CardTitle></CardHeader>

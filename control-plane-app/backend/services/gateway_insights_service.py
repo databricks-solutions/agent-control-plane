@@ -255,10 +255,10 @@ def get_daily_activity(allowed_workspace_ids: Optional[List[str]] = None,
 def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None,
                         start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
     """Coding-agent sessions (session_metadata): daily trend, harness × surface mix,
-    and the top sessions by estimated spend, within [start_date, end_date] (the
+    harness × model per day (`mix`), and the top sessions by estimated spend, within [start_date, end_date] (the
     cache holds the last 30 days)."""
     if allowed_workspace_ids is not None:
-        return {"restricted": True, "totals": {}, "trend": [], "by_harness": [], "top_sessions": []}
+        return {"restricted": True, "totals": {}, "trend": [], "by_harness": [], "top_sessions": [], "mix": []}
     from backend.utils.time_window import resolve_window
     w = resolve_window(start_date, end_date, 30, max_days=30)
     # first_seen / last_seen are ISO text: compare their date prefix (empty never fails)
@@ -294,6 +294,17 @@ def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None,
                   AND LEFT(COALESCE(first_seen, ''), 10) <= %(hi_s)s
                 ORDER BY est_cost_usd DESC, requests DESC LIMIT 200""",
              win, "top coding sessions")
+    # Harness × model per day, for the stacked mix charts (by model, creator or harness).
+    mix = [{"usage_date": str(r["usage_date"]), "coding_agent": r.get("coding_agent") or "unknown",
+            "model": r.get("model") or "unknown", "model_creator": r.get("model_creator") or "Other",
+            "sessions": _int(r.get("sessions")), "requests": _int(r.get("requests")),
+            "tokens": _int(r.get("tokens")), "est_cost_usd": round(_num(r.get("usd")), 4)}
+           for r in _q("""SELECT usage_date, coding_agent, model, MAX(model_creator) AS model_creator,
+                                 SUM(sessions) AS sessions, SUM(requests) AS requests,
+                                 SUM(input_tokens) + SUM(output_tokens) AS tokens, SUM(est_cost_usd) AS usd
+                          FROM uag_coding_model_daily
+                          WHERE usage_date BETWEEN %(lo)s AND %(hi)s
+                          GROUP BY 1, 2, 3 ORDER BY 1""", win, "coding agents by model")]
     by_harness = sorted(harness.values(), key=lambda h: -h["requests"])
     for h in by_harness:
         h["est_cost_usd"] = round(h["est_cost_usd"], 2)
@@ -313,6 +324,7 @@ def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None,
         "window": {"start": str(w.start), "end": str(w.end), "days": w.days},
         "by_harness": by_harness,
         "top_sessions": [{**r, "est_cost_usd": round(_num(r.get("est_cost_usd")), 4)} for r in top],
+        "mix": mix,
         "spend_source": get_spend_source(),
     }
 
