@@ -43,6 +43,7 @@ import { useChartColor } from '@/lib/useChartColor'
 import { SmartRoutingTab } from '@/components/SmartRoutingTab'
 import { GatewaySpendTab } from '@/components/GatewaySpendTab'
 import { CodingMixCard } from '@/components/CodingMixCard'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { AiFunctionsTab, BudgetDenialsCard, DelegationCard, UsersBySourceCard } from '@/components/GatewayUsageFields'
 import { MigrationHelper } from '@/components/MigrationHelper'
 import { RefreshButton } from '@/components/RefreshButton'
@@ -566,31 +567,19 @@ function BudgetGatewaySpendCard({ range, grain }: { range: { start: string; end:
           <StackedBarChart data={chartRows} nameKey="period" series={series} colors={colors} height={240}
             valueFormatter={(v) => fmtUsd(Number(v))} showTotals={chartRows.length <= 31} />
         )}
-        <div className="overflow-x-auto">
-          <table className="w-full text-sm">
-            <thead className="border-b dark:border-gray-700 text-left text-xs text-gray-500">
-              <tr>
-                <th className="py-2 px-2">Budget</th><th className="py-2 px-2 text-right">Spend</th>
-                <th className="py-2 px-2 text-right">Cap</th><th className="py-2 px-2">Period</th>
-                <th className="py-2 px-2 text-right">Requests</th><th className="py-2 px-2">Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {rows.map((r) => (
-                <tr key={r.budget_id} className="border-b border-gray-100 dark:border-gray-700/50">
-                  <td className="py-1.5 px-2">
-                    {r.display_name ?? <span className="font-mono text-xs text-gray-500">{r.budget_id}</span>}
-                  </td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtUsd(r.spend_usd)}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{r.limit_usd ? fmtUsd(r.limit_usd) : '—'}</td>
-                  <td className="py-1.5 px-2 text-xs text-gray-500">{r.time_period ? r.time_period.toLowerCase() : '—'}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(r.requests)}</td>
-                  <td className="py-1.5 px-2 text-xs">{r.display_name ? (r.enforce ? 'Blocks at cap' : 'Alerts only') : '—'}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <SortablePagedTable rows={rows} defaultSort="spend_usd" rowKey={(r) => r.budget_id}
+          search={(r) => `${r.display_name ?? ''} ${r.budget_id}`} searchPlaceholder="Search budgets…"
+          filter={{ value: (r) => (r.display_name ? (r.enforce ? 'Blocks at cap' : 'Alerts only') : 'Unknown') }}
+          columns={[
+            { key: 'display_name', label: 'Budget', sortValue: (r) => r.display_name ?? r.budget_id,
+              render: (r) => r.display_name ?? <span className="font-mono text-xs text-gray-500">{r.budget_id}</span> },
+            { key: 'spend_usd', label: 'Spend', align: 'right', render: (r) => fmtUsd(r.spend_usd) },
+            { key: 'limit_usd', label: 'Cap', align: 'right', render: (r) => (r.limit_usd ? fmtUsd(r.limit_usd) : '—') },
+            { key: 'time_period', label: 'Period', className: 'text-xs text-gray-500', render: (r) => (r.time_period ? r.time_period.toLowerCase() : '—') },
+            { key: 'requests', label: 'Requests', align: 'right', render: (r) => fmtCompact(r.requests) },
+            { key: 'enforce', label: 'Action', className: 'text-xs', sortValue: (r) => (r.display_name ? (r.enforce ? 2 : 1) : 0),
+              render: (r) => (r.display_name ? (r.enforce ? 'Blocks at cap' : 'Alerts only') : '—') },
+          ]} />
       </CardContent>
     </Card>
   )

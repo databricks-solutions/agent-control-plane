@@ -3,8 +3,7 @@ import { Info } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { KpiCard } from '@/components/KpiCard'
 import { StackedBarChart } from '@/components/charts/StackedBarChart'
-import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
-import { TablePagination } from '@/components/TablePagination'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { useGatewayCost, useRequestTagSpend, type GatewayCost, type RangeParams } from '@/api/hooks'
 import { bucketLabel, type Grain } from '@/lib/timeRange'
 import { BRAND } from '@/lib/brand'
@@ -132,74 +131,38 @@ function TokenTypeTable({ data }: { data: GatewayCost }) {
         <CardTitle className="text-sm">What Each Token Type Costs</CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500">Blended across models: spend ÷ tokens of that type.</p>
       </CardHeader>
-      <CardContent className="overflow-x-auto">
-        <table className="w-full text-sm">
-          <thead className="border-b dark:border-gray-700 text-left text-xs text-gray-500">
-            <tr>
-              <th className="py-2 px-2">Token type</th>
-              <th className="py-2 px-2 text-right">Spend</th>
-              <th className="py-2 px-2 text-right">Share</th>
-              <th className="py-2 px-2 text-right">Tokens</th>
-              <th className="py-2 px-2 text-right">$ / 1M tokens</th>
-            </tr>
-          </thead>
-          <tbody>
-            {data.by_token_type.map((t) => (
-              <tr key={t.token_type} className="border-b border-gray-100 dark:border-gray-700/50">
-                <td className="py-1.5 px-2">
-                  <span className="inline-block w-2.5 h-2.5 rounded-sm mr-2 align-middle" style={{ background: TYPE_COLORS[t.token_type] ?? BRAND.grayText }} />
-                  {t.token_type}
-                </td>
-                <td className="py-1.5 px-2 text-right tabular-nums">{fmtUsd(t.spend_usd)}</td>
-                <td className="py-1.5 px-2 text-right tabular-nums">{fmtPct(t.share)}</td>
-                <td className="py-1.5 px-2 text-right tabular-nums">{t.tokens ? fmtCompact(t.tokens) : '—'}</td>
-                <td className="py-1.5 px-2 text-right tabular-nums">{t.usd_per_1m_tokens === null ? '—' : `$${t.usd_per_1m_tokens.toFixed(2)}`}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <CardContent>
+        <SortablePagedTable rows={data.by_token_type} defaultSort="spend_usd" rowKey={(t) => t.token_type} columns={[
+          { key: 'token_type', label: 'Token type', render: (t) => (
+            <><span className="inline-block w-2.5 h-2.5 rounded-sm mr-2 align-middle" style={{ background: TYPE_COLORS[t.token_type] ?? BRAND.grayText }} />{t.token_type}</>) },
+          { key: 'spend_usd', label: 'Spend', align: 'right', render: (t) => fmtUsd(t.spend_usd) },
+          { key: 'share', label: 'Share', align: 'right', render: (t) => fmtPct(t.share) },
+          { key: 'tokens', label: 'Tokens', align: 'right', render: (t) => (t.tokens ? fmtCompact(t.tokens) : '—') },
+          { key: 'usd_per_1m_tokens', label: '$ / 1M tokens', align: 'right',
+            render: (t) => (t.usd_per_1m_tokens === null ? '—' : `$${t.usd_per_1m_tokens.toFixed(2)}`) },
+        ]} />
       </CardContent>
     </Card>
   )
 }
 
 function ModelSpendTable({ data }: { data: GatewayCost }) {
-  const { sort, toggle } = useSort<string>('spend_usd', 'desc')
-  const rows = useMemo(() => sortRows(data.by_model, sort, (r, k) =>
-    k === 'model' || k === 'creator' ? String((r as any)[k] || '').toLowerCase() : Number((r as any)[k] ?? -Infinity)),
-  [data.by_model, sort])
   return (
     <Card>
       <CardHeader>
         <CardTitle className="text-sm">Spend by Model</CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500">Top 25 models in this range.</p>
       </CardHeader>
-      <CardContent className="overflow-x-auto">
-        <table className="w-full text-sm">
-          <thead className="border-b dark:border-gray-700">
-            <tr>
-              <SortableHeader label="Model" sortKey="model" current={sort} onToggle={toggle} />
-              <SortableHeader label="Creator" sortKey="creator" current={sort} onToggle={toggle} />
-              <SortableHeader label="Spend" sortKey="spend_usd" current={sort} onToggle={toggle} align="right" />
-              <SortableHeader label="Share" sortKey="share" current={sort} onToggle={toggle} align="right" />
-              <SortableHeader label="Long context" sortKey="long_ctx_spend_usd" current={sort} onToggle={toggle} align="right" />
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((m) => (
-              <tr key={m.model} className="border-b border-gray-100 dark:border-gray-700/50">
-                <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[240px]" title={m.model}>{m.model}</td>
-                <td className="py-1.5 px-2 text-xs">
-                  <span className="inline-block w-2 h-2 rounded-full mr-1.5 align-middle" style={{ background: MODEL_CREATOR_COLORS[m.creator] ?? BRAND.grayText }} />
-                  {m.creator}
-                </td>
-                <td className="py-1.5 px-2 text-right tabular-nums">{fmtUsd(m.spend_usd)}</td>
-                <td className="py-1.5 px-2 text-right tabular-nums">{fmtPct(m.share)}</td>
-                <td className="py-1.5 px-2 text-right tabular-nums">{m.long_ctx_spend_usd ? fmtUsd(m.long_ctx_spend_usd) : '—'}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
+      <CardContent>
+        <SortablePagedTable rows={data.by_model} defaultSort="spend_usd" rowKey={(m) => m.model}
+          search={(m) => m.model} searchPlaceholder="Search models…" filter={{ value: (m) => m.creator }} columns={[
+          { key: 'model', label: 'Model', className: 'font-mono text-xs truncate max-w-[240px]', render: (m) => <span title={m.model}>{m.model}</span> },
+          { key: 'creator', label: 'Creator', className: 'text-xs', render: (m) => (
+            <><span className="inline-block w-2 h-2 rounded-full mr-1.5 align-middle" style={{ background: MODEL_CREATOR_COLORS[m.creator] ?? BRAND.grayText }} />{m.creator}</>) },
+          { key: 'spend_usd', label: 'Spend', align: 'right', render: (m) => fmtUsd(m.spend_usd) },
+          { key: 'share', label: 'Share', align: 'right', render: (m) => fmtPct(m.share) },
+          { key: 'long_ctx_spend_usd', label: 'Long context', align: 'right', render: (m) => (m.long_ctx_spend_usd ? fmtUsd(m.long_ctx_spend_usd) : '—') },
+        ]} />
       </CardContent>
     </Card>
   )
@@ -209,8 +172,6 @@ function ModelSpendTable({ data }: { data: GatewayCost }) {
 function RequestTagSpendCard({ range }: { range: RangeParams }) {
   const [key, setKey] = useState('')
   const { data, isFetching } = useRequestTagSpend(range, null, key || undefined)
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
   if (!data) return null
   const keys = data.keys
   const clipped = data.window.start_date > range.start
@@ -231,7 +192,7 @@ function RequestTagSpendCard({ range }: { range: RangeParams }) {
           </div>
           <select
             className="h-8 rounded-md border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-2 text-xs"
-            value={key} onChange={(e) => { setKey(e.target.value); setPage(0) }} aria-label="Request tag key"
+            value={key} onChange={(e) => setKey(e.target.value)} aria-label="Request tag key"
           >
             <option value="">All tag keys</option>
             {keys.map((k) => <option key={k.tag_key} value={k.tag_key}>{k.tag_key}</option>)}
@@ -242,52 +203,24 @@ function RequestTagSpendCard({ range }: { range: RangeParams }) {
         {keys.length === 0 ? (
           <p className="py-6 text-center text-sm text-gray-400">No requests carried request tags in this range.</p>
         ) : !key ? (
-          <table className="w-full text-sm">
-            <thead className="border-b dark:border-gray-700 text-left text-xs text-gray-500">
-              <tr>
-                <th className="py-2 px-2">Tag key</th><th className="py-2 px-2 text-right">Values</th>
-                <th className="py-2 px-2 text-right">Requests</th><th className="py-2 px-2 text-right">Tokens</th>
-                <th className="py-2 px-2 text-right">Spend</th>
-              </tr>
-            </thead>
-            <tbody>
-              {keys.slice(page * pageSize, (page + 1) * pageSize).map((k) => (
-                <tr key={k.tag_key} className="border-b border-gray-100 dark:border-gray-700/50 cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800/50"
-                  onClick={() => { setKey(k.tag_key); setPage(0) }}>
-                  <td className="py-1.5 px-2 font-mono text-xs text-blue-600 dark:text-blue-400">{k.tag_key}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{k.values.toLocaleString()}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(k.requests)}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(k.tokens)}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtUsd(k.spend_usd)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <SortablePagedTable rows={keys} defaultSort="spend_usd" rowKey={(k) => k.tag_key}
+            search={(k) => k.tag_key} searchPlaceholder="Search tag keys…" onRowClick={(k) => setKey(k.tag_key)} columns={[
+            { key: 'tag_key', label: 'Tag key', className: 'font-mono text-xs text-blue-600 dark:text-blue-400' },
+            { key: 'values', label: 'Values', align: 'right', render: (k) => k.values.toLocaleString() },
+            { key: 'requests', label: 'Requests', align: 'right', render: (k) => fmtCompact(k.requests) },
+            { key: 'tokens', label: 'Tokens', align: 'right', render: (k) => fmtCompact(k.tokens) },
+            { key: 'spend_usd', label: 'Spend', align: 'right', render: (k) => fmtUsd(k.spend_usd) },
+          ]} />
         ) : (
-          <table className="w-full text-sm">
-            <thead className="border-b dark:border-gray-700 text-left text-xs text-gray-500">
-              <tr>
-                <th className="py-2 px-2">{key} =</th><th className="py-2 px-2 text-right">Requests</th>
-                <th className="py-2 px-2 text-right">Tokens</th><th className="py-2 px-2 text-right">Spend</th>
-                <th className="py-2 px-2 text-right">Share of key</th>
-              </tr>
-            </thead>
-            <tbody>
-              {data.values.slice(page * pageSize, (page + 1) * pageSize).map((v) => (
-                <tr key={v.tag_value} className="border-b border-gray-100 dark:border-gray-700/50">
-                  <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[320px]" title={v.tag_value}>{v.tag_value || '(empty)'}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(v.requests)}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(v.tokens)}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtUsd(v.spend_usd)}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtPct(v.share)}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        )}
-        {keys.length > 0 && (
-          <TablePagination page={page} totalItems={key ? data.values.length : keys.length} pageSize={pageSize}
-            onPageChange={setPage} onPageSizeChange={setPageSize} />
+          <SortablePagedTable rows={data.values} defaultSort="spend_usd" rowKey={(v) => v.tag_value}
+            search={(v) => v.tag_value} searchPlaceholder="Search values…" columns={[
+            { key: 'tag_value', label: `${key} =`, className: 'font-mono text-xs truncate max-w-[320px]',
+              render: (v) => <span title={v.tag_value}>{v.tag_value || '(empty)'}</span> },
+            { key: 'requests', label: 'Requests', align: 'right', render: (v) => fmtCompact(v.requests) },
+            { key: 'tokens', label: 'Tokens', align: 'right', render: (v) => fmtCompact(v.tokens) },
+            { key: 'spend_usd', label: 'Spend', align: 'right', render: (v) => fmtUsd(v.spend_usd) },
+            { key: 'share', label: 'Share of key', align: 'right', render: (v) => fmtPct(v.share) },
+          ]} />
         )}
         {key && data.truncated && <p className="text-[11px] text-gray-400 mt-2">Showing the 100 values with the most spend.</p>}
       </CardContent>
