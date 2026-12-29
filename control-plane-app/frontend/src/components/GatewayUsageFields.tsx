@@ -84,12 +84,12 @@ export function AiFunctionsTab({ range, grain }: { range: RangeParams; grain: Gr
           on a serving endpoint bills as that endpoint’s model, so it shows no spend here. Billing lags usage by a few hours.
         </Note>
       </div>
-      <AiFunctionTrend data={data} grain={grain} />
-      <AiFunctionTable data={data} />
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-6">
+        <div className="xl:col-span-2"><AiFunctionTrend data={data} grain={grain} /></div>
         <AiFunctionContexts data={data} />
-        <div className="xl:col-span-2"><AiFunctionCallers data={data} /></div>
       </div>
+      <AiFunctionTable data={data} />
+      <AiFunctionCallers data={data} />
     </div>
   )
 }
