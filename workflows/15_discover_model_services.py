@@ -79,6 +79,9 @@ SERVICES_SCHEMA = StructType([
     StructField("create_time", StringType(), True),
     StructField("update_time", StringType(), True),
     StructField("updated_by", StringType(), True),
+    # Suspend / resume (Dec 2026): the API only sends `suspended` once a service has been
+    # suspended at some point, so a missing field means not suspended.
+    StructField("suspended", BooleanType(), True),
     StructField("discovered_at", TimestampType(), False),
 ])
 
@@ -159,6 +162,7 @@ def _row(s: dict, service_type: str, now):
         _destinations(cfg), len(rls), json.dumps(rls) if rls else "",
         it_name or "", bool(it_enabled) if it_name else None,
         s.get("create_time"), s.get("update_time"), s.get("updated_by") or "",
+        bool(s.get("suspended")),
         now,
     )
 
@@ -225,11 +229,14 @@ def _previous(table: str, schema, where: str = ""):
     if not spark.catalog.tableExists(table):
         return []
     try:
-        cols = [f.name for f in schema.fields]
-        if set(cols) - set(spark.table(table).columns):
+        have = set(spark.table(table).columns)
+        missing = [f for f in schema.fields if f.name not in have]
+        if any(not f.nullable for f in missing):
             print(f"  previous {table} has an older schema — nothing to carry")
             return []
-        return [tuple(r) for r in spark.sql(f"SELECT {', '.join(cols)} FROM {table} {where}").collect()]
+        # a column added since (e.g. `suspended`) is carried as NULL
+        sel = ", ".join(f.name if f.name in have else f"NULL AS {f.name}" for f in schema.fields)
+        return [tuple(r) for r in spark.sql(f"SELECT {sel} FROM {table} {where}").collect()]
     except Exception as exc:  # schema drift on an old table → nothing to carry
         print(f"  could not read previous {table}: {type(exc).__name__}")
         return []
@@ -256,7 +263,182 @@ _write(model_rows, SCHEMA_T, TABLE)
 
 # COMMAND ----------
 
+# MAGIC %md
+# MAGIC ## Skills inventory
+# MAGIC `GET /api/2.1/unity-catalog/skills?parent=schemas/<catalog>.<schema>` lists one
+# MAGIC schema at a time, so every visible schema is scanned in parallel (~2k schemas,
+# MAGIC ~30 s). Usage stays in wf11 (`uag_skill_usage`, from the audit log); this is the
+# MAGIC registered set, so unused skills show up too. If more than 5% of schema calls fail,
+# MAGIC the previous snapshot is kept.
+
+# COMMAND ----------
+
+from concurrent.futures import ThreadPoolExecutor
+
+SKILLS_TABLE = f"{CATALOG}.{SCHEMA}.uc_skills_inventory"
+SKILLS_SCHEMA = StructType([
+    StructField("full_name", StringType(), False),      # catalog.schema.name (= audit fully_qualified_name)
+    StructField("catalog_name", StringType(), True),
+    StructField("schema_name", StringType(), True),
+    StructField("bundle_name", StringType(), True),
+    StructField("description", StringType(), True),
+    StructField("comment", StringType(), True),
+    StructField("owner", StringType(), True),
+    StructField("created_by", StringType(), True),
+    StructField("create_time", StringType(), True),
+    StructField("update_time", StringType(), True),
+    StructField("finalized", BooleanType(), True),      # bundle uploaded (finalize_time set)
+    StructField("delta_shared", BooleanType(), True),   # shared via OpenSharing
+    StructField("discovered_at", TimestampType(), False),
+])
+
+
+def _schema_skills(full_schema: str):
+    """(skills, ok) for one schema, paginated."""
+    out, tok = [], None
+    try:
+        for _ in range(50):
+            params = {"parent": f"schemas/{full_schema}", **({"page_token": tok} if tok else {})}
+            r = requests.get(f"{host}/api/2.1/unity-catalog/skills", headers=headers, params=params, timeout=30)
+            if r.status_code in (403, 404):   # schema gone or not readable: nothing to list
+                return [], True
+            r.raise_for_status()
+            body = r.json()
+            out.extend(body.get("skills") or [])
+            tok = body.get("next_page_token")
+            if not tok:
+                return out, True
+        return out, False
+    except Exception:
+        return [], False
+
+
+skill_rows, skills_status = [], "ok"
+try:
+    schemas = [f"{r.catalog_name}.{r.schema_name}" for r in spark.sql(
+        "SELECT catalog_name, schema_name FROM system.information_schema.schemata "
+        "WHERE schema_name != 'information_schema'").collect()]
+    with ThreadPoolExecutor(16) as ex:
+        results = list(ex.map(_schema_skills, schemas))
+    bad = sum(1 for _, ok in results if not ok)
+    print(f"  skills: scanned {len(schemas)} schemas, {bad} failed")
+    if schemas and bad / len(schemas) > 0.05:
+        raise RuntimeError(f"{bad} of {len(schemas)} schema calls failed")
+    for items, _ in results:
+        for s in items:
+            full = (s.get("name") or "").split("/", 1)[-1]
+            if not full:
+                continue
+            parts = full.split(".")
+            skill_rows.append((
+                full, parts[0] if len(parts) > 2 else None, parts[1] if len(parts) > 2 else None,
+                s.get("bundle_name") or "", s.get("description") or "", s.get("comment") or "",
+                s.get("effective_owner") or "", s.get("created_by") or "",
+                s.get("create_time"), s.get("update_time"),
+                bool(s.get("finalize_time")), bool(s.get("is_delta_shared")), now))
+    _write(skill_rows, SKILLS_SCHEMA, SKILLS_TABLE)
+except Exception as exc:
+    skills_status = f"kept previous ({type(exc).__name__}: {str(exc)[:120]})"
+    print(f"  WARNING: skills inventory not refreshed — {skills_status}")
+    if not spark.catalog.tableExists(SKILLS_TABLE):
+        _write([], SKILLS_SCHEMA, SKILLS_TABLE)
+
+# COMMAND ----------
+
+# MAGIC %md
+# MAGIC ## Guardrail policies (UC service policies)
+# MAGIC Guardrails are UC policies of type SERVICE, attached at metastore / catalog / schema /
+# MAGIC service scope. `system.information_schema.abac_policy_definitions` finds where they are
+# MAGIC attached; `GET /api/2.1/unity-catalog/policies/{type}/{name}` adds mode, phases, rank
+# MAGIC and the guardrail itself. The app maps each policy onto the services in its scope.
+
+# COMMAND ----------
+
+POLICIES_TABLE = f"{CATALOG}.{SCHEMA}.gateway_guardrail_policies"
+POLICIES_SCHEMA = StructType([
+    StructField("policy_id", StringType(), False),
+    StructField("policy_name", StringType(), True),
+    StructField("scope_type", StringType(), True),        # METASTORE | CATALOG | SCHEMA | <service type>
+    StructField("scope_name", StringType(), True),        # '' for metastore, else the full name
+    StructField("for_securable_type", StringType(), True),  # MCP_SERVICE | MODEL_SERVICE | … ('' = any)
+    StructField("mode", StringType(), True),              # ENFORCE | …
+    StructField("phases", StringType(), True),            # comma-joined PRE_CALL / POST_CALL
+    StructField("rank", IntegerType(), True),
+    StructField("guardrail", StringType(), True),         # e.g. "custom: cat.schema.fn"
+    StructField("to_principals", StringType(), True),     # JSON list
+    StructField("except_principals", StringType(), True), # JSON list
+    StructField("managed_by", StringType(), True),
+    StructField("comment", StringType(), True),
+    StructField("created_by", StringType(), True),
+    StructField("updated_at", StringType(), True),
+    StructField("discovered_at", TimestampType(), False),
+])
+
+
+def _guardrail_label(svc: dict) -> str:
+    """Short label for the guardrail in a service policy: the custom SQL function, or the
+    built-in kind (any other key next to rank / phases / mode)."""
+    kinds = [k for k in svc if k not in ("rank", "phases", "mode")]
+    if not kinds:
+        return ""
+    k = kinds[0]
+    v = svc.get(k) or {}
+    fn = ((v.get("sql_function") or {}).get("function_name") or "") if isinstance(v, dict) else ""
+    return f"{k}: {fn.split('/', 1)[-1]}" if fn else k
+
+
+def _policy_row(p: dict):
+    svc = p.get("service") or {}
+    scope_type = (p.get("on_securable_type") or "").upper()
+    upd = p.get("updated_at") or p.get("created_at")
+    return (
+        p.get("id") or "", p.get("name") or "", scope_type,
+        "" if scope_type == "METASTORE" else (p.get("on_securable_fullname") or ""),
+        (p.get("for_securable_type") or "").upper(), svc.get("mode") or "",
+        ",".join(svc.get("phases") or []), svc.get("rank"), _guardrail_label(svc),
+        json.dumps(p.get("to_principals") or []), json.dumps(p.get("except_principals") or []),
+        (p.get("managed_by") or "").replace("POLICY_MANAGED_BY_", ""), p.get("comment") or "",
+        p.get("created_by") or "",
+        datetime.fromtimestamp(upd / 1000, timezone.utc).isoformat() if isinstance(upd, (int, float)) else None,
+        now)
+
+
+policy_rows, policies_status = [], "ok"
+try:
+    scopes = {("metastore", r.name) for r in [w.metastores.summary()]}
+    for r in spark.sql("""SELECT DISTINCT on_securable_type, catalog_name, schema_name, securable_name
+                          FROM system.information_schema.abac_policy_definitions
+                          WHERE policy_type = 'SERVICE'""").collect():
+        t = (r.on_securable_type or "").lower()
+        name = ".".join(x for x in (r.catalog_name, r.schema_name, r.securable_name) if x)
+        if t and name:
+            scopes.add((t, name))
+    seen = set()
+    for t, name in sorted(scopes):
+        r = requests.get(f"{host}/api/2.1/unity-catalog/policies/{t}/{name}", headers=headers, timeout=30)
+        if not r.ok and t not in ("metastore", "catalog", "schema"):
+            # a policy attached to a single service: the path for that type is untested,
+            # so skip it (logged) instead of dropping every container-scope policy
+            print(f"  WARNING: policies on {t} {name}: HTTP {r.status_code} — skipped")
+            continue
+        r.raise_for_status()
+        for p in r.json().get("policies") or []:
+            if p.get("policy_type") == "POLICY_TYPE_SERVICE" and p.get("id") not in seen:
+                seen.add(p.get("id"))
+                policy_rows.append(_policy_row(p))
+    print(f"  guardrail policies: {len(policy_rows)} across {len(scopes)} scopes")
+    _write(policy_rows, POLICIES_SCHEMA, POLICIES_TABLE)
+except Exception as exc:
+    policies_status = f"kept previous ({type(exc).__name__}: {str(exc)[:120]})"
+    print(f"  WARNING: guardrail policies not refreshed — {policies_status}")
+    if not spark.catalog.tableExists(POLICIES_TABLE):
+        _write([], POLICIES_SCHEMA, POLICIES_TABLE)
+
+# COMMAND ----------
+
 result = {"status": "success", "model_service_rows": len(model_rows), "service_rows": len(service_rows),
-          "by_type": counts, "failed_lists": failed, "discovered_at": now.isoformat()}
+          "by_type": counts, "failed_lists": failed, "skills": len(skill_rows), "skills_status": skills_status,
+          "guardrail_policies": len(policy_rows), "policies_status": policies_status,
+          "discovered_at": now.isoformat()}
 print(json.dumps(result, indent=2))
 dbutils.notebook.exit(json.dumps(result))

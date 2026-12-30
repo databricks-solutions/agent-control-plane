@@ -566,14 +566,41 @@ def _range(start_date: Optional[str], end_date: Optional[str], default_days: int
 # ── Skills ───────────────────────────────────────────────────────────────────
 
 def get_skills(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Skill loads / bundle fetches / adopting users (30d, audit aiGatewaySkills)."""
+    """Skill loads / bundle fetches / adopting users (30d, audit aiGatewaySkills), merged
+    with the registered skills (``uc_skills_inventory``, workflow 15) so unused skills
+    show up with zero loads.
+
+    ``registered``: True = listed in UC; False = loaded but not in the inventory (the
+    discovery identity can't see its schema, or it was deleted); None = the inventory
+    isn't synced, so it's unknown."""
     if allowed_workspace_ids is not None:
-        return {"restricted": True, "skills": [], "users": []}
-    skills = _q("""SELECT skill_name, loads, bundle_fetches, users, last_used
-                   FROM uag_skill_usage ORDER BY loads DESC, users DESC LIMIT 500""", {}, "skills")
+        return {"restricted": True, "inventory_available": False, "skills": [], "users": []}
+    usage = _q("""SELECT skill_name, loads, bundle_fetches, users, last_used
+                  FROM uag_skill_usage ORDER BY loads DESC, users DESC LIMIT 500""", {}, "skills")
     users = _q("""SELECT user_name, COUNT(DISTINCT skill_name) AS skills, SUM(loads) AS loads, MAX(last_used) AS last_used
                   FROM uag_skill_users GROUP BY user_name ORDER BY loads DESC LIMIT 200""", {}, "skill users")
-    return {"restricted": False, "skills": skills, "users": users}
+    inv = _try("""SELECT full_name, bundle_name, description, owner, create_time, finalized, delta_shared
+                  FROM uc_skills_inventory ORDER BY full_name LIMIT 5000""", {}, "skills inventory")
+    have_inv = inv is not None
+    by_name = {r.get("full_name"): r for r in (inv or [])}
+    skills = []
+    for u in usage:
+        i = by_name.pop(u.get("skill_name"), None)
+        skills.append({**u, **_skill_meta(i), "registered": (i is not None) if have_inv else None})
+    for name, i in by_name.items():   # registered, no loads in 30 days
+        skills.append({"skill_name": name, "loads": 0, "bundle_fetches": 0, "users": 0, "last_used": None,
+                       **_skill_meta(i), "registered": True})
+    return {"restricted": False, "inventory_available": have_inv,
+            "registered": len(inv or []) if have_inv else None,
+            "unused": sum(1 for s in skills if s["registered"] and not s["loads"]) if have_inv else None,
+            "skills": skills, "users": users}
+
+
+def _skill_meta(i: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    i = i or {}
+    return {"bundle_name": i.get("bundle_name") or "", "description": i.get("description") or "",
+            "owner": i.get("owner") or "", "create_time": i.get("create_time"),
+            "finalized": i.get("finalized"), "delta_shared": bool(i.get("delta_shared"))}
 
 
 # ── Legacy migration readiness (serving traffic NOT routed via Unity Gateway) ─

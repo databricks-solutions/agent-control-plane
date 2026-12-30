@@ -1360,14 +1360,12 @@ def get_gateway_services(allowed_workspace_ids: Optional[List[str]] = None,
     window = window_meta(w, start_date, SERVICE_TRAFFIC_DAYS)
     traffic_visible = allowed_workspace_ids is None
     try:
-        inv = execute_query(
-            """SELECT full_name, service_type, owner, comment, supported_api_types, provider_type,
-                      source_connection, destinations, rate_limit_count, rate_limits,
-                      inference_table, inference_table_enabled, update_time, discovered_at
-               FROM gateway_services_inventory ORDER BY full_name LIMIT 5000""")
+        # SELECT *: a column added later (suspended) is simply absent until the next sync
+        inv = execute_query("SELECT * FROM gateway_services_inventory ORDER BY full_name LIMIT 5000")
     except Exception as exc:
         logger.warning("gateway_services_inventory not available: %s", exc)
         inv = []
+    policies = _guardrail_policies()
     usage: Dict[str, Dict[str, Any]] = {}
     ranged = _service_usage_in_range(w) if traffic_visible else None
     if ranged is not None:
@@ -1410,6 +1408,8 @@ def get_gateway_services(allowed_workspace_ids: Optional[List[str]] = None,
             "inference_table": r.get("inference_table") or "",
             "inference_table_enabled": r.get("inference_table_enabled"),
             "update_time": r.get("update_time"),
+            "suspended": bool(r.get("suspended")),
+            "guardrail_policies": _covering(policies, name, r.get("service_type")) if policies is not None else None,
             "in_inventory": True,
             **_service_traffic(u),
         })
@@ -1420,6 +1420,9 @@ def get_gateway_services(allowed_workspace_ids: Optional[List[str]] = None,
             "full_name": name, "service_type": u.get("service_type"), "owner": "", "comment": "",
             "supported_api_types": [], "provider_type": "", "source_connection": "", "destinations": [],
             "rate_limits": [], "inference_table": "", "inference_table_enabled": None, "update_time": None,
+            "suspended": False,
+            "guardrail_policies": (_covering(policies, name, u.get("service_type"))
+                                   if policies is not None else None),
             "in_inventory": False, **_service_traffic(u),
         })
     services.sort(key=lambda s: (-(s["request_count"] or 0), s["full_name"]))
@@ -1443,9 +1446,57 @@ def get_gateway_services(allowed_workspace_ids: Optional[List[str]] = None,
             "with_inference_table": sum(1 for s in services if s["inference_table"] and s["inference_table_enabled"] is not False),
             "with_traffic": sum(1 for s in services if (s["request_count"] or 0) > 0),
             "throttled": sum(1 for s in services if (s["throttled_count"] or 0) > 0),
+            "suspended": sum(1 for s in services if s["suspended"]),
+            "with_guardrail_policy": (sum(1 for s in services if s["guardrail_policies"])
+                                      if policies is not None else None),
         },
         "services": services,
+        # None = the policies table isn't synced or couldn't be read (coverage unknown)
+        "guardrail_policies": None if policies is None else [
+            {**p, "services": sum(1 for s in services if p["policy_id"] in
+                                  {g["policy_id"] for g in (s["guardrail_policies"] or [])})}
+            for p in policies],
     }
+
+
+# Guardrail policy scope → the services it covers. Scope names are UC full names, so a
+# catalog / schema policy covers every service whose name starts with that prefix.
+_POLICY_COLS = ("policy_id", "policy_name", "scope_type", "scope_name", "for_securable_type", "mode",
+                "phases", "rank", "guardrail", "managed_by", "comment", "updated_at")
+
+
+def _guardrail_policies() -> Optional[List[Dict[str, Any]]]:
+    """UC SERVICE (guardrail) policies from Lakebase (workflow 15), or None when the
+    table isn't there or can't be read, so coverage shows as unknown, not as 'none'."""
+    from backend.database import execute_query
+    try:
+        rows = execute_query(f"SELECT {', '.join(_POLICY_COLS)} FROM gateway_guardrail_policies "
+                             "ORDER BY scope_type, scope_name, rank")
+    except Exception as exc:
+        logger.warning("gateway_guardrail_policies not available: %s", exc)
+        return None
+    return [{c: r.get(c) for c in _POLICY_COLS} for r in rows]
+
+
+def _covering(policies: List[Dict[str, Any]], full_name: str, service_type: Optional[str]) -> List[Dict[str, Any]]:
+    """Policies whose scope contains this service and that target its type."""
+    out = []
+    for p in policies:
+        target = (p.get("for_securable_type") or "").upper()
+        if target and service_type and target != service_type.upper():
+            continue
+        scope_t = (p.get("scope_type") or "").upper()
+        scope = p.get("scope_name") or ""
+        if scope_t == "METASTORE":
+            hit = True
+        elif scope_t in ("CATALOG", "SCHEMA"):
+            hit = bool(scope) and full_name.startswith(scope + ".")
+        else:  # attached to one service
+            hit = scope == full_name
+        if hit:
+            out.append({"policy_id": p["policy_id"], "policy_name": p.get("policy_name"),
+                        "mode": p.get("mode"), "scope_type": scope_t})
+    return out
 
 
 def _service_traffic(u: Dict[str, Any]) -> Dict[str, Any]:
