@@ -1189,6 +1189,51 @@ export function useMcpHealth(range: RangeParams) {
   })
 }
 
+/* ── Coding Agents › depth (P4) ─────────────────────────────────── */
+
+export interface CodingDepthHarness {
+  harness: string
+  /** Raw coding_agent values folded into this family (e.g. copilot, copilot-cli). */
+  variants: string[]
+  /** False when the harness sends no session id: per-session figures don't exist (not 0). */
+  has_sessions: boolean
+  users: number; avg_daily_users: number | null; peak_daily_users: number | null
+  sessions: number | null; sessions_per_user: number | null; requests: number; tokens: number
+  tokens_per_session_median: number | null; cost_usd: number | null
+  cost_per_session_median: number | null; cost_per_session_p90: number | null
+  subagent_session_pct: number | null; models: number | null; top_model: string | null
+}
+
+export interface CodingDepth {
+  available?: boolean; restricted?: boolean; note?: string | null
+  window?: RangeWindow; grain?: string; spend_source?: SpendSource; harness?: string | null
+  kpis?: {
+    users: number; sessions: number; sessions_per_user: number | null; requests: number
+    tokens_per_session_median: number | null; tokens_per_session_p90: number | null
+    cost_per_session_median: number | null; cost_per_session_p90: number | null; cost_usd: number | null
+    subagent_session_pct: number | null; subagents_per_session: number | null
+  }
+  harnesses?: CodingDepthHarness[]
+  /** Distinct users per bucket (DAU / WAU / MAU by grain): `total` plus one key per harness (top 8 + "Other"). */
+  active_users_trend?: Array<{ period: string; total: number } & Record<string, number | string>>
+  sessions_by_model?: Array<{ model: string; model_creator: string; sessions: number; users: number;
+                              requests: number; tokens: number; cost_usd: number | null }>
+  distribution?: { tokens_per_session: Array<{ bucket: string; sessions: number }>;
+                   cost_per_session: Array<{ bucket: string; sessions: number }> }
+  top_users?: Array<{ requester: string; requester_name?: string | null; sessions: number; active_days: number;
+                      requests: number; tokens: number; cost_usd: number | null; top_harness: string | null }>
+}
+
+export function useCodingDepth(range: RangeParams, harness?: string) {
+  const params = p3Params(range, { harness })
+  return useQuery({
+    queryKey: ['gateway', 'coding-depth', params],
+    queryFn: async () => (await apiClient.get('/gateway/coding-depth', { params })).data as CodingDepth,
+    staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
+  })
+}
+
 export interface SkillUsageRow { skill_name: string; loads: number; bundle_fetches: number; users: number; last_used: string | null }
 export interface SkillUserRow { user_name: string; skills: number; loads: number; last_used: string | null }
 

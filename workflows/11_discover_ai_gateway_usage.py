@@ -1116,6 +1116,75 @@ _queue_snapshot("n_coding_models", f"""
     "users BIGINT, requests BIGINT, input_tokens BIGINT, output_tokens BIGINT, est_cost_usd DOUBLE",
     "Coding agents by model daily")
 
+# 4c–4e. Coding-agent depth (Coding Agents › users, sessions, models, $/session over any
+#     range, exact): one row per user-day per harness (every coding_agent row, with or
+#     without a session id, ~7k rows / 30d), per session-day (~83k) and per
+#     session-day × model (~96k). The app sums them over the page range in Postgres, so
+#     distinct users / sessions and per-session medians are exact. Spend = actual request
+#     cost from COST_START, the per-endpoint estimate before (_spend).
+_queue_snapshot("n_coding_user_daily", f"""
+    WITH {_RATE_CTE}
+    SELECT CAST(CAST(u.event_time AS DATE) AS STRING)                    AS usage_date,
+           u.session_metadata.coding_agent                              AS coding_agent,
+           u.requester                                                  AS requester,
+           COUNT(DISTINCT u.session_metadata.client_session_id)         AS sessions,
+           COUNT(*)                                                     AS requests,
+           COALESCE(SUM(u.input_tokens), 0)                             AS input_tokens,
+           COALESCE(SUM(u.output_tokens), 0)                            AS output_tokens,
+           ROUND(COALESCE(SUM({_spend('u.', _EP_EST)}), 0), 4)          AS cost_usd
+    FROM {UAG_SRC} u
+    LEFT JOIN rate r ON r.endpoint_id = u.endpoint_id
+    WHERE u.event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
+      AND u.session_metadata.coding_agent IS NOT NULL AND u.session_metadata.coding_agent != ''
+      AND u.requester IS NOT NULL AND u.requester != ''
+    GROUP BY 1, 2, 3
+""", T("uag_coding_user_daily"),
+    "usage_date STRING, coding_agent STRING, requester STRING, sessions BIGINT, requests BIGINT, "
+    "input_tokens BIGINT, output_tokens BIGINT, cost_usd DOUBLE",
+    "Coding users daily")
+_queue_snapshot("n_coding_session_daily", f"""
+    WITH {_RATE_CTE}
+    SELECT CAST(CAST(u.event_time AS DATE) AS STRING)                    AS usage_date,
+           u.session_metadata.client_session_id                         AS session_id,
+           MAX(COALESCE(u.session_metadata.coding_agent, 'unknown'))    AS coding_agent,
+           MAX(COALESCE(u.session_metadata.surface, ''))                AS surface,
+           MAX(COALESCE(u.requester, ''))                               AS requester,
+           COUNT(*)                                                     AS requests,
+           COALESCE(SUM(u.input_tokens), 0)                             AS input_tokens,
+           COALESCE(SUM(u.output_tokens), 0)                            AS output_tokens,
+           COALESCE(SUM(u.token_details.output_reasoning_tokens), 0)    AS reasoning_tokens,
+           ROUND(COALESCE(SUM({_spend('u.', _EP_EST)}), 0), 4)          AS cost_usd,
+           COUNT(DISTINCT u.session_metadata.client_subagent_id)        AS subagents,
+           COUNT(DISTINCT u.destination_model)                          AS models
+    FROM {UAG_SRC} u
+    LEFT JOIN rate r ON r.endpoint_id = u.endpoint_id
+    WHERE u.event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
+      AND u.session_metadata.client_session_id IS NOT NULL
+    GROUP BY 1, 2
+""", T("uag_coding_session_daily"),
+    "usage_date STRING, session_id STRING, coding_agent STRING, surface STRING, requester STRING, requests BIGINT, "
+    "input_tokens BIGINT, output_tokens BIGINT, reasoning_tokens BIGINT, cost_usd DOUBLE, subagents BIGINT, "
+    "models BIGINT",
+    "Coding sessions per day")
+_queue_snapshot("n_coding_session_model_daily", f"""
+    WITH {_RATE_CTE}
+    SELECT CAST(CAST(u.event_time AS DATE) AS STRING)                    AS usage_date,
+           u.session_metadata.client_session_id                         AS session_id,
+           COALESCE(u.destination_model, 'unknown')                     AS model,
+           MAX({_creator_case("COALESCE(u.destination_model, '')")})     AS model_creator,
+           COUNT(*)                                                     AS requests,
+           COALESCE(SUM(u.input_tokens), 0) + COALESCE(SUM(u.output_tokens), 0) AS tokens,
+           ROUND(COALESCE(SUM({_spend('u.', _EP_EST)}), 0), 4)          AS cost_usd
+    FROM {UAG_SRC} u
+    LEFT JOIN rate r ON r.endpoint_id = u.endpoint_id
+    WHERE u.event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
+      AND u.session_metadata.client_session_id IS NOT NULL
+    GROUP BY 1, 2, 3
+""", T("uag_coding_session_model_daily"),
+    "usage_date STRING, session_id STRING, model STRING, model_creator STRING, requests BIGINT, tokens BIGINT, "
+    "cost_usd DOUBLE",
+    "Coding sessions per model per day")
+
 # 5. Top sessions by estimated spend (session drilldown).
 _queue_snapshot("n_coding_top", f"""
     WITH {_RATE_CTE},
@@ -2180,7 +2249,9 @@ parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_acti
                  "model_performance_daily": n_perf_daily, "token_efficiency_daily": n_token_eff_daily,
                  "request_tag_coverage_daily": n_tag_cov_daily, "request_tag_keys_daily": n_tag_keys_daily,
                  "service_usage_daily": n_service_daily, "endpoint_reliability_daily": n_reliability_daily,
-                 "smart_routing_user_daily": n_sr_users, "status_code_daily": n_status_daily}
+                 "smart_routing_user_daily": n_sr_users, "status_code_daily": n_status_daily,
+                 "coding_user_daily": n_coding_user_daily, "coding_session_daily": n_coding_session_daily,
+                 "coding_session_model_daily": n_coding_session_model_daily}
 
 # COMMAND ----------
 

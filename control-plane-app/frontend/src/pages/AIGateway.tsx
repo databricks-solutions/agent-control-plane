@@ -39,6 +39,7 @@ import { useChartColor } from '@/lib/useChartColor'
 import { SmartRoutingTab } from '@/components/SmartRoutingTab'
 import { GatewaySpendTab } from '@/components/GatewaySpendTab'
 import { CodingMixCard } from '@/components/CodingMixCard'
+import { CodingDepthSection } from '@/components/CodingDepthCards'
 import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { AiFunctionsTab, BudgetDenialsCard, DelegationCard, UsersBySourceCard } from '@/components/GatewayUsageFields'
 import { McpHealthCard, PerformanceHealthCard, StatusCodesCard } from '@/components/GatewayPerformanceCards'
@@ -1220,13 +1221,15 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
   const spendCol = spendLabel(data.spend_source, range.start)
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-        <KpiCard title={`Session-days (${range.days}d)`} value={fmtCompact(t.session_days)} />
+      {/* Session counts, users and per-session figures live in the depth section below;
+          these are the all-harness totals it doesn't repeat. */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <KpiCard title="Requests" value={fmtCompact(t.requests)} />
         <KpiCard title={spendCol} value={fmtUsd(t.est_cost_usd)} />
         <KpiCard title="Reasoning Tokens" value={fmtCompact(t.reasoning_tokens)} />
         <KpiCard title="Harnesses" value={t.harnesses ?? 0} format="number" />
       </div>
+      <CodingDepthSection range={range} grain={grain} />
       <CodingMixCard mix={data.mix ?? []} grain={grain} spendLabel={spendCol} />
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <Card className="lg:col-span-2">
