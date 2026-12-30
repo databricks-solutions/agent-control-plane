@@ -1,5 +1,6 @@
 import { useAgents } from "@/api/hooks"
 import { StatusBadge } from "./StatusBadge"
+import { SortablePagedTable } from "./SortablePagedTable"
 import { Card, CardContent, CardHeader, CardTitle } from "./ui/card"
 
 export function AgentTable() {
@@ -9,36 +10,23 @@ export function AgentTable() {
     return <div>Loading agents...</div>
   }
 
+  const rows: any[] = agents ?? []
   return (
     <Card>
       <CardHeader>
         <CardTitle>Agents</CardTitle>
       </CardHeader>
       <CardContent>
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse">
-            <thead>
-              <tr className="border-b">
-                <th className="text-left p-2">Name</th>
-                <th className="text-left p-2">Type</th>
-                <th className="text-left p-2">Status</th>
-                <th className="text-left p-2">Endpoint Type</th>
-              </tr>
-            </thead>
-            <tbody>
-              {agents?.map((agent: any) => (
-                <tr key={agent.agent_id} className="border-b hover:bg-gray-50">
-                  <td className="p-2">{agent.name}</td>
-                  <td className="p-2">{agent.type}</td>
-                  <td className="p-2">
-                    <StatusBadge status={agent.endpoint_status || "UNKNOWN"} />
-                  </td>
-                  <td className="p-2">{agent.endpoint_type || "N/A"}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <SortablePagedTable rows={rows} defaultSort="name" defaultDir="asc" rowKey={(a) => a.agent_id}
+          search={(a) => `${a.name ?? ''} ${a.type ?? ''} ${a.endpoint_type ?? ''}`} searchPlaceholder="Search agents…"
+          filter={{ value: (a) => a.type || '—' }} empty="No agents."
+          columns={[
+            { key: 'name', label: 'Name' },
+            { key: 'type', label: 'Type' },
+            { key: 'endpoint_status', label: 'Status', sortValue: (a) => a.endpoint_status || 'UNKNOWN',
+              render: (a) => <StatusBadge status={a.endpoint_status || "UNKNOWN"} /> },
+            { key: 'endpoint_type', label: 'Endpoint Type', render: (a) => a.endpoint_type || "N/A" },
+          ]} />
       </CardContent>
     </Card>
   )

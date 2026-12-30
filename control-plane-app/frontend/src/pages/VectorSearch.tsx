@@ -1,4 +1,4 @@
-import { useState, useMemo, Fragment } from 'react'
+import { useState, useMemo } from 'react'
 import { useQueryClient, useIsFetching } from '@tanstack/react-query'
 import {
   useVectorSearchOverview,
@@ -41,15 +41,14 @@ import {
 import { useTimeRange, rollupByGrain, bucketStart, bucketLabel, grainAdjective, type Grain } from '@/lib/timeRange'
 import { apiClient } from '@/api/client'
 import { RefreshButton } from '@/components/RefreshButton'
-import { AccessPanel, AccessToggle } from '@/components/AccessPanel'
+import { AccessPanel } from '@/components/AccessPanel'
 import { WorkspaceTrendChart } from '@/components/WorkspaceTrendChart'
 import { WorkspaceCostTable } from '@/components/WorkspaceCostTable'
 import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { KpiCard } from '@/components/KpiCard'
-import { TablePagination } from '@/components/TablePagination'
-import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { LazyChart } from '@/components/charts/LazyChart'
 import {
   BarChart,
@@ -73,6 +72,7 @@ import {
   Loader2,
   Layers,
   Activity,
+  KeyRound,
 } from 'lucide-react'
 import { BRAND, DB_GRID, DB_AXIS_TEXT } from '@/lib/brand'
 import { fmtCost, fmtCount } from '@/lib/formatters'
@@ -438,16 +438,13 @@ function projectSeriesLabel(r: { project_name: string; project_id: string; branc
 
 type IndexUsageRow = VsIndexUsageRow & { name: string; total: number; error_rate: number }
 
-function indexUsageAccessor(r: IndexUsageRow, key: string): string | number | null {
-  switch (key) {
-    case 'name': return r.name
-    case 'managed': return r.managed_by ?? ''
-    case 'query_count': return r.query_count
-    case 'error_rate': return r.error_rate
-    case 'peak_daily_callers': return r.peak_daily_callers
-    case 'last_active_date': return r.last_active_date
-    default: return null
-  }
+// Access cue for rows whose expand panel holds the grants (the row click opens it).
+function AccessHint() {
+  return (
+    <span className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-medium rounded-md bg-db-red/10 text-db-red">
+      <KeyRound className="w-3 h-3" /> Access
+    </span>
+  )
 }
 
 function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain: Grain; wsIds: string[] }) {
@@ -456,9 +453,6 @@ function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain
   const { data: indexesRaw, isLoading: indexesLoading } = useVectorSearchIndexUsage(days, wsIds)
   const seesAccountWide = useSeesAccountWide()
 
-  const { sort, toggle } = useSort<string>('query_count', 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
   const [selected, setSelected] = useState<{ index_name: string; workspace_id: string } | null>(null)
   const { data: callersRaw, isLoading: callersLoading } = useVectorSearchIndexCallers(
     selected?.index_name ?? null,
@@ -476,8 +470,9 @@ function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain
     }
   }), [indexesRaw])
 
-  const sortedIdx = useMemo(() => sortRows(indexRows, sort, indexUsageAccessor), [indexRows, sort])
-  const pagedIdx = sortedIdx.slice(page * pageSize, (page + 1) * pageSize)
+  // Highlight the selected row (the shared table has no row className hook, so tint its cells).
+  const selCls = (r: IndexUsageRow) =>
+    selected?.index_name === r.index_name && selected?.workspace_id === r.workspace_id ? 'bg-gray-50 dark:bg-gray-800/70' : ''
 
   const rt = reliability?.totals ?? { requests: 0, queries: 0, throttled: 0, errors: 0 }
   const activeIndexes = indexRows.filter((r) => r.total > 0).length
@@ -522,53 +517,28 @@ function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain
           {indexRows.length === 0 ? (
             <UsageEmpty seesAccountWide={seesAccountWide} days={days} what="Vector Search audit events" />
           ) : (
-            <>
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-gray-200 dark:border-gray-700">
-                      <SortableHeader label="Index" sortKey="name" current={sort} onToggle={toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                      <SortableHeader label="Managed by" sortKey="managed" current={sort} onToggle={toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                      <SortableHeader label="Queries" sortKey="query_count" current={sort} onToggle={toggle} align="right" className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                      <SortableHeader label="Error Rate" sortKey="error_rate" current={sort} onToggle={toggle} align="right" className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                      <SortableHeader label="Last Active" sortKey="last_active_date" current={sort} onToggle={toggle} className="py-2 text-gray-500 dark:text-gray-400" />
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                    {pagedIdx.map((r) => {
-                      const isSel = selected?.index_name === r.index_name && selected?.workspace_id === r.workspace_id
-                      return (
-                        <tr
-                          key={`${r.workspace_id}-${r.index_name}`}
-                          onClick={() => setSelected({ index_name: r.index_name, workspace_id: r.workspace_id })}
-                          className={`cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800/50 ${isSel ? 'bg-gray-50 dark:bg-gray-800/70' : ''}`}
-                        >
-                          <td className="py-2 pr-4">
-                            <div className="font-medium text-gray-900 dark:text-gray-100 text-xs truncate max-w-[220px]" title={r.index_name}>{r.name}</div>
-                            <div className="text-[11px] text-gray-400 truncate max-w-[220px]">{r.endpoint_name || r.workspace_id}</div>
-                          </td>
-                          <td className="py-2 pr-4"><ManagedByBadge managedBy={r.managed_by} /></td>
-                          <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCount(Number(r.query_count || 0))}</td>
-                          <td className="py-2 pr-4 text-right tabular-nums">
-                            <span className={r.error_rate > 0.05 ? 'text-red-600 dark:text-red-400' : 'text-gray-700 dark:text-gray-300'}>
-                              {(r.error_rate * 100).toFixed(1)}%
-                            </span>
-                          </td>
-                          <td className="py-2 text-xs text-gray-500">{r.last_active_date || '—'}</td>
-                        </tr>
-                      )
-                    })}
-                  </tbody>
-                </table>
-              </div>
-              <TablePagination
-                page={page}
-                totalItems={sortedIdx.length}
-                pageSize={pageSize}
-                onPageChange={setPage}
-                onPageSizeChange={setPageSize}
-              />
-            </>
+            <SortablePagedTable rows={indexRows} defaultSort="query_count" rowKey={(r) => `${r.workspace_id}-${r.index_name}`}
+              search={(r) => `${r.index_name} ${r.endpoint_name ?? ''} ${r.workspace_id} ${r.managed_by ?? ''}`}
+              searchPlaceholder="Search indexes…"
+              filter={{ value: (r) => r.managed_by || 'Unmanaged' }}
+              onRowClick={(r) => setSelected({ index_name: r.index_name, workspace_id: r.workspace_id })}
+              columns={[
+                { key: 'name', label: 'Index', className: selCls, render: (r) => (
+                  <>
+                    <div className="font-medium text-gray-900 dark:text-gray-100 text-xs truncate max-w-[220px]" title={r.index_name}>{r.name}</div>
+                    <div className="text-[11px] text-gray-400 truncate max-w-[220px]">{r.endpoint_name || r.workspace_id}</div>
+                  </>) },
+                { key: 'managed', label: 'Managed by', className: selCls, sortValue: (r) => r.managed_by ?? '',
+                  render: (r) => <ManagedByBadge managedBy={r.managed_by} /> },
+                { key: 'query_count', label: 'Queries', align: 'right', className: selCls, sortValue: (r) => Number(r.query_count || 0),
+                  render: (r) => fmtCount(Number(r.query_count || 0)) },
+                { key: 'error_rate', label: 'Error Rate', align: 'right', className: selCls, render: (r) => (
+                  <span className={r.error_rate > 0.05 ? 'text-red-600 dark:text-red-400' : 'text-gray-700 dark:text-gray-300'}>
+                    {(r.error_rate * 100).toFixed(1)}%
+                  </span>) },
+                { key: 'last_active_date', label: 'Last Active', className: (r) => `text-xs text-gray-500 ${selCls(r)}`,
+                  render: (r) => r.last_active_date || '—' },
+              ]} />
           )}
         </CardContent>
       </Card>
@@ -596,28 +566,18 @@ function VectorSearchUsageSection({ days, grain, wsIds }: { days: VsRange; grain
             ) : callers.length === 0 ? (
               <UsageEmpty seesAccountWide={seesAccountWide} days={days} what="caller activity for this index" />
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                      <th className="pb-2 pr-4 font-medium">Caller</th>
-                      <th className="pb-2 pr-4 font-medium text-right">Requests</th>
-                      <th className="pb-2 pr-4 font-medium text-right">Errors</th>
-                      <th className="pb-2 font-medium">Last Seen</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                    {callers.map((c, i) => (
-                      <tr key={`${c.caller}-${i}`} className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                        <td className="py-2 pr-4 text-gray-900 dark:text-gray-100 text-xs" title={c.caller}>{callerLabel(c.caller)}</td>
-                        <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCount(Number(c.request_count || 0))}</td>
-                        <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{Number(c.error_count || 0)}</td>
-                        <td className="py-2 text-xs text-gray-500">{c.last_seen ? new Date(c.last_seen).toLocaleString() : '—'}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <SortablePagedTable rows={callers} defaultSort="request_count" rowKey={(c, i) => `${c.caller}-${i}`}
+                search={(c) => `${c.caller} ${callerLabel(c.caller)}`} searchPlaceholder="Search callers…"
+                columns={[
+                  { key: 'caller', label: 'Caller', className: 'text-gray-900 dark:text-gray-100 text-xs', sortValue: (c) => callerLabel(c.caller),
+                    render: (c) => <span title={c.caller}>{callerLabel(c.caller)}</span> },
+                  { key: 'request_count', label: 'Requests', align: 'right', sortValue: (c) => Number(c.request_count || 0),
+                    render: (c) => fmtCount(Number(c.request_count || 0)) },
+                  { key: 'error_count', label: 'Errors', align: 'right', sortValue: (c) => Number(c.error_count || 0),
+                    render: (c) => Number(c.error_count || 0) },
+                  { key: 'last_seen', label: 'Last Seen', className: 'text-xs text-gray-500',
+                    render: (c) => (c.last_seen ? new Date(c.last_seen).toLocaleString() : '—') },
+                ]} />
             )}
           </CardContent>
         </Card>
@@ -636,21 +596,6 @@ function LakebaseHealthSection({ days, grain, wsIds }: { days: VsRange; grain: G
 
   const health: LakebaseHealthRow[] = Array.isArray(healthRaw) ? healthRaw : []
   const waits: LakebaseWaitEventRow[] = Array.isArray(waitsRaw) ? waitsRaw : []
-  const waitSort = useSort<string>('wait_event_time', 'desc')
-  const [waitPage, setWaitPage] = useState(0)
-  const [waitPageSize, setWaitPageSize] = useState(10)
-  const sortedWaits = useMemo(() => sortRows(waits, waitSort.sort, (w: LakebaseWaitEventRow, k) => {
-    switch (k) {
-      case 'wait_event_name': return (w.wait_event_name || '').toLowerCase()
-      case 'wait_class_name': return (w.wait_class_name || '').toLowerCase()
-      case 'project': return `${w.project_name || ''} ${w.branch_name || ''}`.toLowerCase()
-      case 'wait_event_count': return Number(w.wait_event_count || 0)
-      case 'wait_event_time': return Number(w.wait_event_time || 0)
-      default: return null
-    }
-  }), [waits, waitSort.sort])
-  const waitPageSafe = Math.min(waitPage, Math.max(0, Math.ceil(sortedWaits.length / waitPageSize) - 1))
-  const pagedWaits = sortedWaits.slice(waitPageSafe * waitPageSize, (waitPageSafe + 1) * waitPageSize)
 
   const projectCount = new Set(health.map((r) => r.project_id)).size
   const peakConnections = health.reduce((m, r) => Math.max(m, Number(r.max_connections || 0)), 0)
@@ -760,31 +705,21 @@ function LakebaseHealthSection({ days, grain, wsIds }: { days: VsRange; grain: G
           {waits.length === 0 ? (
             <UsageEmpty seesAccountWide={seesAccountWide} days={7} what="Lakebase wait-event samples" />
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-gray-200 dark:border-gray-700">
-                    <SortableHeader label="Wait Event" sortKey="wait_event_name" current={waitSort.sort} onToggle={waitSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="Class" sortKey="wait_class_name" current={waitSort.sort} onToggle={waitSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="Project · Branch" sortKey="project" current={waitSort.sort} onToggle={waitSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="Count" sortKey="wait_event_count" current={waitSort.sort} onToggle={waitSort.toggle} align="right" className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="Total Wait Time" sortKey="wait_event_time" current={waitSort.sort} onToggle={waitSort.toggle} align="right" className="py-2 text-gray-500 dark:text-gray-400" />
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                  {pagedWaits.map((w, i) => (
-                    <tr key={`${w.wait_event_name}-${w.project_name}-${i}`} className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                      <td className="py-2 pr-4 text-xs font-medium text-gray-900 dark:text-gray-100">{w.wait_event_name}</td>
-                      <td className="py-2 pr-4 text-xs text-gray-500">{w.wait_class_name}</td>
-                      <td className="py-2 pr-4 text-xs text-gray-600 dark:text-gray-300">{projectSeriesLabel({ project_name: w.project_name, project_id: '', branch_name: w.branch_name })}</td>
-                      <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCount(Number(w.wait_event_count || 0))}</td>
-                      <td className="py-2 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCount(Number(w.wait_event_time || 0))}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-              <TablePagination page={waitPageSafe} totalItems={sortedWaits.length} pageSize={waitPageSize} onPageChange={setWaitPage} onPageSizeChange={setWaitPageSize} />
-            </div>
+            <SortablePagedTable rows={waits} defaultSort="wait_event_time" rowKey={(w, i) => `${w.wait_event_name}-${w.project_name}-${i}`}
+              search={(w) => `${w.wait_event_name} ${w.wait_class_name} ${w.project_name ?? ''} ${w.branch_name ?? ''}`}
+              searchPlaceholder="Search wait events or projects…"
+              filter={{ value: (w) => w.wait_class_name || '—' }}
+              columns={[
+                { key: 'wait_event_name', label: 'Wait Event', className: 'text-xs font-medium text-gray-900 dark:text-gray-100' },
+                { key: 'wait_class_name', label: 'Class', className: 'text-xs text-gray-500' },
+                { key: 'project', label: 'Project · Branch', className: 'text-xs text-gray-600 dark:text-gray-300',
+                  sortValue: (w) => `${w.project_name || ''} ${w.branch_name || ''}`,
+                  render: (w) => projectSeriesLabel({ project_name: w.project_name, project_id: '', branch_name: w.branch_name }) },
+                { key: 'wait_event_count', label: 'Count', align: 'right', sortValue: (w) => Number(w.wait_event_count || 0),
+                  render: (w) => fmtCount(Number(w.wait_event_count || 0)) },
+                { key: 'wait_event_time', label: 'Total Wait Time', align: 'right', sortValue: (w) => Number(w.wait_event_time || 0),
+                  render: (w) => fmtCount(Number(w.wait_event_time || 0)) },
+              ]} />
           )}
         </CardContent>
       </Card>
@@ -796,28 +731,12 @@ function LakebaseHealthSection({ days, grain, wsIds }: { days: VsRange; grain: G
   )
 }
 
-const projectCostAccessor = (r: LakebaseProjectCostRow, key: string): string | number | null => {
-  switch (key) {
-    case 'name': return r.project_name
-    case 'total_dbus': return r.total_dbus
-    case 'total_cost_usd': return r.total_cost_usd
-    default: return null
-  }
-}
 
 function LakebaseProjectCostCard({ days: range, wsIds }: { days: VsRange; wsIds: string[] }) {
   const days = vsDays(range)
   const { data: raw, isLoading } = useLakebaseCostByProject(days, wsIds)
   const seesAccountWide = useSeesAccountWide()
-  const { sort, toggle } = useSort<string>('total_cost_usd', 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-
-  const sorted = useMemo(
-    () => sortRows(Array.isArray(raw) ? raw : [], sort, projectCostAccessor),
-    [raw, sort],
-  )
-  const paged = sorted.slice(page * pageSize, (page + 1) * pageSize)
+  const rows: LakebaseProjectCostRow[] = Array.isArray(raw) ? raw : []
 
   return (
     <Card>
@@ -829,38 +748,20 @@ function LakebaseProjectCostCard({ days: range, wsIds }: { days: VsRange; wsIds:
           <div className="flex items-center justify-center py-8 text-gray-400">
             <Loader2 className="w-4 h-4 animate-spin mr-2" /> Loading...
           </div>
-        ) : sorted.length === 0 ? (
+        ) : rows.length === 0 ? (
           <UsageEmpty seesAccountWide={seesAccountWide} days={days} what="project-tagged Lakebase usage" />
         ) : (
-          <>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-gray-200 dark:border-gray-700">
-                    <SortableHeader label="Project · Branch" sortKey="name" current={sort} onToggle={toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="DBUs" sortKey="total_dbus" current={sort} onToggle={toggle} align="right" className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="Cost (USD)" sortKey="total_cost_usd" current={sort} onToggle={toggle} align="right" className="py-2 text-gray-500 dark:text-gray-400" />
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                  {paged.map((r, i) => (
-                    <tr key={`${r.project_id}-${r.branch_id}-${i}`} className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                      <td className="py-2 pr-4 text-gray-900 dark:text-gray-100 text-xs">{projectSeriesLabel({ project_name: r.project_name, project_id: r.project_id, branch_name: r.branch_name })}</td>
-                      <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCount(Number(r.total_dbus || 0))}</td>
-                      <td className="py-2 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtCost(Number(r.total_cost_usd || 0))}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <TablePagination
-              page={page}
-              totalItems={sorted.length}
-              pageSize={pageSize}
-              onPageChange={setPage}
-              onPageSizeChange={setPageSize}
-            />
-          </>
+          <SortablePagedTable rows={rows} defaultSort="total_cost_usd" rowKey={(r, i) => `${r.project_id}-${r.branch_id}-${i}`}
+            search={(r) => `${r.project_name ?? ''} ${r.project_id} ${r.branch_name ?? ''}`} searchPlaceholder="Search projects…"
+            columns={[
+              { key: 'name', label: 'Project · Branch', className: 'text-gray-900 dark:text-gray-100 text-xs',
+                sortValue: (r) => projectSeriesLabel({ project_name: r.project_name, project_id: r.project_id, branch_name: r.branch_name }),
+                render: (r) => projectSeriesLabel({ project_name: r.project_name, project_id: r.project_id, branch_name: r.branch_name }) },
+              { key: 'total_dbus', label: 'DBUs', align: 'right', sortValue: (r) => Number(r.total_dbus || 0),
+                render: (r) => fmtCount(Number(r.total_dbus || 0)) },
+              { key: 'total_cost_usd', label: 'Cost (USD)', align: 'right', sortValue: (r) => Number(r.total_cost_usd || 0),
+                render: (r) => fmtCost(Number(r.total_cost_usd || 0)) },
+            ]} />
         )}
       </CardContent>
     </Card>
@@ -876,10 +777,6 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
   const [vsPlotWs, setVsPlotWs] = useState<string[]>([])
   const { data: vsTopWsDaily } = useVSTopWorkspacesDaily(days, vsPlotWs)
   const { data: vsWsDir } = useWorkspaceDirectory()
-  const [indexAccess, setIndexAccess] = useState<string | null>(null)
-
-  const [healthPage, setHealthPage] = useState(0)
-  const [healthPageSize, setHealthPageSize] = useState(10)
 
   const costSummary = data?.cost_summary
   const costByWorkspace = Array.isArray(data?.cost_by_workspace) ? data.cost_by_workspace : []
@@ -918,7 +815,6 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
   // No snapshots → unknown, not a reassuring 100%.
   const uptimePct: number | null = totalSnapshots > 0 ? Math.round((onlineSnapshots / totalSnapshots) * 100) : null
 
-  const pagedHealth = safeHealthHistory.slice(healthPage * healthPageSize, (healthPage + 1) * healthPageSize)
 
   if (pageLoading) {
     return (
@@ -1041,75 +937,44 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
               No index data. Click refresh to discover indexes.
             </div>
           ) : (
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                    <th className="pb-2 pr-4 font-medium">Index</th>
-                    <th className="pb-2 pr-4 font-medium">State</th>
-                    <th className="pb-2 pr-4 font-medium text-right">Rows</th>
-                    <th className="pb-2 pr-4 font-medium">Source Table</th>
-                    <th className="pb-2 pr-4 font-medium">Embedding Model</th>
-                    <th className="pb-2 pr-4 font-medium">Pipeline</th>
-                    <th className="pb-2 font-medium">Access</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                  {safeIndexDetails.map((idx: any) => {
-                    const rowKey = `${idx.endpoint_name}-${idx.index_name}`
-                    const open = indexAccess === rowKey
-                    return (
-                    <Fragment key={rowKey}>
-                    <tr className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                      <td className="py-2 pr-4">
-                        <div className="font-medium text-gray-900 dark:text-gray-100 text-xs truncate max-w-[200px]" title={idx.index_name}>
-                          {idx.index_name?.split('.').pop() || idx.index_name}
-                        </div>
-                        <div className="text-[11px] text-gray-400 truncate max-w-[200px]">{idx.endpoint_name}</div>
-                      </td>
-                      <td className="py-2 pr-4">
-                        <Badge variant={idx.ready ? 'success' : 'default'} className="text-[10px]">
-                          {idx.detailed_state || idx.index_type || '\u2014'}
-                        </Badge>
-                      </td>
-                      <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">
-                        {fmtCount(Number(idx.indexed_row_count || 0))}
-                      </td>
-                      <td className="py-2 pr-4 text-xs text-gray-500 truncate max-w-[180px]" title={idx.source_table}>
-                        {idx.source_table?.split('.').pop() || '\u2014'}
-                      </td>
-                      <td className="py-2 pr-4 text-xs text-gray-500">
-                        {idx.embedding_model || '\u2014'}
-                      </td>
-                      <td className="py-2 pr-4 text-xs text-gray-500">
-                        {idx.pipeline_type || '\u2014'}
-                      </td>
-                      <td className="py-2 text-right">
-                        <AccessToggle open={open} onToggle={() => setIndexAccess(open ? null : rowKey)} />
-                      </td>
-                    </tr>
-                    {open && (
-                      <tr className="bg-gray-50 dark:bg-gray-800/50">
-                        <td colSpan={7} className="px-4 py-3">
-                          <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                            <div className="space-y-1.5">
-                              <div className="text-xs font-medium text-gray-700 dark:text-gray-300">Index <span className="font-normal text-gray-400">(query access, Unity Catalog)</span></div>
-                              {idx.index_name ? <AccessPanel kind="table" name={idx.index_name} /> : <div className="text-xs text-gray-400">—</div>}
-                            </div>
-                            <div className="space-y-1.5">
-                              <div className="text-xs font-medium text-gray-700 dark:text-gray-300">Endpoint <span className="font-normal text-gray-400">{idx.endpoint_name}</span></div>
-                              {idx.endpoint_name ? <AccessPanel kind="vector_search_endpoint" name={idx.endpoint_name} /> : <div className="text-xs text-gray-400">—</div>}
-                            </div>
-                          </div>
-                        </td>
-                      </tr>
-                    )}
-                    </Fragment>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
+            <SortablePagedTable<any> rows={safeIndexDetails} defaultSort="indexed_row_count"
+              rowKey={(idx) => `${idx.endpoint_name}-${idx.index_name}`}
+              search={(idx) => `${idx.index_name ?? ''} ${idx.endpoint_name ?? ''} ${idx.source_table ?? ''} ${idx.embedding_model ?? ''} ${idx.pipeline_type ?? ''}`}
+              searchPlaceholder="Search indexes, endpoints, source tables…"
+              filter={{ value: (idx) => idx.detailed_state || idx.index_type || '—' }}
+              expand={(idx) => (
+                <div className="px-4 py-3 grid grid-cols-1 md:grid-cols-2 gap-6">
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-medium text-gray-700 dark:text-gray-300">Index <span className="font-normal text-gray-400">(query access, Unity Catalog)</span></div>
+                    {idx.index_name ? <AccessPanel kind="table" name={idx.index_name} /> : <div className="text-xs text-gray-400">—</div>}
+                  </div>
+                  <div className="space-y-1.5">
+                    <div className="text-xs font-medium text-gray-700 dark:text-gray-300">Endpoint <span className="font-normal text-gray-400">{idx.endpoint_name}</span></div>
+                    {idx.endpoint_name ? <AccessPanel kind="vector_search_endpoint" name={idx.endpoint_name} /> : <div className="text-xs text-gray-400">—</div>}
+                  </div>
+                </div>
+              )}
+              columns={[
+                { key: 'index_name', label: 'Index', sortValue: (idx) => idx.index_name?.split('.').pop() || idx.index_name, render: (idx) => (
+                  <span className="inline-block align-top">
+                    <div className="font-medium text-gray-900 dark:text-gray-100 text-xs truncate max-w-[200px]" title={idx.index_name}>
+                      {idx.index_name?.split('.').pop() || idx.index_name}
+                    </div>
+                    <div className="text-[11px] text-gray-400 truncate max-w-[200px]">{idx.endpoint_name}</div>
+                  </span>) },
+                { key: 'state', label: 'State', sortValue: (idx) => idx.detailed_state || idx.index_type || '', render: (idx) => (
+                  <Badge variant={idx.ready ? 'success' : 'default'} className="text-[10px]">
+                    {idx.detailed_state || idx.index_type || '\u2014'}
+                  </Badge>) },
+                { key: 'indexed_row_count', label: 'Rows', align: 'right', sortValue: (idx) => Number(idx.indexed_row_count || 0),
+                  render: (idx) => fmtCount(Number(idx.indexed_row_count || 0)) },
+                { key: 'source_table', label: 'Source Table', className: 'text-xs text-gray-500 truncate max-w-[180px]',
+                  sortValue: (idx) => idx.source_table?.split('.').pop() || '',
+                  render: (idx) => <span title={idx.source_table}>{idx.source_table?.split('.').pop() || '\u2014'}</span> },
+                { key: 'embedding_model', label: 'Embedding Model', className: 'text-xs text-gray-500', render: (idx) => idx.embedding_model || '\u2014' },
+                { key: 'pipeline_type', label: 'Pipeline', className: 'text-xs text-gray-500', render: (idx) => idx.pipeline_type || '\u2014' },
+                { key: 'access', label: 'Access', unsortable: true, render: () => <AccessHint /> },
+              ]} />
           )}
         </CardContent>
       </Card>
@@ -1121,39 +986,18 @@ function VectorSearchTab({ days, grain, selectedWsIds }: { days: VsRange; grain:
             <CardTitle className="text-base">Endpoint Health History</CardTitle>
           </CardHeader>
           <CardContent>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                    <th className="pb-2 pr-4 font-medium">Endpoint</th>
-                    <th className="pb-2 pr-4 font-medium">Status</th>
-                    <th className="pb-2 pr-4 font-medium text-right">Indexes</th>
-                    <th className="pb-2 font-medium">Recorded</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                  {pagedHealth.map((h: any, i: number) => (
-                    <tr key={i} className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                      <td className="py-2 pr-4 text-gray-900 dark:text-gray-100 text-xs">{h.endpoint_name}</td>
-                      <td className="py-2 pr-4">
-                        <Badge variant={h.status === 'ONLINE' ? 'success' : 'error'} className="text-[10px]">
-                          {h.status}
-                        </Badge>
-                      </td>
-                      <td className="py-2 pr-4 text-right tabular-nums text-gray-700 dark:text-gray-300">{h.num_indexes}</td>
-                      <td className="py-2 text-xs text-gray-500">{h.recorded_at ? new Date(h.recorded_at).toLocaleString() : '\u2014'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <TablePagination
-              page={healthPage}
-              totalItems={safeHealthHistory.length}
-              pageSize={healthPageSize}
-              onPageChange={setHealthPage}
-              onPageSizeChange={setHealthPageSize}
-            />
+            <SortablePagedTable<any> rows={safeHealthHistory} defaultSort="recorded_at" rowKey={(h, i) => `${h.endpoint_name}-${h.recorded_at}-${i}`}
+              search={(h) => `${h.endpoint_name ?? ''} ${h.status ?? ''}`} searchPlaceholder="Search endpoints…"
+              filter={{ value: (h) => h.status || '—' }}
+              columns={[
+                { key: 'endpoint_name', label: 'Endpoint', className: 'text-gray-900 dark:text-gray-100 text-xs' },
+                { key: 'status', label: 'Status', render: (h) => (
+                  <Badge variant={h.status === 'ONLINE' ? 'success' : 'error'} className="text-[10px]">{h.status}</Badge>) },
+                { key: 'num_indexes', label: 'Indexes', align: 'right', sortValue: (h) => Number(h.num_indexes || 0) },
+                { key: 'recorded_at', label: 'Recorded', className: 'text-xs text-gray-500',
+                  sortValue: (h) => (h.recorded_at ? new Date(h.recorded_at).getTime() : null),
+                  render: (h) => (h.recorded_at ? new Date(h.recorded_at).toLocaleString() : '\u2014') },
+              ]} />
           </CardContent>
         </Card>
       )}
@@ -1172,7 +1016,6 @@ function LakebaseTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
   const [lbPlotWs, setLbPlotWs] = useState<string[]>([])
   const { data: lbTopWsDaily } = useLBTopWorkspacesDaily(days, lbPlotWs)
   const { data: wsDir } = useWorkspaceDirectory()
-  const [lbAccess, setLbAccess] = useState<string | null>(null)
 
   const isLoading = summaryLoading || trendLoading || instancesLoading
 
@@ -1181,23 +1024,12 @@ function LakebaseTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
   const visibleInstances = selectedWsIds.length
     ? safeInstances.filter((inst: any) => selectedWsIds.includes(String(inst.workspace_id ?? '')))
     : safeInstances
-  const instSort = useSort<string>('workspace', 'asc')
-  const [instPage, setInstPage] = useState(0)
-  const [instPageSize, setInstPageSize] = useState(10)
-  const sortedInstances = useMemo(() => sortRows(visibleInstances, instSort.sort, (inst: any, k) => {
-    switch (k) {
-      case 'name': return String(inst.instance_name || inst.name || '').toLowerCase()
-      // This workspace's rows first, then by workspace name.
-      case 'workspace': return `${inst.in_workspace_inventory ? '0' : '1'}${workspaceOption(String(inst.workspace_id || ''), wsDir).label.toLowerCase()}`
-      case 'state': return String(inst.state || '').toLowerCase()
-      case 'capacity': return String(inst.capacity || '').toLowerCase()
-      case 'pg_version': return String(inst.pg_version || '').toLowerCase()
-      case 'uc': return (inst.uc_catalogs || []).map((c: any) => c.catalog_name).join(',').toLowerCase()
-      default: return null
-    }
-  }), [visibleInstances, instSort.sort, wsDir])
-  const instPageSafe = Math.min(instPage, Math.max(0, Math.ceil(sortedInstances.length / instPageSize) - 1))
-  const pagedInstances = sortedInstances.slice(instPageSafe * instPageSize, (instPageSafe + 1) * instPageSize)
+  // The synced lakebase_instances table names the column instance_name.
+  const instName = (inst: any): string => inst.instance_name || inst.name || ''
+  const instState = (inst: any): string =>
+    String(inst.state || inst.status || (inst.in_workspace_inventory ? 'UNKNOWN' : '')).toUpperCase()
+  const instWsLabel = (inst: any): string =>
+    inst.workspace_id ? workspaceOption(String(inst.workspace_id), wsDir).label : '\u2014'
   const safeCostTrend = Array.isArray(costTrend) ? costTrend : []
   const safeCostByWorkspace = Array.isArray(costByWorkspace) ? costByWorkspace : []
   const safeCostByType = Array.isArray(costByType) ? costByType : []
@@ -1370,95 +1202,70 @@ function LakebaseTab({ days, grain, selectedWsIds }: { days: VsRange; grain: Gra
           {visibleInstances.length === 0 ? (
             <div className="text-center py-8 text-gray-400 dark:text-gray-500">No instances found.</div>
           ) : (
-            <>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="border-b border-gray-200 dark:border-gray-700">
-                    <SortableHeader label="Name" sortKey="name" current={instSort.sort} onToggle={instSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="Workspace" sortKey="workspace" current={instSort.sort} onToggle={instSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="State" sortKey="state" current={instSort.sort} onToggle={instSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="Capacity" sortKey="capacity" current={instSort.sort} onToggle={instSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="PG Version" sortKey="pg_version" current={instSort.sort} onToggle={instSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                    <SortableHeader label="Unity Catalog" sortKey="uc" current={instSort.sort} onToggle={instSort.toggle} className="py-2 pr-4 text-gray-500 dark:text-gray-400" />
-                    <th className="py-2 font-medium text-left text-gray-500 dark:text-gray-400">Access</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                  {pagedInstances.map((inst: any, i: number) => {
-                    const local = !!inst.in_workspace_inventory
-                    const state = (inst.state || inst.status || (local ? 'UNKNOWN' : '')).toUpperCase()
-                    const isAvailable = state === 'AVAILABLE' || state === 'RUNNING' || state === 'ACTIVE'
-                    // The synced lakebase_instances table names the column instance_name.
-                    const lbName: string = inst.instance_name || inst.name || ''
-                    const rowKey = `${inst.workspace_id || ''}:${inst.instance_id || lbName || i}`
-                    const open = lbAccess === rowKey
-                    const catalogs: Array<{ catalog_name: string; database_name?: string }> = inst.uc_catalogs || []
-                    const wsLabel = inst.workspace_id ? workspaceOption(String(inst.workspace_id), wsDir).label : '\u2014'
-                    return (
-                      <Fragment key={rowKey}>
-                      <tr className="hover:bg-gray-50 dark:hover:bg-gray-800/50">
-                        <td className="py-2 pr-4">
-                          <div className="font-medium text-gray-900 dark:text-gray-100">{lbName || '\u2014'}</div>
-                          {!local && inst.instance_id && (
-                            <div className="text-[11px] text-gray-400 font-mono truncate max-w-[220px]" title={inst.instance_id}>project {inst.instance_id}</div>
-                          )}
-                        </td>
-                        <td className="py-2 pr-4 text-xs text-gray-700 dark:text-gray-300">
-                          {wsLabel}{local && <span className="text-gray-400"> · this workspace</span>}
-                        </td>
-                        <td className="py-2 pr-4">
-                          {state
-                            ? <Badge variant={isAvailable ? 'success' : 'error'} className="text-[10px]">{state}</Badge>
-                            : <span className="text-xs text-gray-400" title="Only the Unity Catalog registration is visible from this workspace">{"\u2014"}</span>}
-                        </td>
-                        <td className="py-2 pr-4 text-gray-700 dark:text-gray-300">{inst.capacity || inst.size || '\u2014'}</td>
-                        <td className="py-2 pr-4 text-gray-700 dark:text-gray-300">{inst.pg_version || inst.engine_version || '\u2014'}</td>
-                        <td className="py-2 pr-4">
-                          {catalogs.length > 0
-                            ? <div className="flex flex-wrap gap-1">{catalogs.map((c) => (
-                                <Badge key={c.catalog_name} variant="info" className="text-[10px] font-mono" title={c.database_name ? `database ${c.database_name}` : undefined}>{c.catalog_name}</Badge>
-                              ))}</div>
-                            : <span className="text-xs text-gray-400">Not registered</span>}
-                        </td>
-                        <td className="py-2 text-right">
-                          <AccessToggle open={open} onToggle={() => setLbAccess(open ? null : rowKey)} />
-                        </td>
-                      </tr>
-                      {open && (
-                        <tr className="bg-gray-50 dark:bg-gray-800/50">
-                          <td colSpan={7} className="px-4 py-3">
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-xs">
-                              <div className="space-y-2">
-                                <div className="font-medium text-gray-700 dark:text-gray-300">Unity Catalog access</div>
-                                {catalogs.length > 0 ? catalogs.map((c) => (
-                                  <div key={c.catalog_name} className="space-y-1">
-                                    <div className="font-mono text-gray-500 dark:text-gray-400">{c.catalog_name}{c.database_name ? ` (database ${c.database_name})` : ''}</div>
-                                    <AccessPanel kind="catalog" name={c.catalog_name} />
-                                  </div>
-                                )) : (
-                                  <div className="text-gray-400 dark:text-gray-500">Not registered in Unity Catalog. Register the database to govern query access with UC grants.</div>
-                                )}
-                                <div className="text-[10px] text-gray-400 dark:text-gray-500">UC grants cover queries through serverless compute; direct Postgres connections use Postgres roles.</div>
-                              </div>
-                              <div className="space-y-2">
-                                <div className="font-medium text-gray-700 dark:text-gray-300">Project permissions</div>
-                                {local
-                                  ? <AccessPanel kind="lakebase" name={lbName} />
-                                  : <div className="text-gray-400 dark:text-gray-500">This database is in {wsLabel}. Its project permissions can only be managed from that workspace.</div>}
-                              </div>
-                            </div>
-                          </td>
-                        </tr>
+            <SortablePagedTable<any> rows={visibleInstances} defaultSort="workspace" defaultDir="asc"
+              rowKey={(inst, i) => `${inst.workspace_id || ''}:${inst.instance_id || instName(inst) || i}`}
+              search={(inst) => `${instName(inst)} ${inst.instance_id ?? ''} ${instWsLabel(inst)} ${instState(inst)} ${(inst.uc_catalogs || []).map((c: any) => c.catalog_name).join(' ')}`}
+              searchPlaceholder="Search instances, workspaces, catalogs…"
+              filter={{ value: (inst) => instState(inst) || '—' }}
+              expand={(inst) => {
+                const local = !!inst.in_workspace_inventory
+                const catalogs: Array<{ catalog_name: string; database_name?: string }> = inst.uc_catalogs || []
+                return (
+                  <div className="px-4 py-3 grid grid-cols-1 md:grid-cols-2 gap-6 text-xs">
+                    <div className="space-y-2">
+                      <div className="font-medium text-gray-700 dark:text-gray-300">Unity Catalog access</div>
+                      {catalogs.length > 0 ? catalogs.map((c) => (
+                        <div key={c.catalog_name} className="space-y-1">
+                          <div className="font-mono text-gray-500 dark:text-gray-400">{c.catalog_name}{c.database_name ? ` (database ${c.database_name})` : ''}</div>
+                          <AccessPanel kind="catalog" name={c.catalog_name} />
+                        </div>
+                      )) : (
+                        <div className="text-gray-400 dark:text-gray-500">Not registered in Unity Catalog. Register the database to govern query access with UC grants.</div>
                       )}
-                      </Fragment>
-                    )
-                  })}
-                </tbody>
-              </table>
-            </div>
-            <TablePagination page={instPageSafe} totalItems={sortedInstances.length} pageSize={instPageSize} onPageChange={setInstPage} onPageSizeChange={setInstPageSize} />
-            </>
+                      <div className="text-[10px] text-gray-400 dark:text-gray-500">UC grants cover queries through serverless compute; direct Postgres connections use Postgres roles.</div>
+                    </div>
+                    <div className="space-y-2">
+                      <div className="font-medium text-gray-700 dark:text-gray-300">Project permissions</div>
+                      {local
+                        ? <AccessPanel kind="lakebase" name={instName(inst)} />
+                        : <div className="text-gray-400 dark:text-gray-500">This database is in {instWsLabel(inst)}. Its project permissions can only be managed from that workspace.</div>}
+                    </div>
+                  </div>
+                )
+              }}
+              columns={[
+                { key: 'name', label: 'Name', sortValue: (inst) => instName(inst), render: (inst) => (
+                  <span className="inline-block align-top">
+                    <div className="font-medium text-gray-900 dark:text-gray-100">{instName(inst) || '\u2014'}</div>
+                    {!inst.in_workspace_inventory && inst.instance_id && (
+                      <div className="text-[11px] text-gray-400 font-mono truncate max-w-[220px]" title={inst.instance_id}>project {inst.instance_id}</div>
+                    )}
+                  </span>) },
+                // This workspace's rows first, then by workspace name.
+                { key: 'workspace', label: 'Workspace', className: 'text-xs text-gray-700 dark:text-gray-300',
+                  sortValue: (inst) => `${inst.in_workspace_inventory ? '0' : '1'}${instWsLabel(inst)}`,
+                  render: (inst) => <>{instWsLabel(inst)}{inst.in_workspace_inventory && <span className="text-gray-400"> · this workspace</span>}</> },
+                { key: 'state', label: 'State', sortValue: (inst) => instState(inst), render: (inst) => {
+                  const state = instState(inst)
+                  const isAvailable = state === 'AVAILABLE' || state === 'RUNNING' || state === 'ACTIVE'
+                  return state
+                    ? <Badge variant={isAvailable ? 'success' : 'error'} className="text-[10px]">{state}</Badge>
+                    : <span className="text-xs text-gray-400" title="Only the Unity Catalog registration is visible from this workspace">{'\u2014'}</span>
+                } },
+                { key: 'capacity', label: 'Capacity', className: 'text-gray-700 dark:text-gray-300',
+                  sortValue: (inst) => String(inst.capacity || inst.size || ''), render: (inst) => inst.capacity || inst.size || '\u2014' },
+                { key: 'pg_version', label: 'PG Version', className: 'text-gray-700 dark:text-gray-300',
+                  sortValue: (inst) => String(inst.pg_version || inst.engine_version || ''), render: (inst) => inst.pg_version || inst.engine_version || '\u2014' },
+                { key: 'uc', label: 'Unity Catalog', sortValue: (inst) => (inst.uc_catalogs || []).map((c: any) => c.catalog_name).join(','), render: (inst) => {
+                  const catalogs: Array<{ catalog_name: string; database_name?: string }> = inst.uc_catalogs || []
+                  return catalogs.length > 0
+                    ? <div className="flex flex-wrap gap-1">{catalogs.map((c) => (
+                        <Badge key={c.catalog_name} variant="info" className="text-[10px] font-mono" title={c.database_name ? `database ${c.database_name}` : undefined}>{c.catalog_name}</Badge>
+                      ))}</div>
+                    : <span className="text-xs text-gray-400">Not registered</span>
+                } },
+                { key: 'access', label: 'Access', unsortable: true, render: () => <AccessHint /> },
+              ]} />
           )}
         </CardContent>
       </Card>

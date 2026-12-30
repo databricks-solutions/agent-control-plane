@@ -22,7 +22,6 @@ import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { KpiCard } from '@/components/KpiCard'
-import { TablePagination } from '@/components/TablePagination'
 import { format } from 'date-fns'
 import {
   LineChart as RcLineChart,
@@ -66,6 +65,7 @@ import {
   ScrollText,
 } from 'lucide-react'
 import { DB_RED_SHADES } from '@/lib/brand'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
 
 /* ── helpers ─────────────────────────────────────────────────── */
 
@@ -294,30 +294,23 @@ function AiAuditPanel({ workspaceId }: { workspaceId?: string }) {
             <p className="text-[11px] text-gray-400 dark:text-gray-500">Most recent {Math.min(recent.length, 200).toLocaleString()} governed AI events (who did what).</p>
           </CardHeader>
           <CardContent>
-            <div className="overflow-x-auto max-h-[420px] overflow-y-auto">
-              <table className="w-full text-sm">
-                <thead className="sticky top-0 bg-white dark:bg-gray-900">
-                  <tr className="text-left text-gray-500 dark:text-gray-400 border-b border-gray-100 dark:border-gray-700">
-                    <th className="py-1.5 font-medium">Time</th>
-                    <th className="py-1.5 font-medium">Service</th>
-                    <th className="py-1.5 font-medium">Action</th>
-                    <th className="py-1.5 font-medium">Actor</th>
-                    <th className="py-1.5 font-medium text-right">Status</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {recent.slice(0, 200).map((e, i) => (
-                    <tr key={`${e.event_time}-${i}`} className="border-b border-gray-50 dark:border-gray-800 last:border-0">
-                      <td className="py-1.5 text-xs text-gray-500 dark:text-gray-400 tabular-nums whitespace-nowrap">{e.event_time ? e.event_time.slice(0, 19).replace('T', ' ') : '—'}</td>
-                      <td className="py-1.5 text-xs">{e.service_name}</td>
-                      <td className="py-1.5 font-mono text-xs truncate max-w-[200px]" title={e.action_name}>{e.action_name || '—'}</td>
-                      <td className="py-1.5 text-xs truncate max-w-[200px]" title={e.actor || ''}>{e.actor || '—'}</td>
-                      <td className={`py-1.5 text-right tabular-nums text-xs ${e.status_code != null && e.status_code >= 400 ? 'text-red-600 dark:text-red-400' : 'text-gray-500 dark:text-gray-400'}`}>{e.status_code ?? '—'}</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
+            <SortablePagedTable rows={recent.slice(0, 200)} defaultSort="event_time"
+              rowKey={(e, i) => `${e.event_time}-${i}`}
+              search={(e) => `${e.service_name ?? ''} ${e.action_name ?? ''} ${e.actor ?? ''}`}
+              searchPlaceholder="Search services, actions or actors…"
+              filter={{ value: (e) => e.service_name ?? '' }}
+              columns={[
+                { key: 'event_time', label: 'Time', className: 'text-xs text-gray-500 dark:text-gray-400 tabular-nums whitespace-nowrap',
+                  render: (e) => (e.event_time ? e.event_time.slice(0, 19).replace('T', ' ') : '—') },
+                { key: 'service_name', label: 'Service', className: 'text-xs' },
+                { key: 'action_name', label: 'Action', className: 'font-mono text-xs truncate max-w-[200px]',
+                  render: (e) => <span title={e.action_name}>{e.action_name || '—'}</span> },
+                { key: 'actor', label: 'Actor', className: 'text-xs truncate max-w-[200px]',
+                  render: (e) => <span title={e.actor || ''}>{e.actor || '—'}</span> },
+                { key: 'status_code', label: 'Status', align: 'right',
+                  className: (e) => `text-xs ${e.status_code != null && e.status_code >= 400 ? 'text-red-600 dark:text-red-400' : 'text-gray-500 dark:text-gray-400'}`,
+                  render: (e) => e.status_code ?? '—' },
+              ]} />
           </CardContent>
         </Card>
       )}
@@ -330,15 +323,55 @@ function AiAuditPanel({ workspaceId }: { workspaceId?: string }) {
 const TRACE_WINDOW_OPTIONS = [7, 14, 30, 90] as const  // the trace cache keeps 90 days
 type TraceWindow = (typeof TRACE_WINDOW_OPTIONS)[number]
 
+interface TraceRow {
+  key: string
+  reqId: string
+  traceName: string
+  wsId?: string
+  dataSource?: string
+  ts: number | string | undefined
+  tsNum: number
+  dur: number
+  tu: any
+  tokens: number
+  status: string
+  experimentId?: string
+}
+
+interface ExpRow {
+  id: string
+  name: string
+  shortName: string
+  stage: string
+  owner: string
+  dataSource?: string
+  created: number | string | undefined
+}
+
+interface RunRow {
+  id: string
+  runName: string
+  status: string
+  start: number
+  dur: number
+  metrics: Array<{ key: string; value: any }>
+}
+
+interface ModelRow {
+  name: string
+  shortName: string
+  catalog: string
+  aliases: Array<{ alias: string }>
+  owner: string
+  updated: number
+}
+
 function TracesPanel({ workspaceUrl, workspaceId, workspaceHosts }: { workspaceUrl: string; workspaceId?: string; workspaceHosts?: Record<string,string> }) {
   const [windowDays, setWindowDays] = useState<TraceWindow>(30)
   const { data: traces, isLoading } = useMlflowTraces(workspaceId, windowDays)
   const { data: summary } = useMlflowTracesSummary(workspaceId, windowDays)
   const [selectedTraceId, setSelectedTraceId] = useState<string | null>(null)
   const [selectedTraceWs, setSelectedTraceWs] = useState<string | undefined>(undefined)
-  const [tracePage, setTracePage] = useState(0)
-  const [tracePageSize, setTracePageSize] = useState(10)
-
   const traceList = traces || []
   // The Lakebase-cached row uses {state, execution_duration, request_time}.
   // Live MLflow REST hits (cross-workspace) use info.{status, execution_time_ms, timestamp_ms}.
@@ -352,6 +385,41 @@ function TracesPanel({ workspaceUrl, workspaceId, workspaceHosts }: { workspaceU
     traceList.length > 0
       ? traceList.reduce((sum: number, t: any) => sum + (traceDur(t) || 0), 0) / traceList.length
       : 0
+
+  const traceRows = useMemo<TraceRow[]>(() => traceList.map((t: any) => {
+    const reqId = t.request_id || t.info?.request_id || '—'
+    // tags arrives as a JSON string from JSONB or an array of {key,value} from REST.
+    const tagsParsed = (() => {
+      const raw = t.tags ?? t.info?.tags
+      if (!raw) return {}
+      if (typeof raw === 'string') { try { return JSON.parse(raw) } catch { return {} } }
+      if (Array.isArray(raw)) return Object.fromEntries(raw.map((x: any) => [x.key, x.value]))
+      return raw
+    })()
+    // token_usage arrives as parsed JSON from JSONB or as a JSON string.
+    const tu = (() => {
+      const raw = t.token_usage
+      if (!raw) return {}
+      if (typeof raw === 'string') { try { return JSON.parse(raw) } catch { return {} } }
+      return raw
+    })()
+    const rawTs = traceTs(t)
+    const tsNum = typeof rawTs === 'number' ? rawTs : rawTs ? (Number(rawTs) || Date.parse(rawTs) || 0) : 0
+    return {
+      key: `${t.workspace_id || 'local'}-${reqId}`,
+      reqId,
+      traceName: t.trace_name || tagsParsed['mlflow.traceName'] || '—',
+      wsId: t.workspace_id,
+      dataSource: t.data_source,
+      ts: rawTs,
+      tsNum,
+      dur: traceDur(t),
+      tu,
+      tokens: tu.total_tokens ?? ((tu.input_tokens || 0) + (tu.output_tokens || 0)),
+      status: traceState(t) || '—',
+      experimentId: t.experiment_id || t.info?.experiment_id,
+    }
+  }), [traceList])
 
   // If a trace is selected, show the detail view. The "View in MLflow" link
   // inside the detail must point at the trace's owning workspace, not the
@@ -398,7 +466,7 @@ function TracesPanel({ workspaceUrl, workspaceId, workspaceHosts }: { workspaceU
             {TRACE_WINDOW_OPTIONS.map((d) => (
               <button
                 key={d}
-                onClick={() => { setWindowDays(d); setTracePage(0) }}
+                onClick={() => setWindowDays(d)}
                 className={`px-2 py-1 rounded font-medium transition-colors ${
                   windowDays === d
                     ? 'bg-db-red text-white'
@@ -420,105 +488,62 @@ function TracesPanel({ workspaceUrl, workspaceId, workspaceHosts }: { workspaceU
               No traces found. Run an agent to generate traces.
             </div>
           ) : (
-            <>
-            <div className="divide-y divide-gray-100 dark:divide-gray-700">
-              {/* Header */}
-              <div className={`grid gap-3 py-2 text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide ${workspaceId ? 'grid-cols-[2rem_1fr_1fr_8rem_5rem_4rem_4rem_4rem_4rem]' : 'grid-cols-12'}`}>
-                <div className={workspaceId ? '' : 'col-span-1'} />
-                <div className={workspaceId ? '' : 'col-span-3'}>Request ID</div>
-                <div className={workspaceId ? '' : 'col-span-2'}>Trace Name</div>
-                {workspaceId && <div>Workspace</div>}
-                <div className={workspaceId ? '' : 'col-span-2'}>Timestamp</div>
-                <div className={workspaceId ? 'text-right' : 'col-span-1 text-right'}>Duration</div>
-                <div className={workspaceId ? 'text-right' : 'col-span-1 text-right'}>Tokens</div>
-                <div className={workspaceId ? 'text-center' : 'col-span-1 text-center'}>Status</div>
-                <div className={workspaceId ? 'text-right' : 'col-span-1 text-right'}>Actions</div>
-              </div>
-              {(() => {
-                const totalPages = Math.max(1, Math.ceil(traceList.length / tracePageSize))
-                const safePage = Math.min(tracePage, totalPages - 1)
-                const paged = traceList.slice(safePage * tracePageSize, (safePage + 1) * tracePageSize)
-                return paged
-              })().map((t: any) => {
-                const reqId = t.request_id || t.info?.request_id || '—'
-                const status = traceState(t) || '—'
-                const dur = traceDur(t)
-                const ts = traceTs(t)
-                // tags arrives as a JSON string from JSONB or an array of {key,value} from REST.
-                const tagsParsed = (() => {
-                  const raw = t.tags ?? t.info?.tags
-                  if (!raw) return {}
-                  if (typeof raw === 'string') { try { return JSON.parse(raw) } catch { return {} } }
-                  if (Array.isArray(raw)) return Object.fromEntries(raw.map((x: any) => [x.key, x.value]))
-                  return raw
-                })()
-                const traceName = t.trace_name || tagsParsed['mlflow.traceName'] || '—'
-                const experimentId = t.experiment_id || t.info?.experiment_id
-                const traceWsId = t.workspace_id
-                // token_usage arrives as parsed JSON from JSONB or as a JSON string.
-                const tu = (() => {
-                  const raw = t.token_usage
-                  if (!raw) return {}
-                  if (typeof raw === 'string') { try { return JSON.parse(raw) } catch { return {} } }
-                  return raw
-                })()
-                const totalTokens = tu.total_tokens ?? ((tu.input_tokens || 0) + (tu.output_tokens || 0))
-
-                return (
-                  <div
-                    key={`${traceWsId || 'local'}-${reqId}`}
-                    className={`grid gap-3 py-2.5 items-center hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer rounded transition-colors ${workspaceId ? 'grid-cols-[2rem_1fr_1fr_8rem_5rem_4rem_4rem_4rem_4rem]' : 'grid-cols-12'}`}
-                    onClick={() => { setSelectedTraceId(reqId); setSelectedTraceWs(traceWsId) }}
-                  >
-                    <div className={`${workspaceId ? '' : 'col-span-1'} flex justify-center`}>
-                      <ChevronRight className="w-4 h-4 text-gray-400" />
+            <SortablePagedTable<TraceRow>
+              rows={traceRows}
+              rowKey={(r) => r.key}
+              defaultSort="ts"
+              search={(r) => `${r.reqId} ${r.traceName} ${r.wsId ?? 'local'} ${r.status}`}
+              searchPlaceholder="Search request ID, trace name, workspace…"
+              filter={{ value: (r) => r.status }}
+              onRowClick={(r) => { setSelectedTraceId(r.reqId); setSelectedTraceWs(r.wsId) }}
+              columns={[
+                { key: 'reqId', label: 'Request ID', className: 'font-mono text-xs text-gray-700 dark:text-gray-300 max-w-[14rem] truncate',
+                  render: (r) => (
+                    <span className="inline-flex items-center gap-1 min-w-0">
+                      <ChevronRight className="w-3.5 h-3.5 text-gray-400 flex-shrink-0" />
+                      <span className="truncate">{r.reqId}</span>
+                    </span>
+                  ) },
+                { key: 'traceName', label: 'Trace Name', className: 'text-xs text-gray-500 max-w-[12rem] truncate' },
+                ...(workspaceId ? [{ key: 'ws', label: 'Workspace', sortValue: (r: TraceRow) => r.wsId ?? 'local',
+                  render: (r: TraceRow) => (
+                    <div className="text-xs flex flex-col items-start gap-0.5 min-w-0">
+                      <Badge variant="default" className="text-[10px] font-mono truncate max-w-full">
+                        {r.wsId ? r.wsId.substring(0, 8) + '…' : 'local'}
+                      </Badge>
+                      <div className="truncate max-w-full">{dataSourceBadge(r.dataSource)}</div>
                     </div>
-                    <div className={`${workspaceId ? '' : 'col-span-3'} font-mono text-xs text-gray-700 dark:text-gray-300 truncate`}>
-                      {reqId}
-                    </div>
-                    <div className={`${workspaceId ? '' : 'col-span-2'} text-xs text-gray-500 truncate`}>{traceName}</div>
-                    {workspaceId && (
-                      <div className="text-xs flex flex-col items-start gap-0.5 min-w-0">
-                        <Badge variant="default" className="text-[10px] font-mono truncate max-w-full">
-                          {traceWsId ? traceWsId.substring(0, 8) + '…' : 'local'}
-                        </Badge>
-                        <div className="truncate max-w-full">{dataSourceBadge(t.data_source)}</div>
-                      </div>
-                    )}
-                    <div className={`${workspaceId ? '' : 'col-span-2'} text-xs text-gray-500`}>{tsToDate(ts)}</div>
-                    <div className={`${workspaceId ? 'text-right' : 'col-span-1 text-right'} text-xs font-medium`}>
-                      {msToReadable(dur)}
-                    </div>
-                    <div className={`${workspaceId ? 'text-right' : 'col-span-1 text-right'} text-xs text-gray-600 dark:text-gray-300`}
-                         title={tu.input_tokens != null
-                           ? `in ${tu.input_tokens} / out ${tu.output_tokens || 0}`
-                           : 'No token usage recorded — this trace likely isn’t a direct LLM call'}>
-                      {totalTokens ? totalTokens.toLocaleString() : '—'}
-                    </div>
-                    <div className={`${workspaceId ? 'text-center' : 'col-span-1'} flex justify-center`}>{statusIcon(status)}</div>
-                    <div className={`${workspaceId ? 'text-right' : 'col-span-1 text-right'}`}>
-                      {experimentId && (() => {
-                        const base = resolveWorkspaceUrl(traceWsId, workspaceHosts, workspaceUrl)
-                        if (!base) return null
-                        return (
-                          <a
-                            href={`${base}/ml/experiments/${experimentId}?searchFilter=request_id%3D%27${reqId}%27&compareRunsMode=TRACES`}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-blue-600 hover:text-blue-800 text-xs inline-flex items-center gap-1"
-                            onClick={(e) => e.stopPropagation()}
-                          >
-                            MLflow <ExternalLink className="w-3 h-3" />
-                          </a>
-                        )
-                      })()}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-            <TablePagination page={tracePage} totalItems={traceList.length} pageSize={tracePageSize} onPageChange={setTracePage} onPageSizeChange={setTracePageSize} />
-            </>
+                  ) }] : []),
+                { key: 'ts', label: 'Timestamp', className: 'text-xs text-gray-500 whitespace-nowrap', sortValue: (r) => r.tsNum, render: (r) => tsToDate(r.ts) },
+                { key: 'dur', label: 'Duration', align: 'right', className: 'text-xs font-medium', render: (r) => msToReadable(r.dur) },
+                { key: 'tokens', label: 'Tokens', align: 'right', className: 'text-xs text-gray-600 dark:text-gray-300',
+                  render: (r) => (
+                    <span title={r.tu.input_tokens != null
+                      ? `in ${r.tu.input_tokens} / out ${r.tu.output_tokens || 0}`
+                      : 'No token usage recorded — this trace likely isn’t a direct LLM call'}>
+                      {r.tokens ? r.tokens.toLocaleString() : '—'}
+                    </span>
+                  ) },
+                { key: 'status', label: 'Status', render: (r) => <span className="inline-flex">{statusIcon(r.status)}</span> },
+                { key: 'actions', label: 'Actions', align: 'right', unsortable: true,
+                  render: (r) => {
+                    if (!r.experimentId) return null
+                    const base = resolveWorkspaceUrl(r.wsId, workspaceHosts, workspaceUrl)
+                    if (!base) return null
+                    return (
+                      <a
+                        href={`${base}/ml/experiments/${r.experimentId}?searchFilter=request_id%3D%27${r.reqId}%27&compareRunsMode=TRACES`}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="text-blue-600 hover:text-blue-800 text-xs inline-flex items-center gap-1"
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        MLflow <ExternalLink className="w-3 h-3" />
+                      </a>
+                    )
+                  } },
+              ]}
+            />
           )}
         </CardContent>
       </Card>
@@ -1248,40 +1273,45 @@ function SpanWaterfall({ spans }: { spans: Span[] }) {
  *  Tool spans can run in parallel so per-row bars may sum past 100% — that's
  *  meaningful and we show it without clamping. */
 function ToolCallBreakdown({ spans }: { spans: Span[] }) {
-  const toolSpans = (spans || []).filter((s) => spanKind(s) === 'TOOL')
-  if (!toolSpans.length) return null
-
-  // Trace wall-clock from all spans (not just tools) so the % reflects the
-  // tool's share of the user-visible latency.
-  const allStarts = (spans || []).map(spanStartMs).filter((n) => n > 0)
-  const allEnds = (spans || []).map(spanEndMs).filter((n) => n > 0)
-  const traceMs = allStarts.length && allEnds.length ? Math.max(...allEnds) - Math.min(...allStarts) : 0
-
-  type Row = { name: string; count: number; totalMs: number; errors: number }
-  const groups = new Map<string, Row>()
-  let totalErrs = 0
-  for (const s of toolSpans) {
-    const name = (s.name && String(s.name)) || 'unknown'
-    const start = spanStartMs(s)
-    const end = spanEndMs(s)
-    const dur = end > start ? end - start : 0
-    const isErr = spanStatusOk(s) === 'ERROR'
-    if (isErr) totalErrs += 1
-    const g = groups.get(name) || { name, count: 0, totalMs: 0, errors: 0 }
-    g.count += 1
-    g.totalMs += dur
-    if (isErr) g.errors += 1
-    groups.set(name, g)
-  }
-  const rows = Array.from(groups.values()).sort((a, b) => b.totalMs - a.totalMs)
-  const totalToolMs = rows.reduce((s, r) => s + r.totalMs, 0)
+  type Row = { name: string; count: number; totalMs: number; avg: number; errors: number; pct: number }
+  const { toolCount, rows, totalErrs, traceMs, totalToolMs } = useMemo(() => {
+    const toolSpans = (spans || []).filter((s) => spanKind(s) === 'TOOL')
+    // Trace wall-clock from all spans (not just tools) so the % reflects the
+    // tool's share of the user-visible latency.
+    const allStarts = (spans || []).map(spanStartMs).filter((n) => n > 0)
+    const allEnds = (spans || []).map(spanEndMs).filter((n) => n > 0)
+    const traceMs = allStarts.length && allEnds.length ? Math.max(...allEnds) - Math.min(...allStarts) : 0
+    const groups = new Map<string, Row>()
+    let totalErrs = 0
+    for (const s of toolSpans) {
+      const name = (s.name && String(s.name)) || 'unknown'
+      const start = spanStartMs(s)
+      const end = spanEndMs(s)
+      const dur = end > start ? end - start : 0
+      const isErr = spanStatusOk(s) === 'ERROR'
+      if (isErr) totalErrs += 1
+      const g = groups.get(name) || { name, count: 0, totalMs: 0, avg: 0, errors: 0, pct: 0 }
+      g.count += 1
+      g.totalMs += dur
+      if (isErr) g.errors += 1
+      groups.set(name, g)
+    }
+    const rows = Array.from(groups.values()).map((g) => ({
+      ...g,
+      avg: g.count > 0 ? g.totalMs / g.count : 0,
+      pct: traceMs > 0 ? (g.totalMs / traceMs) * 100 : 0,
+    }))
+    const totalToolMs = rows.reduce((s, r) => s + r.totalMs, 0)
+    return { toolCount: toolSpans.length, rows, totalErrs, traceMs, totalToolMs }
+  }, [spans])
+  if (!toolCount) return null
   const color = KIND_COLORS.TOOL
 
   return (
     <Card>
       <CardHeader className="pb-2">
         <CardTitle className="text-base flex items-center gap-2">
-          <Wrench className="w-4 h-4" /> Tool Calls ({toolSpans.length})
+          <Wrench className="w-4 h-4" /> Tool Calls ({toolCount})
           <span className="text-[11px] text-gray-500 dark:text-gray-400 font-normal ml-2">
             {rows.length} unique · {msToReadable(totalToolMs)} total
             {totalErrs > 0 && <span className="ml-2 text-red-500">· {totalErrs} error{totalErrs===1?'':'s'}</span>}
@@ -1290,40 +1320,32 @@ function ToolCallBreakdown({ spans }: { spans: Span[] }) {
         </CardTitle>
       </CardHeader>
       <CardContent>
-        <div className="grid grid-cols-[minmax(0,1.5fr)_3rem_4.5rem_4.5rem_3rem_minmax(0,2fr)] gap-2 px-1 py-1.5 text-[10px] uppercase tracking-wide text-gray-500 dark:text-gray-400 border-b border-gray-200 dark:border-gray-700">
-          <div>Tool</div>
-          <div className="text-right">Count</div>
-          <div className="text-right">Total</div>
-          <div className="text-right">Avg</div>
-          <div className="text-right">Err</div>
-          <div>% of trace</div>
-        </div>
-        {rows.map((r) => {
-          const avg = r.count > 0 ? r.totalMs / r.count : 0
-          const pct = traceMs > 0 ? (r.totalMs / traceMs) * 100 : 0
-          // Cap visual bar at 100% but keep numeric label exact.
-          const barPct = Math.min(100, pct)
-          return (
-            <div
-              key={r.name}
-              className="grid grid-cols-[minmax(0,1.5fr)_3rem_4.5rem_4.5rem_3rem_minmax(0,2fr)] gap-2 px-1 py-1.5 text-xs border-b border-gray-100 dark:border-gray-800 last:border-0 items-center"
-            >
-              <div className="truncate font-medium text-gray-800 dark:text-gray-200" title={r.name}>{r.name}</div>
-              <div className="text-right">{r.count}</div>
-              <div className="text-right font-medium">{msToReadable(r.totalMs)}</div>
-              <div className="text-right text-gray-500 dark:text-gray-400">{msToReadable(Math.round(avg))}</div>
-              <div className="text-right">
-                {r.errors > 0 ? <span className="text-red-500 font-medium">{r.errors}</span> : <span className="text-gray-400">—</span>}
-              </div>
-              <div className="flex items-center gap-2">
-                <div className="relative h-2 bg-gray-100 dark:bg-gray-700 rounded flex-1">
-                  <div className="absolute inset-y-0 left-0 rounded" style={{ width: `${barPct}%`, backgroundColor: color, opacity: 0.85 }} />
+        <SortablePagedTable<Row>
+          rows={rows}
+          rowKey={(r) => r.name}
+          defaultSort="totalMs"
+          search={rows.length > 10 ? (r) => r.name : undefined}
+          searchPlaceholder="Search tools…"
+          columns={[
+            { key: 'name', label: 'Tool', className: 'text-xs font-medium text-gray-800 dark:text-gray-200 max-w-[16rem] truncate',
+              render: (r) => <span title={r.name}>{r.name}</span> },
+            { key: 'count', label: 'Count', align: 'right', className: 'text-xs' },
+            { key: 'totalMs', label: 'Total', align: 'right', className: 'text-xs font-medium', render: (r) => msToReadable(r.totalMs) },
+            { key: 'avg', label: 'Avg', align: 'right', className: 'text-xs text-gray-500 dark:text-gray-400', render: (r) => msToReadable(Math.round(r.avg)) },
+            { key: 'errors', label: 'Err', align: 'right', className: 'text-xs',
+              render: (r) => r.errors > 0 ? <span className="text-red-500 font-medium">{r.errors}</span> : <span className="text-gray-400">—</span> },
+            { key: 'pct', label: '% of trace', className: 'text-xs w-[35%]',
+              render: (r) => (
+                <div className="flex items-center gap-2">
+                  <div className="relative h-2 bg-gray-100 dark:bg-gray-700 rounded flex-1">
+                    {/* Cap the bar at 100% but keep the label exact. */}
+                    <div className="absolute inset-y-0 left-0 rounded" style={{ width: `${Math.min(100, r.pct)}%`, backgroundColor: color, opacity: 0.85 }} />
+                  </div>
+                  <span className="text-[10px] text-gray-500 dark:text-gray-400 tabular-nums w-9 text-right">{r.pct.toFixed(0)}%</span>
                 </div>
-                <span className="text-[10px] text-gray-500 dark:text-gray-400 tabular-nums w-9 text-right">{pct.toFixed(0)}%</span>
-              </div>
-            </div>
-          )
-        })}
+              ) },
+          ]}
+        />
       </CardContent>
     </Card>
   )
@@ -1429,12 +1451,27 @@ function AssessmentsCard({ assessments }: { assessments: Assessment[] }) {
 function ExperimentsPanel({ workspaceUrl, workspaceId, workspaceHosts }: { workspaceUrl: string; workspaceId?: string; workspaceHosts?: Record<string,string> }) {
   const { data: experiments, isLoading } = useMlflowExperiments(workspaceId)
   const [selectedExpId, setSelectedExpId] = useState<string | null>(null)
-  const [expPage, setExpPage] = useState(0)
-  const [expPageSize, setExpPageSize] = useState(10)
   const expList = experiments || []
+  const expRows = useMemo<ExpRow[]>(() => expList.map((exp: any) => {
+    const name = exp.name || '—'
+    // Tags can be [{key, value}] (REST) or {key: value} (cache) or null
+    const expTags = exp.tags || {}
+    const ownerTag = Array.isArray(expTags)
+      ? expTags.find((t: any) => t.key === 'mlflow.ownerEmail')?.value
+      : expTags['mlflow.ownerEmail']
+    return {
+      id: String(exp.experiment_id),
+      name,
+      shortName: name.split('/').pop() || name,
+      stage: exp.lifecycle_stage || '—',
+      owner: ownerTag || name.match(/\/Users\/([^/]+)/)?.[1] || '—',  // fallback: extract from path
+      dataSource: exp.data_source,
+      created: exp.creation_time || exp.last_update_time,
+    }
+  }), [expList])
 
   if (selectedExpId) {
-    const exp = expList.find((e: any) => e.experiment_id === selectedExpId)
+    const exp = expList.find((e: any) => String(e.experiment_id) === selectedExpId)
     // Route the "Open in MLflow" link to the experiment's owning workspace.
     const expWorkspaceUrl = resolveWorkspaceUrl(exp?.workspace_id, workspaceHosts, workspaceUrl)
     return (
@@ -1476,68 +1513,39 @@ function ExperimentsPanel({ workspaceUrl, workspaceId, workspaceHosts }: { works
           ) : expList.length === 0 ? (
             <div className="text-sm text-gray-400 text-center py-12">No experiments found.</div>
           ) : (
-            <>
-            <div className="divide-y divide-gray-100 dark:divide-gray-700">
-              {/* Header */}
-              <div className="grid grid-cols-12 gap-3 py-2 text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide">
-                <div className="col-span-1" />
-                <div className="col-span-4">Name</div>
-                <div className="col-span-2">ID</div>
-                <div className="col-span-1">Status</div>
-                <div className="col-span-2">Owner</div>
-                <div className="col-span-2 text-right">Created</div>
-              </div>
-              {(() => {
-                const totalPages = Math.max(1, Math.ceil(expList.length / expPageSize))
-                const safePage = Math.min(expPage, totalPages - 1)
-                return expList.slice(safePage * expPageSize, (safePage + 1) * expPageSize)
-              })().map((exp: any) => {
-                const name = exp.name || '—'
-                const shortName = name.split('/').pop() || name
-                // Tags can be [{key, value}] (REST) or {key: value} (cache) or null
-                const expTags = exp.tags || {}
-                const owner = Array.isArray(expTags)
-                  ? expTags.find((t: any) => t.key === 'mlflow.ownerEmail')?.value
-                  : expTags['mlflow.ownerEmail']
-                  || name.match(/\/Users\/([^/]+)/)?.[1]  // fallback: extract from path
-                  || '—'
-                return (
-                  <div
-                    key={exp.experiment_id}
-                    className="grid grid-cols-12 gap-3 py-2.5 items-center hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer rounded transition-colors"
-                    onClick={() => setSelectedExpId(exp.experiment_id)}
-                  >
-                    <div className="col-span-1 flex justify-center">
-                      <ChevronRight className="w-4 h-4 text-gray-400" />
-                    </div>
-                    <div className="col-span-4">
-                      <div className="font-medium text-gray-900 dark:text-gray-100 text-sm">{shortName}</div>
-                      <div className="text-xs text-gray-400 truncate">{name}</div>
-                    </div>
-                    <div className="col-span-2 font-mono text-xs text-gray-500">
-                      {exp.experiment_id}
-                    </div>
-                    <div className="col-span-1">
-                      <Badge
-                        variant={exp.lifecycle_stage === 'active' ? 'success' : 'default'}
-                        className="text-xs"
-                      >
-                        {exp.lifecycle_stage}
-                      </Badge>
-                    </div>
-                    <div className="col-span-2 text-xs text-gray-500 truncate flex items-center gap-1">
-                      {owner}
-                      {exp.data_source && dataSourceBadge(exp.data_source)}
-                    </div>
-                    <div className="col-span-2 text-xs text-gray-500 text-right">
-                      {tsToDate(exp.creation_time || exp.last_update_time)}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-            <TablePagination page={expPage} totalItems={expList.length} pageSize={expPageSize} onPageChange={setExpPage} onPageSizeChange={setExpPageSize} />
-            </>
+            <SortablePagedTable<ExpRow>
+              rows={expRows}
+              rowKey={(r) => r.id}
+              defaultSort="created"
+              search={(r) => `${r.name} ${r.id} ${r.owner}`}
+              searchPlaceholder="Search name, ID, owner…"
+              filter={{ value: (r) => r.stage }}
+              onRowClick={(r) => setSelectedExpId(r.id)}
+              columns={[
+                { key: 'shortName', label: 'Name', className: 'max-w-[22rem]',
+                  render: (r) => (
+                    <span className="flex items-start gap-1 min-w-0">
+                      <ChevronRight className="w-3.5 h-3.5 mt-0.5 text-gray-400 flex-shrink-0" />
+                      <span className="min-w-0">
+                        <span className="block font-medium text-gray-900 dark:text-gray-100 text-sm truncate">{r.shortName}</span>
+                        <span className="block text-xs text-gray-400 truncate">{r.name}</span>
+                      </span>
+                    </span>
+                  ) },
+                { key: 'id', label: 'ID', className: 'font-mono text-xs text-gray-500' },
+                { key: 'stage', label: 'Status',
+                  render: (r) => <Badge variant={r.stage === 'active' ? 'success' : 'default'} className="text-xs">{r.stage}</Badge> },
+                { key: 'owner', label: 'Owner', className: 'text-xs text-gray-500 max-w-[14rem]',
+                  render: (r) => (
+                    <span className="flex items-center gap-1 min-w-0">
+                      <span className="truncate">{r.owner}</span>
+                      {r.dataSource && dataSourceBadge(r.dataSource)}
+                    </span>
+                  ) },
+                { key: 'created', label: 'Created', align: 'right', className: 'text-xs text-gray-500 whitespace-nowrap',
+                  sortValue: (r) => Number(r.created) || 0, render: (r) => tsToDate(r.created) },
+              ]}
+            />
           )}
         </CardContent>
       </Card>
@@ -1563,8 +1571,20 @@ function ExperimentDetailView({
   const { data: runs, isLoading: runsLoading } = useMlflowRuns(experimentId)
   const runList = useMemo(() => (runs || []).map(toRestRun), [runs])
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
-  const [expRunPage, setExpRunPage] = useState(0)
-  const [expRunPageSize, setExpRunPageSize] = useState(10)
+  const runRows = useMemo<RunRow[]>(() => runList.map((r: any) => {
+    const info = r.info || {}
+    const data = r.data || {}
+    const tags = data.tags || []
+    const id = String(info.run_id || '')
+    return {
+      id,
+      runName: tags.find((t: any) => t.key === 'mlflow.runName')?.value || id.substring(0, 8),
+      status: info.status || '—',
+      start: Number(info.start_time || 0),
+      dur: Number(info.end_time || 0) - Number(info.start_time || 0),
+      metrics: data.metrics || [],
+    }
+  }), [runList])
 
   const name = experiment?.name || '—'
   const shortName = name.split('/').pop() || name
@@ -1584,7 +1604,7 @@ function ExperimentDetailView({
   // to the experiment's workspace in the parent panel, and runs in an
   // experiment share that workspace, so reuse it here.
   if (selectedRunId) {
-    const run = runList.find((r: any) => r.info?.run_id === selectedRunId)
+    const run = runList.find((r: any) => String(r.info?.run_id || '') === selectedRunId)
     return (
       <RunDetailView
         run={run}
@@ -1686,62 +1706,46 @@ function ExperimentDetailView({
           ) : runList.length === 0 ? (
             <div className="text-sm text-gray-400 text-center py-12">No runs found for this experiment.</div>
           ) : (
-            <>
-            <div className="divide-y divide-gray-100 dark:divide-gray-700">
-              <div className="grid grid-cols-12 gap-3 py-2 text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide">
-                <div className="col-span-1" />
-                <div className="col-span-3">Run Name</div>
-                <div className="col-span-2">Status</div>
-                <div className="col-span-2">Started</div>
-                <div className="col-span-2 text-right">Duration</div>
-                <div className="col-span-2">Metrics</div>
-              </div>
-              {(() => {
-                const totalPages = Math.max(1, Math.ceil(runList.length / expRunPageSize))
-                const safePage = Math.min(expRunPage, totalPages - 1)
-                return runList.slice(safePage * expRunPageSize, (safePage + 1) * expRunPageSize)
-              })().map((r: any) => {
-                const info = r.info || {}
-                const data = r.data || {}
-                const metrics = data.metrics || []
-                const tags = data.tags || []
-                const dur = Number(info.end_time || 0) - Number(info.start_time || 0)
-                const runName = tags.find((t: any) => t.key === 'mlflow.runName')?.value || info.run_id?.substring(0, 8)
-                return (
-                  <div
-                    key={info.run_id}
-                    className="grid grid-cols-12 gap-3 py-2.5 items-center hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer rounded transition-colors"
-                    onClick={() => setSelectedRunId(info.run_id)}
-                  >
-                    <div className="col-span-1 flex justify-center">
-                      <ChevronRight className="w-4 h-4 text-gray-400" />
-                    </div>
-                    <div className="col-span-3">
-                      <div className="font-medium text-gray-900 dark:text-gray-100 text-xs">{runName}</div>
-                      <div className="font-mono text-[11px] text-gray-400">{info.run_id?.substring(0, 16)}…</div>
-                    </div>
-                    <div className="col-span-2 flex items-center gap-1.5">
-                      {statusIcon(info.status)} <span className="text-xs">{info.status}</span>
-                    </div>
-                    <div className="col-span-2 text-xs text-gray-500">{tsToDate(info.start_time)}</div>
-                    <div className="col-span-2 text-xs text-right font-medium">{dur > 0 ? msToReadable(dur) : '—'}</div>
-                    <div className="col-span-2 flex gap-1 flex-wrap">
-                      {metrics.slice(0, 2).map((m: any) => (
+            <SortablePagedTable<RunRow>
+              rows={runRows}
+              rowKey={(r) => r.id}
+              defaultSort="start"
+              search={(r) => `${r.runName} ${r.id} ${r.status}`}
+              searchPlaceholder="Search run name, ID, status…"
+              filter={{ value: (r) => r.status }}
+              onRowClick={(r) => setSelectedRunId(r.id)}
+              columns={[
+                { key: 'runName', label: 'Run Name',
+                  render: (r) => (
+                    <span className="flex items-start gap-1 min-w-0">
+                      <ChevronRight className="w-3.5 h-3.5 mt-0.5 text-gray-400 flex-shrink-0" />
+                      <span className="min-w-0">
+                        <span className="block font-medium text-gray-900 dark:text-gray-100 text-xs">{r.runName}</span>
+                        <span className="block font-mono text-[11px] text-gray-400">{r.id.substring(0, 16)}…</span>
+                      </span>
+                    </span>
+                  ) },
+                { key: 'status', label: 'Status',
+                  render: (r) => <span className="inline-flex items-center gap-1.5">{statusIcon(r.status)} <span className="text-xs">{r.status}</span></span> },
+                { key: 'start', label: 'Started', className: 'text-xs text-gray-500 whitespace-nowrap', render: (r) => tsToDate(r.start) },
+                { key: 'dur', label: 'Duration', align: 'right', className: 'text-xs font-medium',
+                  sortValue: (r) => (r.dur > 0 ? r.dur : null), render: (r) => (r.dur > 0 ? msToReadable(r.dur) : '—') },
+                { key: 'metrics', label: 'Metrics', unsortable: true,
+                  render: (r) => (
+                    <span className="flex gap-1 flex-wrap">
+                      {r.metrics.slice(0, 2).map((m) => (
                         <Badge key={m.key} variant="default" className="text-[10px]">
                           {m.key}: {Number(m.value).toFixed(3)}
                         </Badge>
                       ))}
-                      {metrics.length > 2 && (
-                        <Badge variant="default" className="text-[10px]">+{metrics.length - 2}</Badge>
+                      {r.metrics.length > 2 && (
+                        <Badge variant="default" className="text-[10px]">+{r.metrics.length - 2}</Badge>
                       )}
-                      {metrics.length === 0 && <span className="text-xs text-gray-400">—</span>}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-            <TablePagination page={expRunPage} totalItems={runList.length} pageSize={expRunPageSize} onPageChange={setExpRunPage} onPageSizeChange={setExpRunPageSize} />
-            </>
+                      {r.metrics.length === 0 && <span className="text-xs text-gray-400">—</span>}
+                    </span>
+                  ) },
+              ]}
+            />
           )}
         </CardContent>
       </Card>
@@ -2054,8 +2058,17 @@ function ModelsPanel({ workspaceUrl, workspaceId, workspaceHosts }: { workspaceU
   const { data: models, isLoading } = useMlflowModels(workspaceId)
   const modelList = models || []
   const [selectedModel, setSelectedModel] = useState<string | null>(null)
-  const [modelPage, setModelPage] = useState(0)
-  const [modelPageSize, setModelPageSize] = useState(10)
+  const modelRows = useMemo<ModelRow[]>(() => modelList.map((m: any) => {
+    const parts = (m.name || '').split('.')
+    return {
+      name: m.name || '',
+      shortName: parts[parts.length - 1] || m.name || '—',
+      catalog: parts[0] || '—',
+      aliases: m.aliases || [],
+      owner: m.user_id || '—',
+      updated: Number(m.last_updated_timestamp) || 0,
+    }
+  }), [modelList])
 
   if (selectedModel) {
     const model = modelList.find((m: any) => m.name === selectedModel)
@@ -2101,62 +2114,40 @@ function ModelsPanel({ workspaceUrl, workspaceId, workspaceHosts }: { workspaceU
           ) : modelList.length === 0 ? (
             <div className="text-sm text-gray-400 text-center py-12">No models found.</div>
           ) : (
-            <>
-            <div className="divide-y divide-gray-100 dark:divide-gray-700">
-              {/* Header */}
-              <div className="grid grid-cols-12 gap-3 py-2 text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wide">
-                <div className="col-span-1" />
-                <div className="col-span-4">Model Name</div>
-                <div className="col-span-2">Catalog</div>
-                <div className="col-span-2">Aliases</div>
-                <div className="col-span-1">Owner</div>
-                <div className="col-span-2 text-right">Updated</div>
-              </div>
-              {(() => {
-                const totalPages = Math.max(1, Math.ceil(modelList.length / modelPageSize))
-                const safePage = Math.min(modelPage, totalPages - 1)
-                return modelList.slice(safePage * modelPageSize, (safePage + 1) * modelPageSize)
-              })().map((m: any) => {
-                const parts = (m.name || '').split('.')
-                const shortName = parts[parts.length - 1] || m.name
-                const catalog = parts[0] || '—'
-                const aliases = m.aliases || []
-                return (
-                  <div
-                    key={m.name}
-                    className="grid grid-cols-12 gap-3 py-2.5 items-center hover:bg-gray-50 dark:hover:bg-gray-800 cursor-pointer rounded transition-colors"
-                    onClick={() => setSelectedModel(m.name)}
-                  >
-                    <div className="col-span-1 flex justify-center">
-                      <ChevronRight className="w-4 h-4 text-gray-400" />
-                    </div>
-                    <div className="col-span-4">
-                      <div className="font-medium text-gray-900 dark:text-gray-100 text-sm">{shortName}</div>
-                      <div className="text-xs text-gray-400 truncate">{m.name}</div>
-                    </div>
-                    <div className="col-span-2">
-                      <Badge variant="default" className="text-xs">{catalog}</Badge>
-                    </div>
-                    <div className="col-span-2 flex gap-1 flex-wrap">
-                      {aliases.map((a: any) => (
-                        <Badge key={a.alias} variant="success" className="text-[10px]">
-                          {a.alias}
-                        </Badge>
+            <SortablePagedTable<ModelRow>
+              rows={modelRows}
+              rowKey={(r) => r.name}
+              defaultSort="updated"
+              search={(r) => `${r.name} ${r.owner} ${r.aliases.map((a) => a.alias).join(' ')}`}
+              searchPlaceholder="Search model, catalog, owner, alias…"
+              filter={{ value: (r) => r.catalog, max: 8 }}
+              onRowClick={(r) => setSelectedModel(r.name)}
+              columns={[
+                { key: 'shortName', label: 'Model Name', className: 'max-w-[22rem]',
+                  render: (r) => (
+                    <span className="flex items-start gap-1 min-w-0">
+                      <ChevronRight className="w-3.5 h-3.5 mt-0.5 text-gray-400 flex-shrink-0" />
+                      <span className="min-w-0">
+                        <span className="block font-medium text-gray-900 dark:text-gray-100 text-sm truncate">{r.shortName}</span>
+                        <span className="block text-xs text-gray-400 truncate">{r.name}</span>
+                      </span>
+                    </span>
+                  ) },
+                { key: 'catalog', label: 'Catalog', render: (r) => <Badge variant="default" className="text-xs">{r.catalog}</Badge> },
+                { key: 'aliases', label: 'Aliases', sortValue: (r) => r.aliases.length,
+                  render: (r) => (
+                    <span className="flex gap-1 flex-wrap">
+                      {r.aliases.map((a) => (
+                        <Badge key={a.alias} variant="success" className="text-[10px]">{a.alias}</Badge>
                       ))}
-                      {aliases.length === 0 && <span className="text-xs text-gray-400">—</span>}
-                    </div>
-                    <div className="col-span-1 text-xs text-gray-500 truncate">
-                      {m.user_id || '—'}
-                    </div>
-                    <div className="col-span-2 text-xs text-gray-500 text-right">
-                      {tsToDate(m.last_updated_timestamp)}
-                    </div>
-                  </div>
-                )
-              })}
-            </div>
-            <TablePagination page={modelPage} totalItems={modelList.length} pageSize={modelPageSize} onPageChange={setModelPage} onPageSizeChange={setModelPageSize} />
-            </>
+                      {r.aliases.length === 0 && <span className="text-xs text-gray-400">—</span>}
+                    </span>
+                  ) },
+                { key: 'owner', label: 'Owner', className: 'text-xs text-gray-500 max-w-[12rem] truncate' },
+                { key: 'updated', label: 'Updated', align: 'right', className: 'text-xs text-gray-500 whitespace-nowrap',
+                  render: (r) => tsToDate(r.updated) },
+              ]}
+            />
           )}
         </CardContent>
       </Card>

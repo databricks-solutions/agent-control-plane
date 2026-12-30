@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { bucketLabel, bucketStart, type Grain } from '@/lib/timeRange'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { StackedBarChart } from '@/components/charts/StackedBarChart'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { MODEL_CREATOR_COLORS, sortCreators } from '@/lib/modelCreator'
 import type { ModelCreatorRow } from '@/api/hooks'
 import { useChartColor } from '@/lib/useChartColor'
@@ -96,36 +97,23 @@ export function ModelCreatorCard({
               valueFormatter={(v) => fmt(metric, Number(v))}
             />
           </div>
-          <table className="w-full text-sm self-start">
-            <thead className="border-b dark:border-gray-700 text-left text-xs text-gray-500 dark:text-gray-400">
-              <tr>
-                <th className="py-2 pr-2">Creator</th>
-                <th className="py-2 px-2 text-right">Request share</th>
-                <th className="py-2 px-2 text-right">Token share</th>
-                <th className="py-2 px-2 text-right">Spend share</th>
-                <th className="py-2 pl-2 text-right">Est. spend</th>
-              </tr>
-            </thead>
-            <tbody>
-              {sortCreators(totals.map((t) => t.creator)).map((c) => {
-                const t = totals.find((x) => x.creator === c)!
-                return (
-                  <tr key={c} className="border-b border-gray-100 dark:border-gray-700/50">
-                    <td className="py-1.5 pr-2">
-                      <span className="inline-flex items-center gap-1.5">
-                        <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: cc(MODEL_CREATOR_COLORS[c] ?? '#C4CCD6') }} />
-                        {c}
-                      </span>
-                    </td>
-                    <td className="py-1.5 px-2 text-right tabular-nums" title={fmt('requests', t.requests)}>{share(t, 'requests')}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums" title={fmt('tokens', t.tokens)}>{share(t, 'tokens')}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{share(t, 'est_spend_usd')}</td>
-                    <td className="py-1.5 pl-2 text-right tabular-nums">{fmt('est_spend_usd', t.est_spend_usd)}</td>
-                  </tr>
-                )
-              })}
-            </tbody>
-          </table>
+          <div className="self-start">
+            <SortablePagedTable rows={totals} rowKey={(t) => t.creator} defaultSort="requests"
+              search={(t) => t.creator} searchPlaceholder="Search creators…" columns={[
+                { key: 'creator', label: 'Creator', render: (t) => (
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="w-2.5 h-2.5 rounded-sm" style={{ backgroundColor: cc(MODEL_CREATOR_COLORS[t.creator] ?? '#C4CCD6') }} />
+                    {t.creator}
+                  </span>) },
+                { key: 'requests', label: 'Request share', align: 'right',
+                  render: (t) => <span title={fmt('requests', t.requests)}>{share(t, 'requests')}</span> },
+                { key: 'tokens', label: 'Token share', align: 'right',
+                  render: (t) => <span title={fmt('tokens', t.tokens)}>{share(t, 'tokens')}</span> },
+                { key: 'spend_share', label: 'Spend share', align: 'right', sortValue: (t) => Number(t.est_spend_usd || 0),
+                  render: (t) => share(t, 'est_spend_usd') },
+                { key: 'est_spend_usd', label: 'Est. spend', align: 'right', render: (t) => fmt('est_spend_usd', t.est_spend_usd) },
+              ]} />
+          </div>
         </div>
       </CardContent>
     </Card>

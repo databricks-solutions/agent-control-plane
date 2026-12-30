@@ -80,6 +80,23 @@ function textColor(value: number, max: number): string {
   return (value / max) > 0.5 ? '#FFFFFF' : '#1B3139'
 }
 
+/** Services-style table search box (Unity Gateway › Services). */
+function TableSearch({ value, onChange, placeholder, small }: { value: string; onChange: (v: string) => void; placeholder: string; small?: boolean }) {
+  return (
+    <div className="relative">
+      <Search className={`absolute left-2.5 ${small ? 'top-2' : 'top-2.5'} w-4 h-4 text-gray-400`} />
+      <input
+        type="text"
+        placeholder={placeholder}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        onClick={(e) => e.stopPropagation()}
+        className={`pl-8 pr-3 ${small ? 'py-1.5 text-xs w-56' : 'py-2 text-sm w-64'} border rounded-lg dark:bg-gray-800 dark:border-gray-600 dark:text-gray-200 focus:ring-2 focus:ring-db-red/30 focus:border-db-red`}
+      />
+    </div>
+  )
+}
+
 export default function AdminPage() {
   const [tab, setTab] = useState<TabKey>('identity')
   // User analytics keep 90 days (user_analytics_daily); principals' activity uses the same window.
@@ -132,6 +149,12 @@ export default function AdminPage() {
   const [rbacPageSize, setRbacPageSize] = useState(10)
   const [matrixPage, setMatrixPage] = useState(0)
   const [matrixPageSize, setMatrixPageSize] = useState(10)
+  // Per-table search (and principal-type chips), like Unity Gateway › Services.
+  const [principalSearch, setPrincipalSearch] = useState('')
+  const [principalType, setPrincipalType] = useState('all')
+  const [builderSearch, setBuilderSearch] = useState('')
+  const [userSearch, setUserSearch] = useState('')
+  const [matrixSearch, setMatrixSearch] = useState('')
   const [agentPermPage, setAgentPermPage] = useState(0)
   const [agentPermPageSize, setAgentPermPageSize] = useState(10)
 
@@ -143,7 +166,8 @@ export default function AdminPage() {
   const [agentGrantLevel, setAgentGrantLevel] = useState('CAN_QUERY')
   const [agentNotification, setAgentNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null)
   const [agentAclPage, setAgentAclPage] = useState(0)
-  const [agentAclPageSize] = useState(5)
+  const [agentAclPageSize, setAgentAclPageSize] = useState(5)
+  const [agentAclSearch, setAgentAclSearch] = useState('')
 
   /* ── agent permission filters ───────────────────────────────── */
   const [agentPermSearch, setAgentPermSearch] = useState('')
@@ -294,12 +318,24 @@ export default function AdminPage() {
   }, [userAgentMatrix])
 
   /* ── sorted arrays ────────────────────────────────────────── */
-  const sortedPrincipals = useMemo(() => sortRows(principals || [], principalSort.sort, (r: any, k) => {
-    if (k === 'principal') return (r.principal || '').toLowerCase()
-    if (k === 'type') return (r.principal_type || '').toLowerCase()
-    if (k === 'resources') return (r.resources || []).length
-    return ''
-  }), [principals, principalSort.sort])
+  const principalTypes = useMemo(() => {
+    const n: Record<string, number> = {}
+    ;(principals || []).forEach((p: any) => { const t = p.principal_type || 'USER'; n[t] = (n[t] ?? 0) + 1 })
+    return Object.entries(n).sort((a, b) => b[1] - a[1])
+  }, [principals])
+  const sortedPrincipals = useMemo(() => {
+    const q = principalSearch.trim().toLowerCase()
+    const rows = (principals || []).filter((p: any) =>
+      (principalType === 'all' || (p.principal_type || 'USER') === principalType) &&
+      (!q || (p.principal || '').toLowerCase().includes(q) ||
+        (p.resources || []).some((r: any) => (r.resource_name || '').toLowerCase().includes(q))))
+    return sortRows(rows, principalSort.sort, (r: any, k) => {
+      if (k === 'principal') return (r.principal || '').toLowerCase()
+      if (k === 'type') return (r.principal_type || '').toLowerCase()
+      if (k === 'resources') return (r.resources || []).length
+      return ''
+    })
+  }, [principals, principalSort.sort, principalSearch, principalType])
 
   const sortedGrants = useMemo(() => sortRows(resourcePerms || [], grantSort.sort, (r: any, k) => {
     if (k === 'principal') return (r.principal || '').toLowerCase()
@@ -309,19 +345,29 @@ export default function AdminPage() {
     return ''
   }), [resourcePerms, grantSort.sort])
 
-  const sortedBuilders = useMemo(() => sortRows(builders, builderSort.sort, (r: any, k) => {
-    if (k === 'name') return (r.name || '').toLowerCase()
-    if (k === 'agentCount') return Number(r.agentCount || 0)
-    return ''
-  }), [builders, builderSort.sort])
+  const sortedBuilders = useMemo(() => {
+    const q = builderSearch.trim().toLowerCase()
+    const rows = builders.filter((b: any) => !q || (b.name || '').toLowerCase().includes(q) ||
+      (b.agents || []).some((a: string) => a.toLowerCase().includes(q)))
+    return sortRows(rows, builderSort.sort, (r: any, k) => {
+      if (k === 'name') return (r.name || '').toLowerCase()
+      if (k === 'agentCount') return Number(r.agentCount || 0)
+      return ''
+    })
+  }, [builders, builderSort.sort, builderSearch])
 
-  const sortedUsers = useMemo(() => sortRows(users, userSort.sort, (r: any, k) => {
-    if (k === 'userId') return (r.userId || '').toLowerCase()
-    if (k === 'requestCount') return Number(r.requestCount || 0)
-    if (k === 'agents') return (r.agents || []).length
-    if (k === 'lastSeen') return r.lastSeen || ''
-    return ''
-  }), [users, userSort.sort])
+  const sortedUsers = useMemo(() => {
+    const q = userSearch.trim().toLowerCase()
+    const rows = users.filter((u: any) => !q || (u.userId || '').toLowerCase().includes(q) ||
+      (u.agents || []).some((a: string) => a.toLowerCase().includes(q)))
+    return sortRows(rows, userSort.sort, (r: any, k) => {
+      if (k === 'userId') return (r.userId || '').toLowerCase()
+      if (k === 'requestCount') return Number(r.requestCount || 0)
+      if (k === 'agents') return (r.agents || []).length
+      if (k === 'lastSeen') return r.lastSeen || ''
+      return ''
+    })
+  }, [users, userSort.sort, userSearch])
 
   const sortedUaUsers = useMemo(() => sortRows(filteredUaUsers, uaUserSort.sort, (r: any, k) => {
     if (k === 'user_id') return (r.user_id || '').toLowerCase()
@@ -339,11 +385,16 @@ export default function AdminPage() {
     return ''
   }), [filteredPrincipals, rbacSort.sort])
 
-  const sortedUserAgentGrouped = useMemo(() => sortRows(userAgentGrouped, matrixSort.sort, (r: any, k) => {
-    if (k === 'user_id') return (r.user_id || '').toLowerCase()
-    if (k === 'total') return Number(r.total || 0)
-    return ''
-  }), [userAgentGrouped, matrixSort.sort])
+  const sortedUserAgentGrouped = useMemo(() => {
+    const q = matrixSearch.trim().toLowerCase()
+    const rows = userAgentGrouped.filter((u: any) => !q || (u.user_id || '').toLowerCase().includes(q) ||
+      (u.agents || []).some((a: any) => (a.agent_id || '').toLowerCase().includes(q)))
+    return sortRows(rows, matrixSort.sort, (r: any, k) => {
+      if (k === 'user_id') return (r.user_id || '').toLowerCase()
+      if (k === 'total') return Number(r.total || 0)
+      return ''
+    })
+  }, [userAgentGrouped, matrixSort.sort, matrixSearch])
 
   /* ── chart data ─────────────────────────────────────────────── */
   const barData = topUsers.slice(0, 15).map((u) => ({
@@ -439,13 +490,23 @@ export default function AdminPage() {
           <div className="border-t border-gray-200 dark:border-gray-700 pt-6 mt-6">
             <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-4">All Principals</h3>
             <Card>
-              <CardHeader><CardTitle className="text-base">All Principals with Access</CardTitle></CardHeader>
+              <CardHeader className="flex flex-row items-center justify-between gap-3 flex-wrap">
+                <CardTitle className="text-base">All Principals with Access</CardTitle>
+                <div className="flex items-center gap-2">
+                  <select value={principalType} onChange={(e) => { setPrincipalType(e.target.value); setPrincipalPage(0) }}
+                    className="py-2 px-2 border rounded-lg text-sm dark:bg-gray-800 dark:border-gray-600 dark:text-gray-200">
+                    <option value="all">All types ({(principals || []).length})</option>
+                    {principalTypes.map(([t, n]) => <option key={t} value={t}>{t} ({n})</option>)}
+                  </select>
+                  <TableSearch value={principalSearch} onChange={(v) => { setPrincipalSearch(v); setPrincipalPage(0) }} placeholder="Search principals or resources…" />
+                </div>
+              </CardHeader>
               <CardContent>
                 <p className="text-xs text-gray-400 dark:text-gray-500 mb-4">Aggregated view of users, groups, and service principals that have UC grants on AI resources</p>
                 {principalsLoading ? (
                   <div className="py-8 text-center text-gray-400">Loading principals…</div>
                 ) : sortedPrincipals.length === 0 ? (
-                  <div className="py-8 text-center text-gray-400">No principal data available</div>
+                  <div className="py-8 text-center text-gray-400">{principalSearch || principalType !== 'all' ? 'No principals match the filter.' : 'No principal data available'}</div>
                 ) : (
                   <>
                   <div className="overflow-x-auto">
@@ -478,7 +539,10 @@ export default function AdminPage() {
             <h3 className="text-lg font-semibold text-gray-900 dark:text-gray-100 mb-4">Builders & Users</h3>
             <div className="space-y-6">
               <Card>
-                <CardHeader><CardTitle className="text-base">Builders / Creators</CardTitle></CardHeader>
+                <CardHeader className="flex flex-row items-center justify-between gap-3 flex-wrap">
+                  <CardTitle className="text-base">Builders / Creators</CardTitle>
+                  <TableSearch value={builderSearch} onChange={(v) => { setBuilderSearch(v); setBuilderPage(0) }} placeholder="Search builders or agents…" />
+                </CardHeader>
                 <CardContent>
                   <p className="text-xs text-gray-400 dark:text-gray-500 mb-3">Principals who registered and deployed agents</p>
                   <div className="overflow-x-auto">
@@ -504,7 +568,10 @@ export default function AdminPage() {
                 </CardContent>
               </Card>
               <Card>
-                <CardHeader><CardTitle className="text-base">Users / Consumers</CardTitle></CardHeader>
+                <CardHeader className="flex flex-row items-center justify-between gap-3 flex-wrap">
+                  <CardTitle className="text-base">Users / Consumers</CardTitle>
+                  <TableSearch value={userSearch} onChange={(v) => { setUserSearch(v); setUserPage(0) }} placeholder="Search users or agents…" />
+                </CardHeader>
                 <CardContent>
                   <p className="text-xs text-gray-400 dark:text-gray-500 mb-3">Identities that called Unity Gateway services in the selected period (account-wide)</p>
                   <div className="overflow-x-auto">
@@ -690,7 +757,10 @@ export default function AdminPage() {
                                   principal_type: a.principal_type,
                                 })),
                               )
-                              const sortedAcl = sortRows(directAcl, agentAclSort.sort, (row: any, key: string) => {
+                              const aclQ = agentAclSearch.trim().toLowerCase()
+                              const filteredAcl = directAcl.filter((row: any) => !aclQ ||
+                                `${row.principal || ''} ${row.principal_type || ''} ${row.permission_level || ''}`.toLowerCase().includes(aclQ))
+                              const sortedAcl = sortRows(filteredAcl, agentAclSort.sort, (row: any, key: string) => {
                                 if (key === 'principal') return (row.principal || '').toLowerCase()
                                 if (key === 'principal_type') return (row.principal_type || '').toLowerCase()
                                 if (key === 'permission_level') return (row.permission_level || '').toLowerCase()
@@ -703,7 +773,7 @@ export default function AdminPage() {
                                 <Fragment key={agent.agent_id}>
                                   <tr
                                     className="border-b border-gray-100 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800/40 cursor-pointer"
-                                    onClick={() => { setAgentExpanded(isExpanded ? null : agent.agent_id); setAgentShowGrant(null); setAgentAclPage(0) }}
+                                    onClick={() => { setAgentExpanded(isExpanded ? null : agent.agent_id); setAgentShowGrant(null); setAgentAclPage(0); setAgentAclPageSize(5); setAgentAclSearch('') }}
                                   >
                                     <td className="py-2.5 w-6">{isExpanded ? <ChevronDown className="w-4 h-4 text-gray-400" /> : <ChevronRight className="w-4 h-4 text-gray-400" />}</td>
                                     <td className="py-2.5">
@@ -744,6 +814,11 @@ export default function AdminPage() {
                                           <>
                                             {directAcl.length > 0 ? (
                                               <>
+                                                {directAcl.length > 5 && (
+                                                  <div className="flex justify-end mb-2">
+                                                    <TableSearch small value={agentAclSearch} onChange={(v) => { setAgentAclSearch(v); setAgentAclPage(0) }} placeholder="Filter grants…" />
+                                                  </div>
+                                                )}
                                                 <table className="w-full text-xs mb-2">
                                                   <thead>
                                                     <tr className="text-left text-gray-500 dark:text-gray-400">
@@ -802,10 +877,13 @@ export default function AdminPage() {
                                                         </td>
                                                       </tr>
                                                     ))}
+                                                    {pagedAcl.length === 0 && (
+                                                      <tr><td colSpan={5} className="py-3 text-center text-gray-400">No grants match the filter.</td></tr>
+                                                    )}
                                                   </tbody>
                                                 </table>
-                                                {sortedAcl.length > agentAclPageSize && (
-                                                  <TablePagination page={aclSafePage} totalItems={sortedAcl.length} pageSize={agentAclPageSize} onPageChange={setAgentAclPage} onPageSizeChange={() => {}} />
+                                                {directAcl.length > 5 && (
+                                                  <TablePagination page={aclSafePage} totalItems={sortedAcl.length} pageSize={agentAclPageSize} onPageChange={setAgentAclPage} onPageSizeChange={(s) => { setAgentAclPageSize(s); setAgentAclPage(0) }} />
                                                 )}
                                               </>
                                             ) : (
@@ -1060,7 +1138,10 @@ export default function AdminPage() {
                 <CardContent>{(() => { const at = new Map<string, number>(); userAgentMatrix.forEach(({ agent_id, request_count }) => { at.set(agent_id, (at.get(agent_id) || 0) + request_count) }); const pd = Array.from(at.entries()).map(([name, value]) => ({ name, value })).sort((a, b) => b.value - a.value).slice(0, 10); return pd.length > 0 ? <PieChart data={pd} height={300} /> : <div className="py-12 text-center text-gray-400">No user-agent mapping data</div> })()}</CardContent>
               </Card>
               <Card>
-                <CardHeader><CardTitle className="text-base">User-Agent Request Breakdown</CardTitle></CardHeader>
+                <CardHeader className="flex flex-row items-center justify-between gap-3 flex-wrap">
+                  <CardTitle className="text-base">User-Agent Request Breakdown</CardTitle>
+                  <TableSearch value={matrixSearch} onChange={(v) => { setMatrixSearch(v); setMatrixPage(0) }} placeholder="Search users or agents…" />
+                </CardHeader>
                 <CardContent>
                   <div className="overflow-x-auto">
                     <table className="w-full text-sm">

@@ -26,7 +26,7 @@ export function sortRows<T>(rows: T[], sort: SortState, accessor: (row: T, key: 
     if (va == null && vb == null) return 0
     if (va == null) return 1
     if (vb == null) return -1
-    const cmp = typeof va === 'string' ? va.localeCompare(vb) : va - vb
+    const cmp = typeof va === 'number' && typeof vb === 'number' ? va - vb : String(va).localeCompare(String(vb))
     return dir === 'asc' ? cmp : -cmp
   })
 }

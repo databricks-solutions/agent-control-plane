@@ -5,6 +5,7 @@ import {
 import { Loader2 } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { LazyChart } from '@/components/charts/LazyChart'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { workspaceOption, type WorkspaceDirMeta } from '@/components/WorkspaceSelect'
 import {
   useVsSpendVsUsage, useVsCallerMix, type VsRange, type VsReliability,
@@ -204,34 +205,20 @@ export function VsReliabilityCards({ data, grain, wsDir }: { data?: VsReliabilit
             {(data?.by_workspace ?? []).length === 0 ? (
               <p className="py-6 text-center text-sm text-gray-400">No errors in this range</p>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                      <th className="pb-2 pr-3 font-medium">Workspace</th>
-                      <th className="pb-2 pr-3 font-medium text-right">Requests</th>
-                      <th className="pb-2 pr-3 font-medium text-right">Throttled</th>
-                      <th className="pb-2 font-medium text-right">Other errors</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                    {(data?.by_workspace ?? []).map((r) => (
-                      <tr key={r.workspace_id}>
-                        <td className="py-2 pr-3 text-xs text-gray-900 dark:text-gray-100 truncate max-w-[220px]" title={r.workspace_id}>
-                          {workspaceOption(r.workspace_id, wsDir).label}
-                        </td>
-                        <td className="py-2 pr-3 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtNum(r.requests)}</td>
-                        <td className="py-2 pr-3 text-right tabular-nums">
-                          <span className={r.throttled > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500'}>
-                            {fmtNum(r.throttled)} <span className="text-[11px] text-gray-400">({pct(r.throttled, r.requests)})</span>
-                          </span>
-                        </td>
-                        <td className="py-2 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtNum(Math.max(0, r.errors - r.throttled))}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <SortablePagedTable rows={data?.by_workspace ?? []} defaultSort="throttled" rowKey={(r) => r.workspace_id}
+                search={(r) => `${r.workspace_id} ${workspaceOption(r.workspace_id, wsDir).label}`} searchPlaceholder="Search workspaces…"
+                columns={[
+                  { key: 'workspace_id', label: 'Workspace', className: 'text-xs text-gray-900 dark:text-gray-100 truncate max-w-[220px]',
+                    sortValue: (r) => workspaceOption(r.workspace_id, wsDir).label,
+                    render: (r) => <span title={r.workspace_id}>{workspaceOption(r.workspace_id, wsDir).label}</span> },
+                  { key: 'requests', label: 'Requests', align: 'right', render: (r) => fmtNum(r.requests) },
+                  { key: 'throttled', label: 'Throttled', align: 'right', render: (r) => (
+                    <span className={r.throttled > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-gray-500'}>
+                      {fmtNum(r.throttled)} <span className="text-[11px] text-gray-400">({pct(r.throttled, r.requests)})</span>
+                    </span>) },
+                  { key: 'other_errors', label: 'Other errors', align: 'right', sortValue: (r) => Math.max(0, r.errors - r.throttled),
+                    render: (r) => fmtNum(Math.max(0, r.errors - r.throttled)) },
+                ]} />
             )}
           </CardContent>
         </Card>
@@ -244,33 +231,24 @@ export function VsReliabilityCards({ data, grain, wsDir }: { data?: VsReliabilit
             {(data?.by_status ?? []).length === 0 ? (
               <p className="py-6 text-center text-sm text-gray-400">No errors in this range</p>
             ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-sm">
-                  <thead>
-                    <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                      <th className="pb-2 pr-3 font-medium">Status</th>
-                      <th className="pb-2 pr-3 font-medium">Action</th>
-                      <th className="pb-2 pr-3 font-medium text-right">Errors</th>
-                      <th className="pb-2 font-medium text-right">Share</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                    {(data?.by_status ?? []).slice(0, 10).map((r) => (
-                      <tr key={`${r.status_code}-${r.action}`}>
-                        <td className="py-2 pr-3 text-xs">
-                          <span className={`font-mono font-semibold ${r.status_code === 429 ? 'text-amber-600 dark:text-amber-400' : r.status_code >= 500 ? 'text-red-600 dark:text-red-400' : 'text-gray-900 dark:text-gray-100'}`}>
-                            {r.status_code}
-                          </span>
-                          <span className="ml-2 text-gray-500 dark:text-gray-400">{STATUS_MEANING[r.status_code] ?? ''}</span>
-                        </td>
-                        <td className="py-2 pr-3 text-xs text-gray-600 dark:text-gray-300">{ACTION_LABEL[r.action] ?? r.action}</td>
-                        <td className="py-2 pr-3 text-right tabular-nums text-gray-700 dark:text-gray-300">{fmtNum(r.error_count)}</td>
-                        <td className="py-2 text-right tabular-nums text-gray-500">{pct(r.error_count, totalErrors)}</td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
+              <SortablePagedTable rows={data?.by_status ?? []} defaultSort="error_count" rowKey={(r) => `${r.status_code}-${r.action}`}
+                search={(r) => `${r.status_code} ${STATUS_MEANING[r.status_code] ?? ''} ${ACTION_LABEL[r.action] ?? r.action}`}
+                searchPlaceholder="Search status or action…"
+                filter={{ value: (r) => ACTION_LABEL[r.action] ?? r.action }}
+                columns={[
+                  { key: 'status_code', label: 'Status', className: 'text-xs', render: (r) => (
+                    <>
+                      <span className={`font-mono font-semibold ${r.status_code === 429 ? 'text-amber-600 dark:text-amber-400' : r.status_code >= 500 ? 'text-red-600 dark:text-red-400' : 'text-gray-900 dark:text-gray-100'}`}>
+                        {r.status_code}
+                      </span>
+                      <span className="ml-2 text-gray-500 dark:text-gray-400">{STATUS_MEANING[r.status_code] ?? ''}</span>
+                    </>) },
+                  { key: 'action', label: 'Action', className: 'text-xs text-gray-600 dark:text-gray-300',
+                    sortValue: (r) => ACTION_LABEL[r.action] ?? r.action, render: (r) => ACTION_LABEL[r.action] ?? r.action },
+                  { key: 'error_count', label: 'Errors', align: 'right', render: (r) => fmtNum(r.error_count) },
+                  { key: 'share', label: 'Share', align: 'right', className: 'text-gray-500', sortValue: (r) => r.error_count,
+                    render: (r) => pct(r.error_count, totalErrors) },
+                ]} />
             )}
           </CardContent>
         </Card>
@@ -332,32 +310,24 @@ export function VsCallerMixCard({ days, grain, wsIds }: { days: VsRange; grain: 
                 </ResponsiveContainer>
               </LazyChart>
             </div>
-            <table className="lg:col-span-2 w-full text-sm self-start">
-              <thead>
-                <tr className="border-b border-gray-200 dark:border-gray-700 text-left text-gray-500 dark:text-gray-400">
-                  <th className="pb-2 pr-3 font-medium">Caller</th>
-                  <th className="pb-2 pr-3 font-medium text-right">Requests</th>
-                  <th className="pb-2 font-medium text-right">Throttled</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-gray-100 dark:divide-gray-800">
-                {classes.map((c) => (
-                  <tr key={c.caller_class}>
-                    <td className="py-2 pr-3">
+            <div className="lg:col-span-2 self-start">
+              <SortablePagedTable rows={classes} defaultSort="requests" rowKey={(c) => c.caller_class}
+                search={(c) => `${c.caller_class} ${CLASS_HINT[c.caller_class] ?? ''}`} searchPlaceholder="Search callers…"
+                columns={[
+                  { key: 'caller_class', label: 'Caller', render: (c) => (
+                    <>
                       <div className="flex items-center gap-2 text-gray-900 dark:text-gray-100">
                         <span className="h-2.5 w-2.5 rounded-sm" style={{ background: CLASS_COLOR[c.caller_class] ?? BRAND.navy400 }} />
                         {c.caller_class}
                       </div>
                       <div className="text-[11px] text-gray-400">{CLASS_HINT[c.caller_class] ?? ''}</div>
-                    </td>
-                    <td className="py-2 pr-3 text-right tabular-nums text-gray-700 dark:text-gray-300">
-                      {fmtNum(c.requests)} <span className="text-[11px] text-gray-400">({pct(c.requests, total)})</span>
-                    </td>
-                    <td className="py-2 text-right tabular-nums text-gray-500">{pct(c.throttled, c.requests)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+                    </>) },
+                  { key: 'requests', label: 'Requests', align: 'right', render: (c) => (
+                    <>{fmtNum(c.requests)} <span className="text-[11px] text-gray-400">({pct(c.requests, total)})</span></>) },
+                  { key: 'throttled', label: 'Throttled', align: 'right', className: 'text-gray-500',
+                    sortValue: (c) => (c.requests ? c.throttled / c.requests : null), render: (c) => pct(c.throttled, c.requests) },
+                ]} />
+            </div>
           </div>
         )}
       </CardContent>

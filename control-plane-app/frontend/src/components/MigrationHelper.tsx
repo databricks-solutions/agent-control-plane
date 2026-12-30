@@ -1,10 +1,9 @@
-import { Fragment, useMemo, useState } from 'react'
-import { ArrowRight, Check, ChevronDown, ChevronRight, Copy, ExternalLink } from 'lucide-react'
+import { useMemo, useState } from 'react'
+import { ArrowRight, Check, Copy, ExternalLink } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { KpiCard } from '@/components/KpiCard'
 import { StackedBarChart } from '@/components/charts/StackedBarChart'
-import { TablePagination } from '@/components/TablePagination'
-import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { workspaceOption } from '@/components/WorkspaceSelect'
 import { useMigrationPlan, useWorkspaceDirectory, type MigrationPlanEndpoint, type MigrationStatus } from '@/api/hooks'
 import { BRAND } from '@/lib/brand'
@@ -55,20 +54,9 @@ export function MigrationHelper() {
   const { data, isLoading } = useMigrationPlan(grain)
   const { data: wsDir } = useWorkspaceDirectory()
   const [status, setStatus] = useState<MigrationStatus | ''>('')
-  const [open, setOpen] = useState<string | null>(null)
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(15)
-  const { sort, toggle } = useSort<string>('request_count', 'desc')
-  const callerSort = useSort<string>('requests', 'desc')
-  const [callerPage, setCallerPage] = useState(0)
-  const [callerPageSize, setCallerPageSize] = useState(15)
-
   const plan = data?.plan ?? []
-  const rows = useMemo(() => sortRows(plan.filter((p) => !status || p.status === status), sort,
-    (r: MigrationPlanEndpoint, k) => (typeof (r as any)[k] === 'number' ? (r as any)[k] : String((r as any)[k] ?? '').toLowerCase())),
-  [plan, status, sort])
-  const callers = useMemo(() => sortRows(data?.callers ?? [], callerSort.sort, (r: any, k) =>
-    typeof r[k] === 'number' ? r[k] : String(r[k] ?? '').toLowerCase()), [data, callerSort.sort])
+  const rows = useMemo<MigrationPlanEndpoint[]>(() => plan.filter((p) => !status || p.status === status), [plan, status])
+  const callers = useMemo(() => data?.callers ?? [], [data])
 
   const trend = useMemo(() => (data?.trend ?? []).map((t) => ({
     label: bucketLabel(t.period, grain),
@@ -135,7 +123,7 @@ export function MigrationHelper() {
           const b = data.status_summary.find((x) => x.status === s)
           const active = status === s
           return (
-            <button key={s} type="button" onClick={() => { setStatus(active ? '' : s); setPage(0) }} aria-pressed={active}
+            <button key={s} type="button" onClick={() => setStatus(active ? '' : s)} aria-pressed={active}
               className={`text-left rounded-lg border p-3 transition-colors ${active ? 'border-db-red ring-1 ring-db-red' : 'border-gray-200 dark:border-gray-700 hover:bg-gray-50 dark:hover:bg-gray-800/50'}`}>
               <StatusBadge status={s} label={labels[s]} />
               <div className="mt-2 text-lg font-semibold tabular-nums">{fmtInt(b?.endpoints ?? 0)} <span className="text-xs font-normal text-gray-500">endpoints</span></div>
@@ -152,44 +140,24 @@ export function MigrationHelper() {
           <p className="text-[11px] text-gray-400 dark:text-gray-500">One row per legacy endpoint still taking traffic. Click a row for its top callers and what to do.</p>
         </CardHeader>
         <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="border-b dark:border-gray-700">
-                <tr>
-                  <th className="w-6" />
-                  <SortableHeader label="Endpoint" sortKey="endpoint_name" current={sort} onToggle={toggle} />
-                  <SortableHeader label="Workspace" sortKey="workspace_id" current={sort} onToggle={toggle} />
-                  <SortableHeader label="Status" sortKey="status" current={sort} onToggle={toggle} />
-                  <th className="py-2 px-2 text-left text-xs text-gray-500 dark:text-gray-400">Move to</th>
-                  <SortableHeader label="Requests" sortKey="request_count" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Callers" sortKey="requesters" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Last seen" sortKey="last_seen" current={sort} onToggle={toggle} />
-                </tr>
-              </thead>
-              <tbody>
-                {rows.slice(page * pageSize, (page + 1) * pageSize).map((r) => {
-                  const key = `${r.workspace_id}/${r.endpoint_name}`
-                  const expanded = open === key
-                  return (
-                    <Fragment key={key}>
-                      <tr className="border-b border-gray-100 dark:border-gray-700/50 cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800/50"
-                          onClick={() => setOpen(expanded ? null : key)} tabIndex={0} aria-expanded={expanded}
-                          onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); setOpen(expanded ? null : key) } }}>
-                        <td className="py-1.5 pl-1 text-gray-400">{expanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}</td>
-                        <td className="py-1.5 px-2 font-mono text-xs truncate max-w-[260px]" title={r.endpoint_name}>{r.endpoint_name}</td>
-                        <td className="py-1.5 px-2 text-xs truncate max-w-[180px]">{workspaceOption(r.workspace_id, wsDir).label}</td>
-                        <td className="py-1.5 px-2"><StatusBadge status={r.status} label={labels[r.status]} /></td>
-                        <td className="py-1.5 px-2 font-mono text-xs">
-                          {r.replacement ? <span className="inline-flex items-center gap-1"><ArrowRight className="w-3 h-3 text-green-600" />{r.replacement}</span> : '—'}
-                        </td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(r.request_count)}</td>
-                        <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(r.requesters)}</td>
-                        <td className="py-1.5 px-2 text-xs text-gray-500 dark:text-gray-400">{r.last_seen ? r.last_seen.slice(0, 10) : '—'}</td>
-                      </tr>
-                      {expanded && (
-                        <tr className="border-b border-gray-100 dark:border-gray-700/50 bg-gray-50/60 dark:bg-gray-800/30">
-                          <td />
-                          <td colSpan={7} className="px-2 py-3">
+          <SortablePagedTable rows={rows} rowKey={(r) => `${r.workspace_id}/${r.endpoint_name}`} defaultSort="request_count"
+            search={(r) => `${r.endpoint_name} ${workspaceOption(r.workspace_id, wsDir).label} ${r.replacement ?? ''} ${r.served_model ?? ''} ${(r.top_requesters ?? []).map((c) => c.requester).join(' ')}`}
+            searchPlaceholder="Search endpoints, workspaces or callers…"
+            columns={[
+              { key: 'endpoint_name', label: 'Endpoint', className: 'font-mono text-xs truncate max-w-[260px]',
+                render: (r) => <span title={r.endpoint_name}>{r.endpoint_name}</span> },
+              { key: 'workspace_id', label: 'Workspace', className: 'text-xs truncate max-w-[180px]',
+                sortValue: (r) => workspaceOption(r.workspace_id, wsDir).label, render: (r) => workspaceOption(r.workspace_id, wsDir).label },
+              { key: 'status', label: 'Status', render: (r) => <StatusBadge status={r.status} label={labels[r.status]} /> },
+              { key: 'replacement', label: 'Move to', className: 'font-mono text-xs', render: (r) => (
+                r.replacement ? <span className="inline-flex items-center gap-1"><ArrowRight className="w-3 h-3 text-green-600" />{r.replacement}</span> : '—') },
+              { key: 'request_count', label: 'Requests', align: 'right', render: (r) => fmtInt(r.request_count) },
+              { key: 'requesters', label: 'Callers', align: 'right', render: (r) => fmtInt(r.requesters) },
+              { key: 'last_seen', label: 'Last seen', className: 'text-xs text-gray-500 dark:text-gray-400',
+                render: (r) => (r.last_seen ? r.last_seen.slice(0, 10) : '—') },
+            ]}
+            expand={(r) => (
+                          <div className="px-2 py-3">
                             <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-xs">
                               <div>
                                 <div className="font-medium text-gray-500 dark:text-gray-400 mb-1">What to do</div>
@@ -215,16 +183,8 @@ export function MigrationHelper() {
                                 )}
                               </div>
                             </div>
-                          </td>
-                        </tr>
-                      )}
-                    </Fragment>
-                  )
-                })}
-              </tbody>
-            </table>
-          </div>
-          <TablePagination page={page} totalItems={rows.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+                          </div>
+            )} />
         </CardContent>
       </Card>
 
@@ -237,32 +197,17 @@ export function MigrationHelper() {
           {emails.length > 0 && <CopyButton text={emails.join(', ')} label={`Copy ${emails.length} emails`} />}
         </CardHeader>
         <CardContent>
-          <div className="overflow-x-auto">
-            <table className="w-full text-sm">
-              <thead className="border-b dark:border-gray-700">
-                <tr>
-                  <SortableHeader label="Caller" sortKey="requester" current={callerSort.sort} onToggle={callerSort.toggle} />
-                  <SortableHeader label="Requests" sortKey="requests" current={callerSort.sort} onToggle={callerSort.toggle} align="right" />
-                  <SortableHeader label="Endpoints" sortKey="endpoints" current={callerSort.sort} onToggle={callerSort.toggle} align="right" />
-                  <SortableHeader label="Pay-per-token share" sortKey="pay_per_token_requests" current={callerSort.sort} onToggle={callerSort.toggle} align="right" />
-                  <SortableHeader label="Last seen" sortKey="last_seen" current={callerSort.sort} onToggle={callerSort.toggle} />
-                </tr>
-              </thead>
-              <tbody>
-                {callers.slice(callerPage * callerPageSize, (callerPage + 1) * callerPageSize).map((c) => (
-                  <tr key={c.requester} className="border-b border-gray-100 dark:border-gray-700/50">
-                    <td className="py-1.5 px-2 truncate max-w-[300px]" title={c.requester}>{c.requester}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(c.requests)}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{fmtInt(c.endpoints)}</td>
-                    <td className="py-1.5 px-2 text-right tabular-nums">{c.requests ? `${Math.round((c.pay_per_token_requests / c.requests) * 100)}%` : '—'}</td>
-                    <td className="py-1.5 px-2 text-xs text-gray-500 dark:text-gray-400">{c.last_seen ? c.last_seen.slice(0, 10) : '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-          <TablePagination page={callerPage} totalItems={callers.length} pageSize={callerPageSize}
-                           onPageChange={setCallerPage} onPageSizeChange={setCallerPageSize} />
+          <SortablePagedTable rows={callers} rowKey={(c) => c.requester} defaultSort="requests"
+            search={(c) => c.requester} searchPlaceholder="Search callers…" columns={[
+              { key: 'requester', label: 'Caller', className: 'truncate max-w-[300px]', render: (c) => <span title={c.requester}>{c.requester}</span> },
+              { key: 'requests', label: 'Requests', align: 'right', render: (c) => fmtInt(c.requests) },
+              { key: 'endpoints', label: 'Endpoints', align: 'right', render: (c) => fmtInt(c.endpoints) },
+              { key: 'pay_per_token_requests', label: 'Pay-per-token share', align: 'right',
+                sortValue: (c) => (c.requests ? c.pay_per_token_requests / c.requests : 0),
+                render: (c) => (c.requests ? `${Math.round((c.pay_per_token_requests / c.requests) * 100)}%` : '—') },
+              { key: 'last_seen', label: 'Last seen', className: 'text-xs text-gray-500 dark:text-gray-400',
+                render: (c) => (c.last_seen ? c.last_seen.slice(0, 10) : '—') },
+            ]} />
         </CardContent>
       </Card>
     </div>

@@ -2,8 +2,7 @@ import { useMemo, useState } from 'react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { KpiCard } from '@/components/KpiCard'
 import { LineChart } from '@/components/charts/LineChart'
-import { TablePagination } from '@/components/TablePagination'
-import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { TimeRangePicker } from '@/components/TimeRangePicker'
 import { workspaceOption } from '@/components/WorkspaceSelect'
 import { useToolUsageOverview, useWorkspaceDirectory } from '@/api/hooks'
@@ -21,11 +20,8 @@ interface Col<T> { key: string; label: string; align?: 'right'; render: (r: T) =
 function UsageTable<T extends Record<string, any>>({ title, subtitle, rows, cols, defaultSort, rowKey }: {
   title: string; subtitle?: string; rows: T[]; cols: Col<T>[]; defaultSort: string; rowKey: (r: T) => string
 }) {
-  const { sort, toggle } = useSort<string>(defaultSort, 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const sorted = useMemo(() => sortRows(rows, sort, (r: T, k) =>
-    typeof r[k] === 'number' ? r[k] : String(r[k] ?? '').toLowerCase()), [rows, sort])
+  // Search over the row's text fields (service, tool, index, space, user names…).
+  const searchText = (r: T) => cols.map((c) => (typeof r[c.key] === 'string' ? r[c.key] : '')).join(' ')
   return (
     <Card>
       <CardHeader>
@@ -34,23 +30,8 @@ function UsageTable<T extends Record<string, any>>({ title, subtitle, rows, cols
       </CardHeader>
       <CardContent>
         {rows.length === 0 ? <div className="py-6 text-center text-xs text-gray-400">No activity in this range</div> : (
-          <>
-            <div className="overflow-x-auto">
-              <table className="w-full text-sm">
-                <thead className="border-b dark:border-gray-700">
-                  <tr>{cols.map((c) => <SortableHeader key={c.key} label={c.label} sortKey={c.key} current={sort} onToggle={toggle} align={c.align} />)}</tr>
-                </thead>
-                <tbody>
-                  {sorted.slice(page * pageSize, (page + 1) * pageSize).map((r) => (
-                    <tr key={rowKey(r)} className="border-b border-gray-100 dark:border-gray-700/50">
-                      {cols.map((c) => <td key={c.key} className={`py-1.5 px-2 ${c.align === 'right' ? 'text-right tabular-nums' : ''}`}>{c.render(r)}</td>)}
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-          </>
+          <SortablePagedTable rows={rows} columns={cols} defaultSort={defaultSort} rowKey={rowKey}
+            search={searchText} searchPlaceholder={`Search ${title.toLowerCase()}…`} />
         )}
       </CardContent>
     </Card>

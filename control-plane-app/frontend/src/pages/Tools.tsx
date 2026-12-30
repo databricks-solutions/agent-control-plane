@@ -15,6 +15,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { KpiCard } from '@/components/KpiCard'
 import { TablePagination } from '@/components/TablePagination'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { formatAsOf } from '@/lib/formatters'
 import {
   Server,
@@ -453,12 +454,9 @@ export default function ToolsPage() {
  * (service aiGatewaySkills). Skills are UC securables used by coding agents. */
 function SkillsSection({ query }: { query: string }) {
   const { data, isLoading } = useGatewaySkills()
-  const { sort, toggle } = useSort<string>('loads', 'desc')
-  const [page, setPage] = useState(0)
-  const [pageSize, setPageSize] = useState(10)
-  const skills = (data?.skills ?? []).filter((s) => !query || s.skill_name.toLowerCase().includes(query))
-  const sorted = useMemo(() => sortRows(skills, sort, (r: SkillUsageRow, k) =>
-    k === 'skill_name' || k === 'last_used' ? String((r as any)[k] || '').toLowerCase() : Number((r as any)[k] ?? 0)), [skills, sort])
+  // The page's search box filters skills too (shared with the MCP / function tabs).
+  const skills = useMemo(() => (data?.skills ?? []).filter((s) => !query || s.skill_name.toLowerCase().includes(query)),
+    [data, query])
   if (isLoading) return <div className="py-12 text-center text-gray-400 dark:text-gray-500">Loading…</div>
   if (data?.restricted) {
     return <Card><CardContent className="py-12 text-center text-gray-400 dark:text-gray-500">
@@ -487,29 +485,17 @@ function SkillsSection({ query }: { query: string }) {
             <p className="text-[11px] text-gray-400 dark:text-gray-500">From the audit log (service <code>aiGatewaySkills</code>), last 30 days.</p>
           </CardHeader>
           <CardContent>
-            <table className="w-full text-sm">
-              <thead className="border-b dark:border-gray-700">
-                <tr>
-                  <SortableHeader label="Skill" sortKey="skill_name" current={sort} onToggle={toggle} />
-                  <SortableHeader label="Loads" sortKey="loads" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Bundle Fetches" sortKey="bundle_fetches" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Users" sortKey="users" current={sort} onToggle={toggle} align="right" />
-                  <SortableHeader label="Last Used" sortKey="last_used" current={sort} onToggle={toggle} />
-                </tr>
-              </thead>
-              <tbody>
-                {sorted.slice(page * pageSize, (page + 1) * pageSize).map((r) => (
-                  <tr key={r.skill_name} className="border-b border-gray-100 dark:border-gray-700/50">
-                    <td className="py-2 font-mono text-xs truncate max-w-[340px]" title={r.skill_name}>{r.skill_name}</td>
-                    <td className="py-2 text-right tabular-nums">{r.loads}</td>
-                    <td className="py-2 text-right tabular-nums">{r.bundle_fetches}</td>
-                    <td className="py-2 text-right tabular-nums">{r.users}</td>
-                    <td className="py-2 text-xs text-gray-500 dark:text-gray-400">{r.last_used ? formatAsOf(r.last_used) : '—'}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-            <TablePagination page={page} totalItems={sorted.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
+            <SortablePagedTable rows={skills} defaultSort="loads" rowKey={(r) => r.skill_name}
+              empty={query ? 'No skills match the search.' : 'No skills.'}
+              columns={[
+                { key: 'skill_name', label: 'Skill', className: 'font-mono text-xs truncate max-w-[340px]',
+                  render: (r) => <span title={r.skill_name}>{r.skill_name}</span> },
+                { key: 'loads', label: 'Loads', align: 'right', sortValue: (r) => Number(r.loads || 0) },
+                { key: 'bundle_fetches', label: 'Bundle Fetches', align: 'right', sortValue: (r) => Number(r.bundle_fetches || 0) },
+                { key: 'users', label: 'Users', align: 'right', sortValue: (r) => Number(r.users || 0) },
+                { key: 'last_used', label: 'Last Used', className: 'text-xs text-gray-500 dark:text-gray-400',
+                  render: (r) => (r.last_used ? formatAsOf(r.last_used) : '—') },
+              ]} />
           </CardContent>
         </Card>
       </div>
