@@ -16,6 +16,8 @@ class _Fake:
 
     def __call__(self, sql, params=None):
         flat = " ".join(sql.split())
+        if flat.startswith("SELECT 1 FROM"):   # daily_synced(): daily tables not synced, snapshot path
+            return []
         self.calls.append((flat, params or {}))
         if self.fail_all or any(f in flat for f in self.fail_on):
             raise Exception("relation does not exist")

@@ -1641,7 +1641,7 @@ _sr_tot = " UNION ALL ".join(f"""
            COUNT(DISTINCT CASE WHEN routed THEN sid END)          AS routed_sessions,
            COUNT(DISTINCT requester)                              AS users,
            COUNT(DISTINCT CASE WHEN routed THEN requester END)    AS routed_users
-    FROM sr WHERE event_time >= current_timestamp() - INTERVAL {d} DAYS
+    FROM sr WHERE CAST(event_time AS DATE) >= date_sub(current_date(), {d - 1})  -- calendar days, like the daily rows
     GROUP BY GROUPING SETS ((workspace_id, coding_agent), (workspace_id), (coding_agent), ())""" for d in SR_WINDOWS)
 _queue_snapshot("n_sr_totals", f"""
     WITH sr AS (

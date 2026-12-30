@@ -461,6 +461,9 @@ class TestMigrationPlan:
                                                  {"workspace_id": "w1", "endpoint_name": "my-custom", "entity_type": "CUSTOM_MODEL"}],
             "FROM gateway_services_inventory": [{"full_name": "system.ai.claude-sonnet-4-6"}],
             "GROUP BY requester ORDER BY": [{"requester": "a@x.com", "requests": 50, "endpoints": 2, "ppt": 40, "last_seen": "2026-12-02"}],
+            # legacy share: per day from the fact's first day (2026-11-30), not per bucket
+            "SELECT MIN(usage_date) AS lo FROM uag_usage_daily_fact": [{"lo": "2026-11-30"}],
+            "usage_date >= %(fact_lo)s": [{"requests": 10}],
             "FROM legacy_traffic_daily": [{"k": "2026-11-23", "requests": 30, "ppt": 20}, {"k": "2026-11-30", "requests": 10, "ppt": 5}],
             "FROM uag_usage_daily_fact": [{"k": "2026-11-30", "requests": 90}],
         })

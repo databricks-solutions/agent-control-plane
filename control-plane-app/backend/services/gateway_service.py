@@ -1306,6 +1306,9 @@ def _service_usage_in_range(w) -> Optional[Dict[str, Dict[str, Any]]]:
     distinct users from uag_requester_service_daily. Latency percentiles are the daily
     values averaged weighted by requests. None when the daily table isn't synced yet."""
     from backend.database import execute_query
+    from backend.services.gateway_insights_service import daily_synced
+    if not daily_synced("uag_service_usage_daily", execute_query):
+        return None
     params = {"lo": w.start, "hi": w.end}
     try:
         rows = execute_query(
@@ -1604,6 +1607,9 @@ def _reliability_in_range(w, having: str, order: str) -> Optional[List[Dict[str,
     """Per-endpoint sums over the window from uag_endpoint_reliability_daily, keeping
     endpoints that match `having`. None when the daily table isn't synced yet."""
     from backend.database import execute_query
+    from backend.services.gateway_insights_service import daily_synced
+    if not daily_synced("uag_endpoint_reliability_daily", execute_query):
+        return None
     try:
         return execute_query(
             f"""SELECT endpoint_name, SUM(total_requests) AS total_requests,
@@ -1613,7 +1619,7 @@ def _reliability_in_range(w, having: str, order: str) -> Optional[List[Dict[str,
                        MAX(max_event_time) AS max_event_time
                 FROM uag_endpoint_reliability_daily WHERE usage_date BETWEEN %(lo)s AND %(hi)s
                 GROUP BY endpoint_name HAVING {having}
-                ORDER BY {order} DESC LIMIT 200""", {"lo": w.start, "hi": w.end})
+                ORDER BY {order} DESC""", {"lo": w.start, "hi": w.end})   # uncapped: totals cover every endpoint
     except Exception as exc:
         logger.warning("uag_endpoint_reliability_daily not available: %s", exc)
         return None
@@ -1657,7 +1663,7 @@ def get_throttling(allowed_workspace_ids: Optional[List[str]] = None,
                 "throttled_count": sum(_row_int(r, "throttled_count") for r in ranged),
                 "server_error_count": sum(_row_int(r, "server_error_count") for r in ranged),
             },
-            "endpoints": [_throttle_row(r) for r in ranged],
+            "endpoints": [_throttle_row(r) for r in ranged[:200]],
             "window": window,
         }
     empty["window"] = window = _snapshot_window(start_date)
@@ -1753,7 +1759,7 @@ def get_fallback_routing(allowed_workspace_ids: Optional[List[str]] = None,
                 "fallback_requests": sum(_row_int(r, "fallback_requests") for r in ranged),
                 "fallback_recovered": sum(_row_int(r, "fallback_recovered") for r in ranged),
             },
-            "endpoints": [_fallback_row(r) for r in ranged],
+            "endpoints": [_fallback_row(r) for r in ranged[:200]],
             "window": window,
         }
     empty["window"] = window = _snapshot_window(start_date)

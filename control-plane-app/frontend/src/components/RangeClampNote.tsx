@@ -69,3 +69,20 @@ export function clampRange<R extends { start: string; end: string; days: number 
 export function rangeText(range: { start: string; end: string }): string {
   return `${fmt(range.start)} – ${fmt(range.end)}`
 }
+
+/** The range a card's figures actually cover: what the server served, else the requested range. */
+export function servedRange(range: { start: string; end: string },
+                            served?: { start?: string; end?: string } | null): { start: string; end: string } {
+  return served?.start && served?.end ? { start: served.start, end: served.end } : range
+}
+
+/** Inline (fits inside a subtitle <p>): shown when the server fell back to the old fixed-window
+ *  snapshot because the daily table isn't synced yet, so the page's range doesn't apply. */
+export function SnapshotNote({ served }: { served?: { fallback?: boolean; days?: number } | null }) {
+  if (!served?.fallback) return null
+  return (
+    <span className="ml-1 text-amber-700 dark:text-amber-400">
+      Daily history isn't synced yet, so this shows the last {served.days ?? 7} days; the date range applies after the next discovery run.
+    </span>
+  )
+}

@@ -28,13 +28,16 @@ class _Fake:
         self.calls.append((flat, params or {}))
         if any(f in flat for f in self.fail_on):
             raise Exception("relation does not exist")
+        if flat.startswith("SELECT 1 FROM"):   # daily_synced(): synced unless the test fails the table (above)
+            return [{"x": 1}]
         for needle, rows in self.answers.items():
             if needle in flat:
                 return rows
         return []
 
     def find(self, needle):
-        return [c for c in self.calls if needle in c[0]]
+        # Skip the daily_synced() "has rows" probes; tests look at the real reads.
+        return [c for c in self.calls if needle in c[0] and not c[0].startswith("SELECT 1 FROM")]
 
 
 # ── window object ────────────────────────────────────────────────────────────
@@ -123,6 +126,42 @@ def test_throttling_and_fallback_sum_daily_rows_in_range():
     assert "HAVING SUM(fallback_requests) > 0" in rec.find("uag_endpoint_reliability_daily")[1][0]
     assert fb["endpoints"][0]["fallback_destinations"] == "a, b" and fb["endpoints"][0]["recovery_rate"] == 0.8
     assert not rec.find("FROM uag_throttling_daily") and not rec.find("FROM uag_fallback_routing_daily")
+
+
+def test_throttling_totals_cover_every_endpoint_not_just_the_listed_200():
+    from backend.services import gateway_service as gs
+    many = [{"endpoint_name": f"e{i}", "total_requests": 10, "throttled_count": 1, "server_error_count": 0,
+             "fallback_requests": 0, "fallback_recovered": 0, "fallback_destinations": "", "max_event_time": None}
+            for i in range(350)]
+    with patch(DB, _Fake({"FROM uag_endpoint_reliability_daily": many})):
+        th = gs.get_throttling(allowed_workspace_ids=None, start_date=_iso(5))
+    assert th["totals"]["endpoints"] == 350 and th["totals"]["throttled_count"] == 350
+    assert len(th["endpoints"]) == 200
+
+
+def test_empty_daily_tables_fall_back_to_the_snapshots():
+    """The Lakebase sync creates the daily tables empty before the workflow fills them:
+    an empty table must read the old snapshot, not report zero traffic."""
+    from backend.services import gateway_insights_service as g, gateway_service as gs
+
+    class _Unsynced(_Fake):
+        def __call__(self, sql, params=None):
+            if " ".join(sql.split()).startswith("SELECT 1 FROM"):
+                return []
+            return super().__call__(sql, params)
+
+    rec = _Unsynced({"FROM uag_model_performance ORDER": [{"destination_model": "x", "requests": 5}]})
+    with patch(f"{SVC}.execute_query", rec):
+        out = g.get_model_performance(allowed_workspace_ids=None, start_date=_iso(20))
+    assert out["models"][0]["destination_model"] == "x" and out["window"]["fallback"] is True
+    assert not rec.find("usage_date BETWEEN")
+    rec = _Unsynced({"FROM uag_throttling_daily": [{"endpoint_name": "old", "total_requests": 4,
+                                                    "throttled_count": 1, "server_error_count": 0}]})
+    with patch(DB, rec), patch("backend.database.execute_one",
+                               return_value={"endpoints": 1, "total_requests": 4, "throttled_count": 1,
+                                             "server_error_count": 0, "as_of": None}):
+        th = gs.get_throttling(allowed_workspace_ids=None, start_date=_iso(5))
+    assert th["endpoints"][0]["endpoint_name"] == "old" and th["window"]["fallback"] is True
 
 
 def test_throttling_default_window_and_snapshot_fallback():

@@ -524,7 +524,8 @@ def get_model_performance(allowed_workspace_ids: Optional[List[str]] = None,
                            SUM(reasoning_tokens) AS reasoning_tokens
                     FROM uag_model_performance_daily WHERE usage_date BETWEEN %(lo)s AND %(hi)s
                     GROUP BY destination_model ORDER BY requests DESC LIMIT 200""",
-                {"lo": w.start, "hi": w.end}, "model performance daily")
+                {"lo": w.start, "hi": w.end}, "model performance daily"
+                ) if daily_synced("uag_model_performance_daily") else None
     if rows is None:
         window = _snapshot_window(start_date)
         rows = _q("""SELECT destination_model, requests, error_count, throttled_count, streaming_requests,
@@ -593,6 +594,18 @@ def _try(sql: str, params: Optional[dict] = None, label: str = "") -> Optional[L
         return None
 
 
+def daily_synced(table: str, run=None) -> bool:
+    """True once a daily table exists AND has rows. The Lakebase sync creates the parity
+    tables (empty) before the discovery workflow first fills them; until then callers
+    fall back to the old window snapshot instead of showing zero traffic. Not the same
+    as an empty selected range, which is a real "no traffic" answer."""
+    try:
+        return bool((run or execute_query)(f"SELECT 1 FROM {table} LIMIT 1", {}))
+    except Exception as exc:
+        logger.warning("%s not available: %s", table, exc)
+        return False
+
+
 LEGACY_HISTORY_DAYS = 90  # legacy_endpoint_traffic_daily (workflow 06, LEGACY_DAILY_DAYS)
 
 
@@ -644,7 +657,9 @@ def get_legacy_traffic(allowed_workspace_ids: Optional[List[str]] = None,
 
     per_endpoint = None
     for daily in (True, False):   # the daily table, else (not synced yet) the 30-day snapshot
-        ls = _legacy_source(allowed_workspace_ids, start_date, end_date, daily=daily)
+        if daily and not daily_synced("legacy_endpoint_traffic_daily"):
+            continue
+        ls =_legacy_source(allowed_workspace_ids, start_date, end_date, daily=daily)
         src, where, params = ls["src"], ls["where"], ls["params"]
         per_endpoint = _try(f"""SELECT workspace_id, endpoint_name,
                                        COUNT(DISTINCT requester) AS requesters,
@@ -774,7 +789,8 @@ def get_token_efficiency(coding_agent: Optional[str] = None,
                           ORDER BY coding_agent""", params, "token efficiency agents") or []
         return rows, agents
 
-    rows, agents = _read("uag_token_efficiency_daily", True)
+    rows, agents = (_read("uag_token_efficiency_daily", True)
+                    if daily_synced("uag_token_efficiency_daily") else (None, None))
     if rows is None:
         window = _snapshot_window(start_date, 30)
         rows, agents = _read("uag_token_efficiency", False)
@@ -841,7 +857,8 @@ def get_request_tag_coverage(allowed_workspace_ids: Optional[List[str]] = None,
     cov = _try("""SELECT service_name, MAX(service_type) AS service_type, SUM(requests) AS requests,
                          SUM(tagged_requests) AS tagged_requests
                   FROM uag_request_tag_coverage_daily WHERE usage_date BETWEEN %(lo)s AND %(hi)s
-                  GROUP BY service_name""", rp, "request tag coverage daily")
+                  GROUP BY service_name""", rp, "request tag coverage daily"
+               ) if daily_synced("uag_request_tag_coverage_daily") else None
     keys = _try("""SELECT tag_key, SUM(requests) AS requests, COUNT(DISTINCT service_name) AS services
                    FROM uag_request_tag_keys_daily WHERE usage_date BETWEEN %(lo)s AND %(hi)s
                    GROUP BY tag_key ORDER BY requests DESC LIMIT 50""", rp, "request tag keys daily")
@@ -1022,7 +1039,7 @@ def get_smart_routing(
     t = dict(tot[0]) if tot else {}
     sessions_method = "exact" if exact_window else "daily_sum"
     users_exact = exact_window and scope is None
-    if ranged:
+    if ranged and daily_synced("uag_smart_routing_user_daily"):
         # Exact distinct users over any range (and across several scoped workspaces).
         u_where = ["usage_date BETWEEN %(lo)s AND %(hi)s"]
         if scope is not None:
@@ -1412,9 +1429,18 @@ def get_migration_plan(grain: str = "week", allowed_workspace_ids: Optional[List
     out["grain"] = g
     # Share of model traffic still on legacy endpoints, over the days both sources cover.
     # Without legacy history (table not synced yet) there is no share to report.
-    both = [t for t in trend if t["gateway_requests"] is not None] if legacy else []
-    lr_sum = sum(t["legacy_requests"] for t in both)
-    ur_sum = sum(t["gateway_requests"] or 0 for t in both)
+    # Counted per day, not per bucket: a week / month bucket can straddle the start of the
+    # Unity Gateway fact (30 days), which would set a full bucket of legacy requests against
+    # a partial one of gateway requests and inflate the share.
+    lr_sum = ur_sum = 0
+    if legacy and ug:
+        fact_lo = (_q(f"SELECT MIN(usage_date) AS lo FROM uag_usage_daily_fact WHERE TRUE {ws_and}",
+                      params, "gateway fact start") or [{}])[0].get("lo")
+        if fact_lo is not None:
+            lr_sum = _int((_q(f"""SELECT SUM(requests) AS requests FROM legacy_traffic_daily
+                                  WHERE usage_date >= %(fact_lo)s {ws_and} {date_and}""",
+                              {**params, "fact_lo": fact_lo}, "legacy share") or [{}])[0].get("requests"))
+            ur_sum = sum(ug.values())
     out["legacy_share"] = _pct(lr_sum, lr_sum + ur_sum) if (lr_sum + ur_sum) else None
     return out
 

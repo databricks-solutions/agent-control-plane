@@ -430,6 +430,11 @@ legacy_daily = _execute_sql(_legacy_traffic_sql(f"date_sub(current_date(), {LEGA
     GROUP BY 1, 2, 3
 """)
 print(f"  {'✅ ' + str(len(legacy_daily)) + ' legacy daily rows' if legacy_daily is not None else '⚠️  legacy daily query failed'}")
+if GATEWAY_PROBE_TRANSIENT:
+    # Without the gateway anti-join every v1 row counts as legacy: keep the previous
+    # legacy snapshots rather than overwrite them with inflated counts.
+    legacy_rows = legacy_totals = legacy_daily = None
+    print("  ↺ gateway probe failed transiently — keeping the previous legacy snapshots")
 
 # COMMAND ----------
 
@@ -532,6 +537,8 @@ _LEGACY_ENDPOINT_DAILY_SQL = _legacy_traffic_sql(f"date_sub(current_date(), {LEG
         GROUP BY 1, 2, 3, 4, 5
     """
 try:
+    if GATEWAY_PROBE_TRANSIENT:
+        raise RuntimeError("gateway probe failed transiently (no anti-join): keeping the previous table")
     spark.sql(_LEGACY_ENDPOINT_DAILY_SQL).withColumn("discovered_at", F.lit(now)).write.mode("overwrite") \
         .option("overwriteSchema", "true").saveAsTable(LEGACY_ENDPOINT_DAILY_TABLE)
     legacy_endpoint_daily_count = spark.table(LEGACY_ENDPOINT_DAILY_TABLE).count()
@@ -539,7 +546,7 @@ try:
 except Exception as exc:
     print(f"  ⚠️  legacy endpoint daily via Spark failed, trying the warehouse: {str(exc)[:300]}")
     # Same query through the Statement API (how the other legacy reads here run).
-    _led_rows = _execute_sql(_LEGACY_ENDPOINT_DAILY_SQL)
+    _led_rows = None if GATEWAY_PROBE_TRANSIENT else _execute_sql(_LEGACY_ENDPOINT_DAILY_SQL)
     if _led_rows is not None:
         spark.createDataFrame(
             [(r.get("usage_date"), r.get("workspace_id", "") or "", r.get("endpoint_name", "") or "",

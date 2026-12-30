@@ -1029,7 +1029,11 @@ export interface RangeParams { start: string; end: string; grain?: 'day' | 'week
 
 /** The window a range-aware gateway endpoint actually served: `clamped` when the requested
  *  start was earlier than the history it keeps (`max_days`). */
-export interface RangeWindow { start: string; end: string; days: number; max_days: number; clamped: boolean }
+export interface RangeWindow {
+  start: string; end: string; days: number; max_days: number; clamped: boolean
+  /** True when the daily table isn't synced yet and the figures are the old fixed-window snapshot. */
+  fallback?: boolean
+}
 
 /** start_date / end_date params for an optional range (none = the endpoint's default window). */
 const optRange = (r?: RangeParams | null): Record<string, string> =>

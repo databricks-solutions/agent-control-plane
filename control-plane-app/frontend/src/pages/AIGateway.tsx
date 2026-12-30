@@ -42,7 +42,7 @@ import { CodingMixCard } from '@/components/CodingMixCard'
 import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { AiFunctionsTab, BudgetDenialsCard, DelegationCard, UsersBySourceCard } from '@/components/GatewayUsageFields'
 import { MigrationHelper } from '@/components/MigrationHelper'
-import { GW_HISTORY, RangeClampNote, clampRange, rangeText } from '@/components/RangeClampNote'
+import { GW_HISTORY, RangeClampNote, SnapshotNote, clampRange, rangeText, servedRange } from '@/components/RangeClampNote'
 import { RefreshButton } from '@/components/RefreshButton'
 import { formatAsOf } from '@/lib/formatters'
 import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
@@ -840,7 +840,7 @@ function ServicesSection({ range }: { range: GwRange }) {
         <KpiCard title="Provider / Agent" value={`${byType.MODEL_PROVIDER_SERVICE ?? 0} / ${byType.AGENT_SERVICE ?? 0}`} />
         <KpiCard title="With Traffic" value={trafficVisible ? (totals.with_traffic ?? 0) : '—'} format={trafficVisible ? 'number' : undefined} />
         <KpiCard title="Rate-Limited" value={totals.with_rate_limits ?? 0} format="number" />
-        <KpiCard title="Throttled Requests" value={trafficVisible ? (totals.throttled ?? 0) : '—'} format={trafficVisible ? 'number' : undefined} />
+        <KpiCard title="Throttled Services" value={trafficVisible ? (totals.throttled ?? 0) : '—'} format={trafficVisible ? 'number' : undefined} />
       </div>
       <Card>
         <CardHeader>
@@ -1288,7 +1288,7 @@ function ModelPerformanceCard({ range }: { range: GwRange }) {
       <CardHeader>
         <CardTitle className="text-base flex items-center gap-2"><Gauge className="w-4 h-4 text-db-red" /> Model Performance</CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500">
-          Per destination model, {rangeText(range)}. TTFB and output tokens/sec are measured on streaming responses only
+          Per destination model, {rangeText(servedRange(range, (data as any)?.window))}.<SnapshotNote served={(data as any)?.window} /> TTFB and output tokens/sec are measured on streaming responses only
           (non-streaming responses return everything at once, so throughput isn't meaningful there).
           {data?.percentile_method === 'request-weighted daily' &&
             ' Percentiles over more than one day are the request-weighted average of each day\u2019s percentile.'}
@@ -1339,7 +1339,7 @@ function TokenEfficiencyCard({ range }: { range: GwRange }) {
       <CardHeader>
         <CardTitle className="text-base flex items-center gap-2"><Sparkles className="w-4 h-4 text-db-red" /> Token efficiency</CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500">
-          Per model, {rangeText(range)}, excluding MCP calls. Reasoning share is reasoning tokens over output tokens;
+          Per model, {rangeText(servedRange(range, (data as any)?.window))}, excluding MCP calls.<SnapshotNote served={(data as any)?.window} /> Reasoning share is reasoning tokens over output tokens;
           cache-read share is cache-read tokens over the whole prompt (input + cache reads).
         </p>
         <div className="pt-2">
@@ -1402,7 +1402,7 @@ function RequestTagCoverageCard({ range }: { range: GwRange }) {
       <CardHeader>
         <CardTitle className="text-base flex items-center gap-2"><Tag className="w-4 h-4 text-db-red" /> Request-tag coverage</CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500">
-          Share of requests carrying request tags, {rangeText(range)}, lowest coverage first. Service policies can
+          Share of requests carrying request tags, {rangeText(servedRange(range, (data as any)?.window))}, lowest coverage first.<SnapshotNote served={(data as any)?.window} /> Service policies can
           require request tags (Beta), so check low-coverage services before turning that on.
         </p>
       </CardHeader>
@@ -1487,7 +1487,7 @@ function ThrottlingCard({ range }: { range: GwRange }) {
           </span>
         </CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500">
-          Endpoints returning HTTP 429 (rate-limited) or 5xx (server error) through Unity Gateway, {rangeText(range)}.
+          Endpoints returning HTTP 429 (rate-limited) or 5xx (server error) through Unity Gateway, {rangeText(servedRange(range, (data as any)?.window))}.<SnapshotNote served={(data as any)?.window} />
           Only endpoints with at least one 429/5xx are shown; rates are per-endpoint (share of that endpoint's own requests).
           {data?.as_of && <> · as of {formatAsOf(data.as_of)}</>}
         </p>
@@ -1528,7 +1528,7 @@ function FallbackRoutingCard({ range }: { range: GwRange }) {
           </span>
         </CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500">
-          Requests where Unity Gateway smart-routing failed over to a backup model (a primary attempt failed, then a FALLBACK attempt ran), {rangeText(range)}.
+          Requests where Unity Gateway smart-routing failed over to a backup model (a primary attempt failed, then a FALLBACK attempt ran), {rangeText(servedRange(range, (data as any)?.window))}.<SnapshotNote served={(data as any)?.window} />
           Recovery = share of an endpoint's fallbacks whose final attempt succeeded. Only endpoints that fell back are shown.
           {data?.as_of && <> · as of {formatAsOf(data.as_of)}</>}
         </p>
