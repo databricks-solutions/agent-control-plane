@@ -25,6 +25,7 @@ from typing import Any, Dict, List
 
 from databricks.sdk import WorkspaceClient
 from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
 from pyspark.sql.types import (
     StructType, StructField, StringType, LongType, IntegerType, BooleanType, TimestampType,
 )
@@ -57,6 +58,7 @@ LEGACY_TRAFFIC_TABLE = f"{CATALOG}.{SCHEMA}.legacy_endpoint_traffic"
 LEGACY_TOTALS_TABLE = f"{CATALOG}.{SCHEMA}.legacy_endpoint_traffic_totals"
 LEGACY_DAILY_TABLE = f"{CATALOG}.{SCHEMA}.legacy_traffic_daily"
 LEGACY_DAILY_DAYS = 90  # migration progress trend
+LEGACY_ENDPOINT_DAILY_TABLE = f"{CATALOG}.{SCHEMA}.legacy_endpoint_traffic_daily"
 
 print(f"Target tables: {GW_USAGE_DAILY_TABLE}, {GW_USAGE_HOURLY_TABLE}, {LEGACY_TRAFFIC_TABLE}")
 
@@ -428,6 +430,11 @@ legacy_daily = _execute_sql(_legacy_traffic_sql(f"date_sub(current_date(), {LEGA
     GROUP BY 1, 2, 3
 """)
 print(f"  {'✅ ' + str(len(legacy_daily)) + ' legacy daily rows' if legacy_daily is not None else '⚠️  legacy daily query failed'}")
+if GATEWAY_PROBE_TRANSIENT:
+    # Without the gateway anti-join every v1 row counts as legacy: keep the previous
+    # legacy snapshots rather than overwrite them with inflated counts.
+    legacy_rows = legacy_totals = legacy_daily = None
+    print("  ↺ gateway probe failed transiently — keeping the previous legacy snapshots")
 
 # COMMAND ----------
 
@@ -506,6 +513,57 @@ else:
         .option("overwriteSchema", "true").saveAsTable(LEGACY_TOTALS_TABLE)
     print(f"✅ Wrote {len(rows)} rows to {LEGACY_TOTALS_TABLE}")
 
+# Legacy traffic per day × workspace × endpoint × caller (90d, ~54k rows on a large
+# account) so the Migration Helper's endpoint / caller / readiness totals follow the
+# page's date range, with exact distinct counts. Written through Spark (too many rows
+# for the Statement API's INLINE result); a failed read keeps the previous table.
+legacy_endpoint_daily_count = None
+_LEGACY_ENDPOINT_DAILY_SCHEMA = ("usage_date STRING, workspace_id STRING, endpoint_name STRING, requester STRING, "
+                                 "is_pay_per_token BOOLEAN, request_count BIGINT, input_tokens BIGINT, "
+                                 "output_tokens BIGINT, first_seen STRING, last_seen STRING, discovered_at TIMESTAMP")
+_LEGACY_ENDPOINT_DAILY_SQL = _legacy_traffic_sql(f"date_sub(current_date(), {LEGACY_DAILY_DAYS})") + """
+        SELECT CAST(DATE(request_time) AS STRING)              AS usage_date,
+               COALESCE(workspace_id, '')                      AS workspace_id,
+               endpoint_name,
+               COALESCE(requester, 'unknown')                  AS requester,
+               endpoint_name LIKE 'databricks-%'               AS is_pay_per_token,
+               COUNT(*)                                        AS request_count,
+               COALESCE(SUM(input_token_count), 0)             AS input_tokens,
+               COALESCE(SUM(output_token_count), 0)            AS output_tokens,
+               CAST(MIN(request_time) AS STRING)               AS first_seen,
+               CAST(MAX(request_time) AS STRING)               AS last_seen
+        FROM legacy
+        WHERE endpoint_name IS NOT NULL
+        GROUP BY 1, 2, 3, 4, 5
+    """
+try:
+    if GATEWAY_PROBE_TRANSIENT:
+        raise RuntimeError("gateway probe failed transiently (no anti-join): keeping the previous table")
+    spark.sql(_LEGACY_ENDPOINT_DAILY_SQL).withColumn("discovered_at", F.lit(now)).write.mode("overwrite") \
+        .option("overwriteSchema", "true").saveAsTable(LEGACY_ENDPOINT_DAILY_TABLE)
+    legacy_endpoint_daily_count = spark.table(LEGACY_ENDPOINT_DAILY_TABLE).count()
+    print(f"✅ Wrote {legacy_endpoint_daily_count} rows to {LEGACY_ENDPOINT_DAILY_TABLE}")
+except Exception as exc:
+    print(f"  ⚠️  legacy endpoint daily via Spark failed, trying the warehouse: {str(exc)[:300]}")
+    # Same query through the Statement API (how the other legacy reads here run).
+    _led_rows = None if GATEWAY_PROBE_TRANSIENT else _execute_sql(_LEGACY_ENDPOINT_DAILY_SQL)
+    if _led_rows is not None:
+        spark.createDataFrame(
+            [(r.get("usage_date"), r.get("workspace_id", "") or "", r.get("endpoint_name", "") or "",
+              r.get("requester", "") or "unknown", str(r.get("is_pay_per_token")).lower() == "true",
+              int(r.get("request_count") or 0), int(r.get("input_tokens") or 0), int(r.get("output_tokens") or 0),
+              r.get("first_seen"), r.get("last_seen"), now) for r in _led_rows],
+            _LEGACY_ENDPOINT_DAILY_SCHEMA,
+        ).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(LEGACY_ENDPOINT_DAILY_TABLE)
+        legacy_endpoint_daily_count = len(_led_rows)
+        print(f"✅ Wrote {legacy_endpoint_daily_count} rows to {LEGACY_ENDPOINT_DAILY_TABLE}")
+    elif spark.catalog.tableExists(LEGACY_ENDPOINT_DAILY_TABLE):
+        KEPT_PREVIOUS.append(LEGACY_ENDPOINT_DAILY_TABLE.split(".")[-1])
+        print(f"  ↺ keeping previous snapshot of {LEGACY_ENDPOINT_DAILY_TABLE}")
+    else:
+        spark.createDataFrame([], _LEGACY_ENDPOINT_DAILY_SCHEMA) \
+            .write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(LEGACY_ENDPOINT_DAILY_TABLE)
+
 if legacy_daily is None and spark.catalog.tableExists(LEGACY_DAILY_TABLE):
     print(f"  ↺ legacy daily query failed — keeping previous snapshot of {LEGACY_DAILY_TABLE}")
 else:
@@ -522,6 +580,7 @@ else:
 result = {
     "status": "success",
     "legacy_daily_rows": len(legacy_daily) if legacy_daily is not None else None,
+    "legacy_endpoint_daily_rows": legacy_endpoint_daily_count,
     "daily_rows": len(daily_rows) if daily_rows is not None else None,
     "hourly_rows": len(hourly_rows) if hourly_rows is not None else None,
     "kept_previous": KEPT_PREVIOUS,

@@ -2868,6 +2868,56 @@ _PARITY = [
         PRIMARY KEY (usage_date, workspace_id, requester, source, client_name));
         CREATE INDEX IF NOT EXISTS idx_ursd_date ON uag_requester_source_daily (usage_date)""",
      ["usage_date", "workspace_id", "requester", "source", "client_name", "requests", "discovered_at"]),
+    # Daily versions of the AI Gateway window snapshots (workflow 11, 30d / smart-routing
+    # users 90d) so every AI Gateway tab follows the page's date range.
+    ("uag_model_performance_daily", f"""CREATE TABLE IF NOT EXISTS uag_model_performance_daily (
+        usage_date DATE NOT NULL, destination_model TEXT NOT NULL, requests BIGINT DEFAULT 0,
+        error_count BIGINT DEFAULT 0, throttled_count BIGINT DEFAULT 0, streaming_requests BIGINT DEFAULT 0,
+        tps_requests BIGINT DEFAULT 0, p50_latency_ms BIGINT, p95_latency_ms BIGINT, p50_ttfb_ms BIGINT,
+        p95_ttfb_ms BIGINT, p50_output_tps DOUBLE PRECISION, input_tokens BIGINT DEFAULT 0,
+        cache_read_tokens BIGINT DEFAULT 0, reasoning_tokens BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, destination_model))""",
+     ["usage_date", "destination_model", "requests", "error_count", "throttled_count", "streaming_requests",
+      "tps_requests", "p50_latency_ms", "p95_latency_ms", "p50_ttfb_ms", "p95_ttfb_ms", "p50_output_tps",
+      "input_tokens", "cache_read_tokens", "reasoning_tokens", "discovered_at"]),
+    ("uag_token_efficiency_daily", f"""CREATE TABLE IF NOT EXISTS uag_token_efficiency_daily (
+        usage_date DATE NOT NULL, model TEXT NOT NULL DEFAULT '', coding_agent TEXT NOT NULL DEFAULT '',
+        requests BIGINT DEFAULT 0, input_tokens BIGINT DEFAULT 0, output_tokens BIGINT DEFAULT 0,
+        reasoning_tokens BIGINT DEFAULT 0, cache_read_tokens BIGINT DEFAULT 0, cache_creation_tokens BIGINT DEFAULT 0,
+        {_TS},
+        PRIMARY KEY (usage_date, model, coding_agent))""",
+     ["usage_date", "model", "coding_agent", "requests", "input_tokens", "output_tokens", "reasoning_tokens",
+      "cache_read_tokens", "cache_creation_tokens", "discovered_at"]),
+    ("uag_request_tag_coverage_daily", f"""CREATE TABLE IF NOT EXISTS uag_request_tag_coverage_daily (
+        usage_date DATE NOT NULL, service_name TEXT NOT NULL DEFAULT '', service_type TEXT,
+        requests BIGINT DEFAULT 0, tagged_requests BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, service_name))""",
+     ["usage_date", "service_name", "service_type", "requests", "tagged_requests", "discovered_at"]),
+    ("uag_request_tag_keys_daily", f"""CREATE TABLE IF NOT EXISTS uag_request_tag_keys_daily (
+        usage_date DATE NOT NULL, tag_key TEXT NOT NULL, service_name TEXT NOT NULL DEFAULT '',
+        requests BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, tag_key, service_name))""",
+     ["usage_date", "tag_key", "service_name", "requests", "discovered_at"]),
+    ("uag_service_usage_daily", f"""CREATE TABLE IF NOT EXISTS uag_service_usage_daily (
+        usage_date DATE NOT NULL, service_name TEXT NOT NULL, service_type TEXT, request_count BIGINT DEFAULT 0,
+        error_count BIGINT DEFAULT 0, throttled_count BIGINT DEFAULT 0, input_tokens BIGINT DEFAULT 0,
+        output_tokens BIGINT DEFAULT 0, p50_latency_ms BIGINT, p95_latency_ms BIGINT, max_event_time TEXT, {_TS},
+        PRIMARY KEY (usage_date, service_name))""",
+     ["usage_date", "service_name", "service_type", "request_count", "error_count", "throttled_count",
+      "input_tokens", "output_tokens", "p50_latency_ms", "p95_latency_ms", "max_event_time", "discovered_at"]),
+    ("uag_endpoint_reliability_daily", f"""CREATE TABLE IF NOT EXISTS uag_endpoint_reliability_daily (
+        usage_date DATE NOT NULL, endpoint_name TEXT NOT NULL, total_requests BIGINT DEFAULT 0,
+        throttled_count BIGINT DEFAULT 0, server_error_count BIGINT DEFAULT 0, fallback_requests BIGINT DEFAULT 0,
+        fallback_recovered BIGINT DEFAULT 0, fallback_destinations TEXT, max_event_time TEXT, {_TS},
+        PRIMARY KEY (usage_date, endpoint_name))""",
+     ["usage_date", "endpoint_name", "total_requests", "throttled_count", "server_error_count",
+      "fallback_requests", "fallback_recovered", "fallback_destinations", "max_event_time", "discovered_at"]),
+    ("uag_smart_routing_user_daily", f"""CREATE TABLE IF NOT EXISTS uag_smart_routing_user_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', coding_agent TEXT NOT NULL,
+        requester TEXT NOT NULL, routed BOOLEAN DEFAULT FALSE, {_TS},
+        PRIMARY KEY (usage_date, workspace_id, coding_agent, requester));
+        CREATE INDEX IF NOT EXISTS idx_usrud_date ON uag_smart_routing_user_daily (usage_date)""",
+     ["usage_date", "workspace_id", "coding_agent", "requester", "routed", "discovered_at"]),
     # Spend per user, 30d (Governance › By Gateway Service).
     ("uag_user_spend", f"""CREATE TABLE IF NOT EXISTS uag_user_spend (
         requester TEXT NOT NULL, workspace_id TEXT NOT NULL, requests BIGINT DEFAULT 0, mcp_requests BIGINT DEFAULT 0,
@@ -3165,6 +3215,23 @@ legacy_totals_count = _mirror(
         last_synced             TIMESTAMP WITH TIME ZONE DEFAULT NOW())""",
     ["workspace_id", "endpoints", "pay_per_token_endpoints", "requesters", "requests",
      "input_tokens", "output_tokens", "discovered_at"],
+)
+
+# Legacy traffic per day × endpoint × caller (90d, ~54k rows) — Migration Helper totals
+# over the page's date range. Written by 06_discover_gateway_usage.
+legacy_endpoint_daily_count = _mirror(
+    f"{CATALOG}.{SCHEMA}.legacy_endpoint_traffic_daily", "legacy_endpoint_traffic_daily",
+    """CREATE TABLE IF NOT EXISTS legacy_endpoint_traffic_daily (
+        usage_date DATE NOT NULL, workspace_id TEXT NOT NULL DEFAULT '', endpoint_name TEXT NOT NULL,
+        requester TEXT NOT NULL DEFAULT 'unknown', is_pay_per_token BOOLEAN NOT NULL DEFAULT FALSE,
+        request_count BIGINT NOT NULL DEFAULT 0, input_tokens BIGINT NOT NULL DEFAULT 0,
+        output_tokens BIGINT NOT NULL DEFAULT 0, first_seen TEXT, last_seen TEXT,
+        discovered_at TIMESTAMP WITH TIME ZONE, last_synced TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
+        PRIMARY KEY (usage_date, workspace_id, endpoint_name, requester));
+        CREATE INDEX IF NOT EXISTS idx_letd_date ON legacy_endpoint_traffic_daily (usage_date)""",
+    ["usage_date", "workspace_id", "endpoint_name", "requester", "is_pay_per_token", "request_count",
+     "input_tokens", "output_tokens", "first_seen", "last_seen", "discovered_at"],
+    page_size=5000,
 )
 try:
     with uag_conn.cursor() as cur:

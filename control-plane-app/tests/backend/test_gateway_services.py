@@ -24,7 +24,8 @@ def test_merges_inventory_with_traffic_and_traffic_only_services():
                 inference_table="cat.sch.m1_payload", inference_table_enabled=True),
            _inv("system.ai.slack", "MCP_SERVICE")]
     use = [_use("cat.sch.m1"), _use("cat.sch.unlisted", req=50, err=0, thr=0)]
-    with patch("backend.database.execute_query", side_effect=[inv, use]):
+    # inventory, the daily_synced() probe, then the daily traffic
+    with patch("backend.database.execute_query", side_effect=[inv, [{"x": 1}], use]):
         out = g.get_gateway_services(allowed_workspace_ids=None)
 
     by = {s["full_name"]: s for s in out["services"]}

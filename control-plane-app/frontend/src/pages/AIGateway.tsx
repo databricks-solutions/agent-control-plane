@@ -33,7 +33,7 @@ import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
 import { ModelCreatorCard } from '@/components/ModelCreatorCard'
 import { spendLabel, spendSourceNote } from '@/lib/spendSource'
 import { TimeRangePicker } from '@/components/TimeRangePicker'
-import { GRAINS, useTimeRange, rollupTimestamps, rollupByGrain, bucketLabel, type Grain } from '@/lib/timeRange'
+import { useTimeRange, rollupTimestamps, rollupByGrain, bucketLabel, type Grain } from '@/lib/timeRange'
 import { StackedBarChart } from '@/components/charts/StackedBarChart'
 import { useChartColor } from '@/lib/useChartColor'
 import { SmartRoutingTab } from '@/components/SmartRoutingTab'
@@ -42,6 +42,7 @@ import { CodingMixCard } from '@/components/CodingMixCard'
 import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { AiFunctionsTab, BudgetDenialsCard, DelegationCard, UsersBySourceCard } from '@/components/GatewayUsageFields'
 import { MigrationHelper } from '@/components/MigrationHelper'
+import { GW_HISTORY, RangeClampNote, SnapshotNote, clampRange, rangeText, servedRange } from '@/components/RangeClampNote'
 import { RefreshButton } from '@/components/RefreshButton'
 import { formatAsOf } from '@/lib/formatters'
 import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
@@ -111,7 +112,7 @@ function fmtCost(v: number): string {
 
 
 
-type TabId = 'services' | 'unity' | 'spend' | 'coding' | 'aifunctions' | 'routing' | 'performance' | 'budgets' | 'migration'
+type TabId = 'services' | 'unity'| 'spend' | 'coding' | 'aifunctions' | 'routing' | 'performance' | 'budgets' | 'migration'
 
 export default function AIGatewayPage() {
   // Deep links such as /ai-gateway?tab=unity (used by the Tools and AgentDetail pages).
@@ -124,16 +125,16 @@ export default function AIGatewayPage() {
   })
   const refreshGateway = useRefreshGateway()
   const isFetchingGateway = useIsFetching({ queryKey: ['gateway'] }) > 0
-  // Usage and Coding Agents read the 30-day gateway caches; Smart Routing keeps its
-  // 7 / 30 / 90-day windows (pre-aggregated) and shares only the grain.
-  const time = useTimeRange('gateway', { preset: 'last28', grain: 'day' }, 30)
-  const range = { start: time.range.start, end: time.range.end, days: time.range.days }
+  // One range and grain for every tab (like Overview). Each tab reads data kept for a
+  // different time (GW_HISTORY) and clamps to it, with a RangeClampNote when it does.
+  const time = useTimeRange('gateway',{ preset: 'last28', grain: 'day' }, GW_HISTORY.spend)
+  const range = useMemo(() => ({ start: time.range.start, end: time.range.end, days: time.range.days }),
+    [time.range.start, time.range.end, time.range.days])
   const grain = time.range.grain
-  const setGrain = (g: Grain) => time.setState({ ...time.state, grain: g })
-  // Spend reads the request-level cost cache (12 months), so it has its own range.
-  const spendTime = useTimeRange('gateway-spend', { preset: 'last28', grain: 'day' }, 365)
-  // Budgets: gateway spend per budget (cost cache, 12 months) and budget denials (usage, 30 days).
-  const budgetTime = useTimeRange('gateway-budgets', { preset: 'last28', grain: 'day' }, 365)
+  const usageRange = useMemo(() => clampRange(range, GW_HISTORY.usage), [range])
+  const routingRange = useMemo(() => clampRange(range, GW_HISTORY.routing), [range])
+  const legacyRange = useMemo(() => clampRange(range, GW_HISTORY.legacy), [range])
+  const note = (maxDays: number, what: string) => <RangeClampNote range={range} maxDays={maxDays} what={what} />
 
   const tabs = baseTabs
 
@@ -156,19 +157,8 @@ export default function AIGatewayPage() {
           </p>
         </div>
         <div className="flex items-center gap-3">
-          {(activeTab === 'unity' || activeTab === 'coding' || activeTab === 'aifunctions') && (
-            <TimeRangePicker state={time.state} onChange={time.setState} range={time.range} maxDays={30}
-              historyNote="Unity Gateway usage, coding sessions, AI Functions and daily activity are cached for 30 days." />
-          )}
-          {activeTab === 'spend' && (
-            <TimeRangePicker state={spendTime.state} onChange={spendTime.setState} range={spendTime.range} maxDays={365}
-              historyNote="Request-level cost is kept for 12 months, from the day the Unity Gateway cost table started." />
-          )}
-          {activeTab === 'budgets' && (
-            <TimeRangePicker state={budgetTime.state} onChange={budgetTime.setState} range={budgetTime.range} maxDays={365}
-              historyNote="Spend per budget is kept for 12 months; requests blocked by budgets for 30 days. Budget status above the charts is always the current budget period." />
-          )}
-          {activeTab === 'routing' && <GrainToggle grain={grain} onChange={setGrain} />}
+          <TimeRangePicker state={time.state} onChange={time.setState} range={time.range} maxDays={GW_HISTORY.spend}
+            historyNote="Applies to every tab. Usage detail, service traffic, coding sessions, AI Functions, performance and request-tag coverage are kept for 30 days; Smart Routing and legacy (Migration Helper) traffic for 90 days; spend and spend per budget for 12 months. Tabs show a note when they cover less than the range. Budget status is always the current budget period." />
           <RefreshButton
             onRefresh={() => refreshGateway.mutate()}
             isPending={refreshGateway.isPending || isFetchingGateway}
@@ -214,61 +204,78 @@ export default function AIGatewayPage() {
       </div>
 
       {/* Services — every Unity Gateway UC service, its config and traffic */}
-      {activeTab === 'services' && <ServicesSection />}
+      {activeTab === 'services' && (
+        <div className="space-y-3">
+          {note(GW_HISTORY.usage, 'Service traffic')}
+          <ServicesSection range={usageRange} />
+        </div>
+      )}
 
       {/* Usage — system.ai_gateway.usage: filterable explorer, then window-level detail */}
       {activeTab === 'unity' && (
         <div className="space-y-6">
-          <UsageExplorerSection range={range} grain={grain} />
-          <UsersBySourceCard range={range} grain={grain} />
-          <DelegationCard range={range} />
-          <RequestTagCoverageCard />
+          {note(GW_HISTORY.usage, 'Usage detail')}
+          <UsageExplorerSection range={usageRange} grain={grain} />
+          <UsersBySourceCard range={usageRange} grain={grain} />
+          <DelegationCard range={usageRange} />
+          <RequestTagCoverageCard range={usageRange} />
         </div>
       )}
 
       {/* Spend — actual request cost (system.ai_gateway.cost) */}
       {activeTab === 'spend' && (
-        <GatewaySpendTab range={{ start: spendTime.range.start, end: spendTime.range.end }} grain={spendTime.range.grain} />
+        <div className="space-y-3">
+          {note(GW_HISTORY.spend, 'Request-level cost')}
+          <GatewaySpendTab range={{ start: range.start, end: range.end }} grain={grain} />
+        </div>
       )}
 
       {/* Coding agents — session_metadata */}
-      {activeTab === 'coding' && <CodingAgentsTab range={range} grain={grain} />}
+      {activeTab === 'coding' && (
+        <div className="space-y-3">
+          {note(GW_HISTORY.usage, 'Coding session detail')}
+          <CodingAgentsTab range={usageRange} grain={grain} />
+        </div>
+      )}
 
       {/* AI Functions — ai_classify, ai_parse_document, ai_query, ... */}
-      {activeTab === 'aifunctions' && <AiFunctionsTab range={range} grain={grain} />}
+      {activeTab === 'aifunctions' && (
+        <div className="space-y-3">
+          {note(GW_HISTORY.usage, 'AI Functions detail')}
+          <AiFunctionsTab range={usageRange} grain={grain} />
+        </div>
+      )}
 
       {/* Smart routing — savings vs baseline, routed share, model mix */}
-      {activeTab === 'routing' && <SmartRoutingTab grain={grain} />}
+      {activeTab === 'routing' && (
+        <div className="space-y-3">
+          {note(GW_HISTORY.routing, 'Smart routing data')}
+          <SmartRoutingTab range={routingRange} grain={grain} />
+        </div>
+      )}
 
       {/* Performance — per-model latency / TTFB / throughput, token mix, throttling, fallbacks */}
       {activeTab === 'performance' && (
         <div className="space-y-6">
-          <TokenEfficiencyCard />
-          <ModelPerformanceCard />
-          <ThrottlingCard />
-          <FallbackRoutingCard />
+          {note(GW_HISTORY.usage, 'Performance data')}
+          <TokenEfficiencyCard range={usageRange} />
+          <ModelPerformanceCard range={usageRange} />
+          <ThrottlingCard range={usageRange} />
+          <FallbackRoutingCard range={usageRange} />
         </div>
       )}
 
-      {/* Budgets — native account budgets (read-only), config + MTD spend vs cap */}
-      {activeTab === 'budgets' && <BudgetsTab range={{ start: budgetTime.range.start, end: budgetTime.range.end }} grain={budgetTime.range.grain} />}
+      {/* Budgets — native account budgets: status is the current budget period; spend per
+          budget and blocked requests follow the range */}
+      {activeTab === 'budgets' && <BudgetsTab range={{ start: range.start, end: range.end, days: range.days }} grain={grain} />}
 
       {/* Migration Helper — legacy serving endpoints still bypassing Unity Gateway */}
-      {activeTab === 'migration' && <MigrationHelper />}
-    </div>
-  )
-}
-
-/** Day / Week / Month only, for tabs whose window is fixed (Smart Routing). */
-function GrainToggle({ grain, onChange }: { grain: Grain; onChange: (g: Grain) => void }) {
-  return (
-    <div className="flex rounded-md border border-gray-200 dark:border-gray-700 overflow-hidden text-sm" role="group" aria-label="Granularity">
-      {GRAINS.map((g) => (
-        <button key={g.id} type="button" aria-pressed={grain === g.id} onClick={() => onChange(g.id)}
-          className={`px-3 py-1.5 ${grain === g.id ? 'bg-db-red text-white' : 'text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800'}`}>
-          {g.label}
-        </button>
-      ))}
+      {activeTab === 'migration' && (
+        <div className="space-y-3">
+          {note(GW_HISTORY.legacy, 'Legacy endpoint traffic')}
+          <MigrationHelper range={legacyRange} grain={grain} />
+        </div>
+      )}
     </div>
   )
 }
@@ -280,8 +287,10 @@ type GwRange = { start: string; end: string; days: number }
 
 type BudgetRow = UagBudgetStatus['budgets'][number]
 
-function BudgetsTab({ range, grain }: { range: { start: string; end: string }; grain: Grain }) {
+function BudgetsTab({ range, grain }: { range: GwRange; grain: Grain }) {
   const { data, isLoading } = useUagBudgetStatus()
+  // Blocked requests come from the usage table (30 days); spend per budget from the cost cache (12 months).
+  const denialsRange = useMemo(() => clampRange(range, GW_HISTORY.usage), [range])
   const { data: user } = useCurrentUser()
   const seesAccountWide = useSeesAccountWide()
   const canManage = !!user?.is_account_admin
@@ -302,6 +311,10 @@ function BudgetsTab({ range, grain }: { range: { start: string; end: string }; g
         <CardHeader>
           <CardTitle className="text-base flex items-center gap-2">
             Budget Status
+            <span className="text-[10px] font-medium px-1.5 py-0.5 rounded-full bg-gray-100 text-gray-600 dark:bg-gray-800 dark:text-gray-300"
+              title="Budget status doesn't follow the page's date range: it's each budget's current period">
+              Current budget period
+            </span>
             <span className="group relative inline-flex">
               <Info className="w-3.5 h-3.5 text-gray-400 cursor-help" tabIndex={0} />
               <span
@@ -416,7 +429,10 @@ function BudgetsTab({ range, grain }: { range: { start: string; end: string }; g
       </Card>
 
       <BudgetGatewaySpendCard range={range} grain={grain} />
-      <BudgetDenialsCard range={range} grain={grain} />
+      <div className="space-y-3">
+        <RangeClampNote range={range} maxDays={GW_HISTORY.usage} what="Budget-blocked request detail" />
+        <BudgetDenialsCard range={denialsRange} grain={grain} />
+      </div>
 
       {editing && (
         <BudgetFormModal
@@ -790,8 +806,8 @@ function ServiceDetail({ s }: { s: GatewayService }) {
   )
 }
 
-function ServicesSection() {
-  const { data, isLoading } = useGatewayServices()
+function ServicesSection({ range }: { range: GwRange }) {
+  const { data, isLoading } = useGatewayServices(range)
   const services = data?.services ?? []
   const totals = data?.totals ?? {}
   const trafficVisible = data?.traffic_visible !== false
@@ -822,9 +838,9 @@ function ServicesSection() {
         <KpiCard title="Services" value={totals.services ?? 0} format="number" />
         <KpiCard title="Model / MCP" value={`${byType.MODEL_SERVICE ?? 0} / ${byType.MCP_SERVICE ?? 0}`} />
         <KpiCard title="Provider / Agent" value={`${byType.MODEL_PROVIDER_SERVICE ?? 0} / ${byType.AGENT_SERVICE ?? 0}`} />
-        <KpiCard title="With Traffic (7d)" value={trafficVisible ? (totals.with_traffic ?? 0) : '—'} format={trafficVisible ? 'number' : undefined} />
+        <KpiCard title="With Traffic" value={trafficVisible ? (totals.with_traffic ?? 0) : '—'} format={trafficVisible ? 'number' : undefined} />
         <KpiCard title="Rate-Limited" value={totals.with_rate_limits ?? 0} format="number" />
-        <KpiCard title="Throttled (7d)" value={trafficVisible ? (totals.throttled ?? 0) : '—'} format={trafficVisible ? 'number' : undefined} />
+        <KpiCard title="Throttled Services" value={trafficVisible ? (totals.throttled ?? 0) : '—'} format={trafficVisible ? 'number' : undefined} />
       </div>
       <Card>
         <CardHeader>
@@ -836,7 +852,7 @@ function ServicesSection() {
               <span role="tooltip" className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 hidden w-80 rounded-lg border border-gray-200 bg-white p-3 text-left text-[11px] font-normal leading-relaxed text-gray-600 shadow-lg group-hover:block group-focus-within:block dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300">
                 Every Unity Gateway service in Unity Catalog — model, MCP, model-provider and agent services —
                 with its owner, rate limits, inference table and routing (discovered by the workflow), plus
-                7-day traffic from <code>system.ai_gateway.usage</code>. Expand a service to see and change who can use it (as you).
+                traffic in the page's date range from <code>system.ai_gateway.usage</code> (kept for 30 days). Expand a service to see and change who can use it (as you).
               </span>
             </span>
             {data?.as_of && <span className="ml-auto text-[10px] font-normal text-gray-400 dark:text-gray-500">as of {formatAsOf(data.as_of)}</span>}
@@ -873,7 +889,7 @@ function ServicesSection() {
                       <SortableHeader label="Service" sortKey="full_name" current={sort} onToggle={toggle} />
                       <SortableHeader label="Type" sortKey="service_type" current={sort} onToggle={toggle} />
                       <SortableHeader label="Owner" sortKey="owner" current={sort} onToggle={toggle} />
-                      <SortableHeader label="Requests (7d)" sortKey="request_count" current={sort} onToggle={toggle} align="right" />
+                      <SortableHeader label="Requests" sortKey="request_count" current={sort} onToggle={toggle} align="right" />
                       <SortableHeader label="Users" sortKey="unique_users" current={sort} onToggle={toggle} align="right" />
                       <SortableHeader label="Error %" sortKey="error_rate" current={sort} onToggle={toggle} align="right" />
                       <SortableHeader label="429s" sortKey="throttled_count" current={sort} onToggle={toggle} align="right" />
@@ -1065,7 +1081,7 @@ function UsageExplorerSection({ range, grain }: { range: GwRange; grain: Grain }
             <span className="group relative inline-flex">
               <Info className="w-3.5 h-3.5 text-gray-400 cursor-help" tabIndex={0} />
               <span role="tooltip" className="pointer-events-none absolute left-0 top-full z-50 mt-1.5 hidden w-80 rounded-lg border border-gray-200 bg-white p-3 text-left text-[11px] font-normal leading-relaxed text-gray-600 shadow-lg group-hover:block group-focus-within:block dark:border-gray-700 dark:bg-gray-800 dark:text-gray-300">
-                Unity Gateway usage from <code>system.ai_gateway.usage</code> for the page's date range (up to 30 days),
+                Unity Gateway usage from <code>system.ai_gateway.usage</code> for the page's date range (kept for 30 days),
                 filterable by workspace and service tag. Workspace admins see only their own workspaces.
               </span>
             </span>
@@ -1264,22 +1280,24 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
 
 /* ── Performance per model ─────────────────────────────────────── */
 
-function ModelPerformanceCard() {
-  const { data, isLoading } = useModelPerformance()
+function ModelPerformanceCard({ range }: { range: GwRange }) {
+  const { data, isLoading } = useModelPerformance(range)
   const models = data?.models ?? []
   return (
     <Card>
       <CardHeader>
         <CardTitle className="text-base flex items-center gap-2"><Gauge className="w-4 h-4 text-db-red" /> Model Performance</CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500">
-          Per destination model, last 7 days. TTFB and output tokens/sec are measured on streaming responses only
+          Per destination model, {rangeText(servedRange(range, (data as any)?.window))}.<SnapshotNote served={(data as any)?.window} /> TTFB and output tokens/sec are measured on streaming responses only
           (non-streaming responses return everything at once, so throughput isn't meaningful there).
+          {data?.percentile_method === 'request-weighted daily' &&
+            ' Percentiles over more than one day are the request-weighted average of each day\u2019s percentile.'}
         </p>
       </CardHeader>
       <CardContent>
         {isLoading ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">Loading…</div>
           : data?.restricted ? <RestrictedNotice />
-          : models.length === 0 ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">No model traffic in the last 7 days.</div>
+          : models.length === 0 ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">No model traffic in this date range.</div>
           : (
             <SortablePagedTable rows={models} rowKey={(m) => m.destination_model} defaultSort="requests" pageSize={15}
               search={(m) => m.destination_model} searchPlaceholder="Search models…"
@@ -1308,11 +1326,11 @@ function ModelPerformanceCard() {
   )
 }
 
-/* ── Token efficiency (Performance) — uag_token_efficiency, 30d, non-MCP ── */
+/* ── Token efficiency (Performance) — per model × coding agent, non-MCP, over the range ── */
 
-function TokenEfficiencyCard() {
+function TokenEfficiencyCard({ range }: { range: GwRange }) {
   const [codingAgent, setCodingAgent] = useState('')
-  const { data, isLoading } = useTokenEfficiency(codingAgent)
+  const { data, isLoading } = useTokenEfficiency(codingAgent, range)
   const models = data?.models ?? []
   const totals = data?.totals
   const pct = (v: number | null | undefined) => (v == null ? '—' : `${v.toFixed(1)}%`)
@@ -1321,7 +1339,7 @@ function TokenEfficiencyCard() {
       <CardHeader>
         <CardTitle className="text-base flex items-center gap-2"><Sparkles className="w-4 h-4 text-db-red" /> Token efficiency</CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500">
-          Per model, last 30 days, excluding MCP calls. Reasoning share is reasoning tokens over output tokens;
+          Per model, {rangeText(servedRange(range, (data as any)?.window))}, excluding MCP calls.<SnapshotNote served={(data as any)?.window} /> Reasoning share is reasoning tokens over output tokens;
           cache-read share is cache-read tokens over the whole prompt (input + cache reads).
         </p>
         <div className="pt-2">
@@ -1342,7 +1360,7 @@ function TokenEfficiencyCard() {
               Token-efficiency data isn't synced yet. It appears after the next usage discovery run.
             </div>
           : models.length === 0 ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">
-              No model token usage in the last 30 days{codingAgent ? ` for ${codingAgent}` : ''}.
+              No model token usage in this date range{codingAgent ? ` for ${codingAgent}` : ''}.
             </div>
           : (
             <SortablePagedTable rows={models} rowKey={(m) => m.destination_model} defaultSort="requests"
@@ -1373,10 +1391,10 @@ function TokenEfficiencyCard() {
   )
 }
 
-/* ── Request-tag coverage (Usage) — uag_request_tag_coverage / _keys, 30d ── */
+/* ── Request-tag coverage (Usage) — per service and tag key, over the range ── */
 
-function RequestTagCoverageCard() {
-  const { data, isLoading } = useRequestTagCoverage()
+function RequestTagCoverageCard({ range }: { range: GwRange }) {
+  const { data, isLoading } = useRequestTagCoverage(range)
   const services = data?.services ?? []
   const t = data?.totals ?? {}
   return (
@@ -1384,7 +1402,7 @@ function RequestTagCoverageCard() {
       <CardHeader>
         <CardTitle className="text-base flex items-center gap-2"><Tag className="w-4 h-4 text-db-red" /> Request-tag coverage</CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500">
-          Share of requests carrying request tags, last 30 days, lowest coverage first. Service policies can
+          Share of requests carrying request tags, {rangeText(servedRange(range, (data as any)?.window))}, lowest coverage first.<SnapshotNote served={(data as any)?.window} /> Service policies can
           require request tags (Beta), so check low-coverage services before turning that on.
         </p>
       </CardHeader>
@@ -1394,7 +1412,7 @@ function RequestTagCoverageCard() {
           : !data?.available ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">
               Request-tag data isn't synced yet. It appears after the next usage discovery run.
             </div>
-          : services.length === 0 ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">No requests in the last 30 days.</div>
+          : services.length === 0 ? <div className="py-10 text-center text-gray-400 dark:text-gray-500">No requests in this date range.</div>
           : (
             <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
               <div className="space-y-3">
@@ -1446,8 +1464,8 @@ function RequestTagCoverageCard() {
  * outcomes (the verdict isn't in system.ai_gateway.usage; it needs the gated
  * feature-results surface). Hidden when no endpoint has guardrails active. */
 /* Throttling / reliability — HTTP 429 + 5xx per endpoint from system.ai_gateway.usage. */
-function ThrottlingCard() {
-  const { data, isLoading } = useThrottling()
+function ThrottlingCard({ range }: { range: GwRange }) {
+  const { data, isLoading } = useThrottling(range)
   const endpoints = data?.endpoints || []
   if (isLoading || endpoints.length === 0) return null
   const t = data!.totals
@@ -1469,7 +1487,7 @@ function ThrottlingCard() {
           </span>
         </CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500">
-          Endpoints returning HTTP 429 (rate-limited) or 5xx (server error) through Unity Gateway.
+          Endpoints returning HTTP 429 (rate-limited) or 5xx (server error) through Unity Gateway, {rangeText(servedRange(range, (data as any)?.window))}.<SnapshotNote served={(data as any)?.window} />
           Only endpoints with at least one 429/5xx are shown; rates are per-endpoint (share of that endpoint's own requests).
           {data?.as_of && <> · as of {formatAsOf(data.as_of)}</>}
         </p>
@@ -1494,8 +1512,8 @@ function ThrottlingCard() {
 }
 
 /* Fallback routing — smart-routing backup-model fallbacks from routing_information.attempts[]. */
-function FallbackRoutingCard() {
-  const { data, isLoading } = useFallbackRouting()
+function FallbackRoutingCard({ range }: { range: GwRange }) {
+  const { data, isLoading } = useFallbackRouting(range)
   const endpoints = data?.endpoints || []
   if (isLoading || endpoints.length === 0) return null
   const affected = data!.totals.endpoints ?? endpoints.length
@@ -1510,7 +1528,7 @@ function FallbackRoutingCard() {
           </span>
         </CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500">
-          Requests where Unity Gateway smart-routing failed over to a backup model (a primary attempt failed, then a FALLBACK attempt ran).
+          Requests where Unity Gateway smart-routing failed over to a backup model (a primary attempt failed, then a FALLBACK attempt ran), {rangeText(servedRange(range, (data as any)?.window))}.<SnapshotNote served={(data as any)?.window} />
           Recovery = share of an endpoint's fallbacks whose final attempt succeeded. Only endpoints that fell back are shown.
           {data?.as_of && <> · as of {formatAsOf(data.as_of)}</>}
         </p>

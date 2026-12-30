@@ -5,9 +5,10 @@ import { KpiCard } from '@/components/KpiCard'
 import { StackedBarChart } from '@/components/charts/StackedBarChart'
 import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { workspaceOption } from '@/components/WorkspaceSelect'
-import { useMigrationPlan, useWorkspaceDirectory, type MigrationPlanEndpoint, type MigrationStatus } from '@/api/hooks'
+import { useMigrationPlan, useWorkspaceDirectory, type MigrationPlanEndpoint, type MigrationStatus, type RangeParams } from '@/api/hooks'
 import { BRAND } from '@/lib/brand'
-import { GRAINS, bucketLabel, type Grain } from '@/lib/timeRange'
+import { bucketLabel, type Grain } from '@/lib/timeRange'
+import { rangeText } from '@/components/RangeClampNote'
 
 const fmtInt = (v: number) => Math.round(v).toLocaleString()
 const fmtCompact = (v: number) =>
@@ -49,9 +50,8 @@ function CopyButton({ text, label }: { text: string; label: string }) {
  * "Enforce Unity Gateway" turns legacy pay-per-token endpoints off, so these callers need
  * to move first.
  */
-export function MigrationHelper() {
-  const [grain, setGrain] = useState<Grain>('week')
-  const { data, isLoading } = useMigrationPlan(grain)
+export function MigrationHelper({ range, grain }: { range: RangeParams; grain: Grain }) {
+  const { data, isLoading } = useMigrationPlan(grain, range)
   const { data: wsDir } = useWorkspaceDirectory()
   const [status, setStatus] = useState<MigrationStatus | ''>('')
   const plan = data?.plan ?? []
@@ -78,7 +78,7 @@ export function MigrationHelper() {
   return (
     <div className="space-y-6">
       <p className="text-sm text-gray-600 dark:text-gray-300 max-w-4xl">
-        Serving endpoints that still receive traffic outside Unity Gateway (last {data.window_days} days). Turning on
+        Serving endpoints that still receive traffic outside Unity Gateway ({rangeText(data.window ?? range)}). Turning on
         <strong> Enforce Unity Gateway</strong> switches legacy pay-per-token endpoints off, so move these callers first.{' '}
         <a href={data.docs_url} target="_blank" rel="noopener noreferrer" className="text-blue-600 hover:underline inline-flex items-center gap-0.5">
           Unity Gateway docs <ExternalLink className="w-3 h-3" />
@@ -87,28 +87,20 @@ export function MigrationHelper() {
 
       <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
         <KpiCard title="Still on legacy" value={data.legacy_share == null ? '—' : `${data.legacy_share.toFixed(1)}%`} />
-        <KpiCard title={`Legacy requests (${data.window_days}d)`} value={fmtCompact(t.requests)} />
+        <KpiCard title="Legacy requests" value={fmtCompact(t.requests)} />
         <KpiCard title="Ready to switch" value={planReq ? `${Math.round((switchReq / planReq) * 100)}%` : '—'} />
         <KpiCard title="Endpoints to move" value={fmtInt(t.endpoints)} />
         <KpiCard title="Callers to contact" value={fmtInt(t.requesters)} />
       </div>
       <p className="text-[11px] text-gray-500 dark:text-gray-400 -mt-3">
-        “Still on legacy” = legacy requests ÷ (legacy + Unity Gateway model requests) over the days both are recorded.
+        “Still on legacy” = legacy requests ÷ (legacy + Unity Gateway model requests) over the days in range that both are recorded.
         “Ready to switch” = share of legacy requests on pay-per-token endpoints that already have a Unity Gateway model service.
       </p>
 
       <Card>
-        <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0">
-          <div>
-            <CardTitle className="text-sm">Migration Progress</CardTitle>
-            <p className="text-[11px] text-gray-400 dark:text-gray-500">Model requests through Unity Gateway vs legacy serving endpoints. Legacy history covers 90 days; Unity Gateway detail covers the days the usage tables hold.</p>
-          </div>
-          <div className="flex h-8 rounded-lg border border-gray-200 dark:border-gray-600 overflow-hidden text-xs" role="group" aria-label="Group by">
-            {GRAINS.map((g) => (
-              <button key={g.id} type="button" aria-pressed={grain === g.id} onClick={() => setGrain(g.id)}
-                className={`px-3 ${grain === g.id ? 'bg-db-red text-white' : 'bg-white dark:bg-gray-700 text-gray-600 dark:text-gray-300'}`}>{g.label}</button>
-            ))}
-          </div>
+        <CardHeader>
+          <CardTitle className="text-sm">Migration Progress</CardTitle>
+          <p className="text-[11px] text-gray-400 dark:text-gray-500">Model requests through Unity Gateway vs legacy serving endpoints, per {grain}. Legacy history covers 90 days; Unity Gateway detail covers the days the usage tables hold (30).</p>
         </CardHeader>
         <CardContent>
           <StackedBarChart data={trend} nameKey="label" series={['gateway', 'legacy_ppt', 'legacy_other']}

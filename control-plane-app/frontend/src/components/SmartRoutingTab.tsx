@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { daysAgo, spendSourceNote } from '@/lib/spendSource'
+import { spendSourceNote } from '@/lib/spendSource'
 import { rollupTimestamps, type Grain } from '@/lib/timeRange'
 import { Info } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -12,8 +12,6 @@ import { useSmartRouting, useWorkspaceDirectory, type SmartRoutingAgent } from '
 import { MODEL_CREATOR_COLORS, sortCreators } from '@/lib/modelCreator'
 import { DB_CHART } from '@/lib/brand'
 import { useChartColor } from '@/lib/useChartColor'
-
-const WINDOWS = [7, 30, 90] as const
 
 const inputCls =
   'h-8 rounded-md border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800 px-2 text-xs text-gray-700 dark:text-gray-200'
@@ -44,11 +42,11 @@ function Hint({ children }: { children: React.ReactNode }) {
  * Unity Gateway › Smart Routing: what the smart router saved coding agents against each
  * agent's baseline model, how much traffic it routes, and which models it picks.
  */
-export function SmartRoutingTab({ grain = 'day' }: { grain?: Grain }) {
-  const [days, setDays] = useState<number>(30)
+export function SmartRoutingTab({ range, grain = 'day' }: { range: { start: string; end: string; days: number }; grain?: Grain }) {
   const [wsIds, setWsIds] = useState<string[]>([])
   const [agent, setAgent] = useState('')
-  const { data, isLoading, isFetching } = useSmartRouting({ days, workspace_ids: wsIds, coding_agent: agent })
+  const { data, isLoading, isFetching } = useSmartRouting({
+    days: range.days, start: range.start, end: range.end, workspace_ids: wsIds, coding_agent: agent })
   const { data: wsDir } = useWorkspaceDirectory()
   const cc = useChartColor()
   const k = data?.kpis ?? {}
@@ -88,14 +86,6 @@ export function SmartRoutingTab({ grain = 'day' }: { grain?: Grain }) {
 
   const filters = (
     <div className="flex flex-wrap items-center gap-2">
-      <div className="flex rounded-md border border-gray-200 dark:border-gray-700 overflow-hidden text-xs" role="group" aria-label="Window">
-        {WINDOWS.map((w) => (
-          <button key={w} type="button" aria-pressed={days === w} onClick={() => setDays(w)}
-            className={`px-2.5 py-1 ${days === w ? 'bg-db-red text-white' : 'text-gray-600 dark:text-gray-300 hover:bg-gray-50 dark:hover:bg-gray-800'}`}>
-            {w} days
-          </button>
-        ))}
-      </div>
       <WorkspaceSelect
         multiple values={wsIds} onChangeMulti={setWsIds} allValue="" allLabel="All workspaces"
         options={(data?.options.workspaces ?? []).map((id) => workspaceOption(id, wsDir))}
@@ -115,7 +105,7 @@ export function SmartRoutingTab({ grain = 'day' }: { grain?: Grain }) {
       <div className="space-y-4">
         {filters}
         <Card><CardContent className="py-12 text-center text-gray-400 dark:text-gray-500">
-          No coding-agent traffic through Unity Gateway in this window{data?.scoped ? ' in the workspaces you administer' : ''}.
+          No coding-agent traffic through Unity Gateway in this date range{data?.scoped ? ' in the workspaces you administer' : ''}.
           Smart routing applies to coding agents (Claude Code, Codex, …) that run through the gateway.
         </CardContent></Card>
       </div>
@@ -127,7 +117,7 @@ export function SmartRoutingTab({ grain = 'day' }: { grain?: Grain }) {
     <div className="space-y-6">
       {filters}
       <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <KpiCard title={`Est. Savings (${data.window_days}d)`} value={fmtUsd(savings)} />
+        <KpiCard title="Est. Savings" value={fmtUsd(savings)} />
         <KpiCard title="Saved vs Baseline" value={fmtPct(k.pct_saved)} />
         <KpiCard title="Sessions Routed" value={`${fmtPct(k.routed_session_share, 2)} · ${fmtInt(k.routed_sessions ?? 0)}`} />
         <KpiCard title="Users Routed" value={`${fmtPct(k.routed_user_share)} · ${fmtInt(k.routed_users ?? 0)}`} />
@@ -137,7 +127,7 @@ export function SmartRoutingTab({ grain = 'day' }: { grain?: Grain }) {
           A request is <strong>routed</strong> when the gateway logged a smart-router name for it; a session or user counts as
           routed when any of their requests were. <strong>Savings</strong> = the routed requests' tokens priced at the agent's
           baseline model (its blended $/token) minus what those requests cost on the model the router picked.
-          {' '}{spendSourceNote(data.spend_source, daysAgo(data.window_days))}
+          {' '}{spendSourceNote(data.spend_source, data.window?.start ?? range.start)}
           {' '}Negative means routing cost more than the baseline. Agents without a baseline
           (only Claude Code and Codex have one) show no savings.
         </Hint>
@@ -160,7 +150,7 @@ export function SmartRoutingTab({ grain = 'day' }: { grain?: Grain }) {
             {cost.length ? (
               <LineChart data={cost} name="Actual (routed)" color={DB_CHART.primary} series={{ baseline: 'Baseline' }}
                 height={240} valueFormatter={(v) => fmtUsd(Number(v))} grain={data?.cost_daily?.length ? grain : 'week'} />
-            ) : <div className="py-10 text-center text-xs text-gray-400">No priced routed traffic in this window.</div>}
+            ) : <div className="py-10 text-center text-xs text-gray-400">No priced routed traffic in this date range.</div>}
           </CardContent>
         </Card>
         <Card>
