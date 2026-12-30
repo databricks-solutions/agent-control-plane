@@ -571,3 +571,82 @@ class TestActualCost:
 def test_cost_model_names_match_usage_form():
     from backend.services import gateway_insights_service as g
     assert g._model_name("CLAUDE_OPUS_5_5") == "claude-opus-5-5" and g._model_name(None) is None
+
+
+class TestUsageFields:
+    """Budget denials, delegation (run_by ≠ run_as), AI Functions, users by source."""
+
+    def test_budget_denials_share_and_daily(self):
+        from backend.services import gateway_insights_service as g
+        rec = _Recorder({
+            "GROUP BY 1, 2 ORDER BY 1": [{"usage_date": "2026-12-20", "key": "ALLOWED", "n": 90},
+                                         {"usage_date": "2026-12-20", "key": "DENIED", "n": 10}],
+            "dimension = 'budget_decision' GROUP BY key": [{"key": "ALLOWED", "n": 90}, {"key": "DENIED", "n": 10},
+                                                          {"key": "NO_MATCH", "n": 900}],
+            "COUNT(DISTINCT requester) AS u": [{"n": 10, "u": 2}],
+            "GROUP BY requester ORDER BY": [{"requester": "a@x", "n": 8, "services": 1, "last_denied": "t"}],
+        })
+        with patch(f"{SVC}.execute_query", rec):
+            out = g.get_budget_denials(None, None, allowed_workspace_ids=None)
+        assert out["totals"] == {"denied": 10, "allowed": 90, "no_match": 900, "denied_share_of_matched": 10.0,
+                                 "requesters": 2}
+        assert out["daily"] == [{"usage_date": "2026-12-20", "allowed": 90, "denied": 10}]
+        assert out["by_requester"][0] == {"requester": "a@x", "requests": 8, "last_denied": "t", "services": 1,
+                                          "requester_name": None}
+
+    def test_usage_fields_are_workspace_scoped(self):
+        from backend.services import gateway_insights_service as g
+        fns = (g.get_budget_denials, g.get_identity_delegation, g.get_ai_functions, g.get_users_by_source)
+        for fn in fns:
+            rec = _Recorder()
+            with patch(f"{SVC}.execute_query", rec):
+                fn(None, None, allowed_workspace_ids=["ws1"])
+            assert rec.calls and all(c[1].get("ws") == ["ws1"] for c in rec.calls), fn.__name__
+            rec = _Recorder()
+            with patch(f"{SVC}.execute_query", rec):
+                out = fn(None, None, allowed_workspace_ids=[])
+            assert rec.calls == [] and out["scoped"], fn.__name__
+
+    def test_ai_functions_join_billing_and_users(self):
+        from backend.services import gateway_insights_service as g
+        rec = _Recorder({
+            "FROM uag_ai_function_daily WHERE usage_date BETWEEN %(lo)s AND %(hi)s GROUP BY function_name":
+                [{"function_name": "AI_PARSE_DOCUMENT", "n": 100, "e": 2, "lat": 5000, "lc": 100, "p95": 120,
+                  "pok": 400, "pf": 3, "tokens": 0}],
+            "uag_ai_function_billing_daily": [{"function_name": "AI_PARSE_DOCUMENT", "usd": 45.5},
+                                              {"function_name": "AI_SEARCH", "usd": 1.0}],
+            "GROUP BY function_name": [{"function_name": "AI_PARSE_DOCUMENT", "u": 3}],
+        })
+        with patch(f"{SVC}.execute_query", rec):
+            out = g.get_ai_functions(None, None, allowed_workspace_ids=None)
+        f = out["by_function"][0]
+        assert f["function_name"] == "AI_PARSE_DOCUMENT" and f["avg_latency_ms"] == 50 and f["users"] == 3
+        assert f["billed_usd"] == 45.5 and f["error_rate_pct"] == 2.0 and f["pages_failed"] == 3
+        assert out["by_function"][1]["function_name"] == "AI_SEARCH" and out["by_function"][1]["requests"] == 0
+        assert out["totals"]["billed_usd"] == 46.5 and out["totals"]["functions"] == 1
+
+
+def test_coding_sessions_model_mix():
+    from backend.services import gateway_insights_service as g
+    rec = _Recorder({"FROM uag_coding_model_daily": [
+        {"usage_date": date(2026, 12, 20), "coding_agent": "claude-code", "model": "gpt-6-3-astra",
+         "model_creator": "OpenAI", "sessions": 3, "requests": 40, "tokens": 900, "usd": 1.23456}]})
+    with patch(f"{SVC}.execute_query", rec):
+        out = g.get_coding_sessions(allowed_workspace_ids=None)
+    assert out["mix"] == [{"usage_date": "2026-12-20", "coding_agent": "claude-code", "model": "gpt-6-3-astra",
+                           "model_creator": "OpenAI", "sessions": 3, "requests": 40, "tokens": 900,
+                           "est_cost_usd": 1.2346}]
+    assert g.get_coding_sessions(allowed_workspace_ids=["ws1"])["mix"] == []
+
+
+def test_usage_fields_clamp_to_retention_and_coding_reasoning_effort():
+    from backend.services import gateway_insights_service as g
+    rec = _Recorder()
+    with patch(f"{SVC}.execute_query", rec):
+        out = g.get_budget_denials("2026-01-01", None, allowed_workspace_ids=None)
+    assert out["window"]["days"] <= g.USAGE_FIELDS_DAYS
+    rec = _Recorder({"dimension = 'reasoning_effort'": [{"key": "high", "n": 30}, {"key": "low", "n": 10}]})
+    with patch(f"{SVC}.execute_query", rec):
+        out = g.get_coding_sessions(allowed_workspace_ids=None)
+    assert out["reasoning_effort"] == [{"key": "high", "request_count": 30, "share": 75.0},
+                                       {"key": "low", "request_count": 10, "share": 25.0}]

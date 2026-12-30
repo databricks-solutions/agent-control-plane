@@ -1000,6 +1000,11 @@ export interface CodingSessions {
     output_tokens: number; reasoning_tokens: number; est_cost_usd: number; peak_daily_users: number
   }>
   top_sessions: CodingSessionRow[]
+  /** Harness × model per day (sessions = distinct sessions that day using the model). */
+  mix?: Array<{ usage_date: string; coding_agent: string; model: string; model_creator: string
+    sessions: number; requests: number; tokens: number; est_cost_usd: number }>
+  /** Coding-agent requests by requested reasoning effort, for the range. */
+  reasoning_effort?: Array<{ key: string; request_count: number; share: number | null }>
   spend_source?: SpendSource
 }
 
@@ -2771,3 +2776,57 @@ export function useBudgetSpend(range: RangeParams) {
     placeholderData: (prev) => prev,
   })
 }
+
+/* ── December 2026 usage fields: budget denials, delegation, AI Functions, users by source ── */
+export interface BudgetDenials {
+  window: WindowInfo; scoped: boolean; retention_days: number
+  totals: { denied: number; allowed: number; no_match: number; denied_share_of_matched: number | null; requesters: number }
+  daily: Array<{ usage_date: string; allowed: number; denied: number }>
+  by_requester: Array<{ requester: string; requester_name?: string | null; requests: number; last_denied: string | null; services: number }>
+  by_service: Array<{ service_name: string; requests: number; last_denied: string | null }>
+  by_source: Array<{ source: string; requests: number; last_denied: string | null }>
+}
+export interface IdentityDelegation {
+  window: WindowInfo; scoped: boolean; retention_days: number
+  totals: { requests: number; run_by: number; run_as: number }
+  by_run_by: Array<{ run_by: string; run_by_name: string | null; requests: number; users: number; sources: string[]; last_seen: string | null }>
+  pairs: Array<{ run_by: string; run_by_name: string | null; run_as: string; run_as_name?: string | null; source: string | null; service_type: string | null; requests: number; last_seen: string | null }>
+}
+export interface AiFunctionRow {
+  function_name: string; requests: number; errors: number; error_rate_pct: number | null; users: number
+  avg_latency_ms: number | null; p95_latency_ms: number | null; pages_ok: number; pages_failed: number
+  tokens: number; billed_usd: number
+}
+export interface AiFunctions {
+  window: WindowInfo; scoped: boolean; retention_days: number
+  totals: { requests: number; errors: number; error_rate_pct: number | null; pages_ok: number; pages_failed: number
+    billed_usd: number; users: number; functions: number }
+  by_function: AiFunctionRow[]
+  by_context: Array<{ context_type: string; requests: number; errors: number }>
+  daily: Array<{ usage_date: string; function_name: string; requests: number; errors: number }>
+  callers: Array<{ requester: string; requester_name?: string | null; function_name: string; context_type: string; context_id: string | null
+    requests: number; errors: number; pages_ok: number; last_seen: string | null }>
+}
+export interface UsersBySource {
+  window: WindowInfo; scoped: boolean; retention_days: number; total_users: number
+  sources: Array<{ source: string; users: number; requests: number }>
+  daily: Array<{ usage_date: string; source: string; users: number }>
+}
+
+function useRangeQuery<T>(key: string, path: string, range: RangeParams) {
+  const params = rangeParams({ start: range.start, end: range.end })
+  return useQuery({
+    queryKey: ['gateway', key, params],
+    queryFn: async () => (await apiClient.get(path, { params })).data as T,
+    staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
+  })
+}
+export const useBudgetDenials = (range: RangeParams) =>
+  useRangeQuery<BudgetDenials>('budget-denials', '/gateway/budget-denials', range)
+export const useIdentityDelegation = (range: RangeParams) =>
+  useRangeQuery<IdentityDelegation>('identity-delegation', '/gateway/identity-delegation', range)
+export const useAiFunctions = (range: RangeParams) =>
+  useRangeQuery<AiFunctions>('ai-functions', '/gateway/ai-functions', range)
+export const useUsersBySource = (range: RangeParams) =>
+  useRangeQuery<UsersBySource>('users-by-source', '/gateway/users-by-source', range)

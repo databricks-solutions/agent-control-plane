@@ -40,7 +40,8 @@ export function TablePagination({
           }}
           className="border border-gray-300 dark:border-gray-600 rounded-md px-2 py-1 text-sm bg-white dark:bg-gray-700 dark:text-gray-200 focus:ring-1 focus:ring-gray-400 focus:border-gray-400"
         >
-          {ROW_OPTIONS.map((n) => (
+          {/* A table's own default (e.g. 15) is listed too, so the select shows what's on screen. */}
+          {[...new Set([...ROW_OPTIONS, pageSize])].sort((a, b) => a - b).map((n) => (
             <option key={n} value={n}>
               {n}
             </option>

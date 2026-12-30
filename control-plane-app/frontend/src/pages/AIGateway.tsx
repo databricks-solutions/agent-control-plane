@@ -37,9 +37,14 @@ import { WorkspaceSelect, workspaceOption } from '@/components/WorkspaceSelect'
 import { ModelCreatorCard } from '@/components/ModelCreatorCard'
 import { spendLabel, spendSourceNote } from '@/lib/spendSource'
 import { TimeRangePicker } from '@/components/TimeRangePicker'
-import { GRAINS, useTimeRange, rollupTimestamps, type Grain } from '@/lib/timeRange'
+import { GRAINS, useTimeRange, rollupTimestamps, rollupByGrain, bucketLabel, type Grain } from '@/lib/timeRange'
+import { StackedBarChart } from '@/components/charts/StackedBarChart'
+import { useChartColor } from '@/lib/useChartColor'
 import { SmartRoutingTab } from '@/components/SmartRoutingTab'
 import { GatewaySpendTab } from '@/components/GatewaySpendTab'
+import { CodingMixCard } from '@/components/CodingMixCard'
+import { SortablePagedTable } from '@/components/SortablePagedTable'
+import { AiFunctionsTab, BudgetDenialsCard, DelegationCard, UsersBySourceCard } from '@/components/GatewayUsageFields'
 import { MigrationHelper } from '@/components/MigrationHelper'
 import { RefreshButton } from '@/components/RefreshButton'
 import { formatAsOf } from '@/lib/formatters'
@@ -51,7 +56,7 @@ import { KpiCard } from '@/components/KpiCard'
 import { TablePagination } from '@/components/TablePagination'
 import { LineChart } from '@/components/charts/LineChart'
 import { AccessPanel } from '@/components/AccessPanel'
-import { DB_CHART } from '@/lib/brand'
+import { DB_CHART, DB_COLORS } from '@/lib/brand'
 import {
   ShieldAlert,
   ExternalLink,
@@ -70,6 +75,7 @@ import {
   Layers,
   Activity,
   Terminal,
+  SquareFunction,
   Gauge,
   Tag,
   Shuffle,
@@ -83,6 +89,7 @@ const baseTabs = [
   { id: 'unity', label: 'Usage', icon: Activity },
   { id: 'spend', label: 'Spend', icon: Receipt },
   { id: 'coding', label: 'Coding Agents', icon: Terminal },
+  { id: 'aifunctions', label: 'AI Functions', icon: SquareFunction },
   { id: 'routing', label: 'Smart Routing', icon: Shuffle },
   { id: 'performance', label: 'Performance', icon: Gauge },
   { id: 'budgets', label: 'Budgets', icon: Wallet },
@@ -108,7 +115,7 @@ function fmtCost(v: number): string {
 
 
 
-type TabId = 'services' | 'unity' | 'spend' | 'coding' | 'routing' | 'performance' | 'budgets' | 'migration'
+type TabId = 'services' | 'unity' | 'spend' | 'coding' | 'aifunctions' | 'routing' | 'performance' | 'budgets' | 'migration'
 
 export default function AIGatewayPage() {
   // Deep links such as /ai-gateway?tab=unity (used by the Tools and AgentDetail pages).
@@ -129,6 +136,8 @@ export default function AIGatewayPage() {
   const setGrain = (g: Grain) => time.setState({ ...time.state, grain: g })
   // Spend reads the request-level cost cache (12 months), so it has its own range.
   const spendTime = useTimeRange('gateway-spend', { preset: 'last28', grain: 'day' }, 365)
+  // Budgets: gateway spend per budget (cost cache, 12 months) and budget denials (usage, 30 days).
+  const budgetTime = useTimeRange('gateway-budgets', { preset: 'last28', grain: 'day' }, 365)
 
   const tabs = baseTabs
 
@@ -151,13 +160,17 @@ export default function AIGatewayPage() {
           </p>
         </div>
         <div className="flex items-center gap-3">
-          {(activeTab === 'unity' || activeTab === 'coding') && (
+          {(activeTab === 'unity' || activeTab === 'coding' || activeTab === 'aifunctions') && (
             <TimeRangePicker state={time.state} onChange={time.setState} range={time.range} maxDays={30}
-              historyNote="Unity Gateway usage, coding sessions and daily activity are cached for 30 days." />
+              historyNote="Unity Gateway usage, coding sessions, AI Functions and daily activity are cached for 30 days." />
           )}
           {activeTab === 'spend' && (
             <TimeRangePicker state={spendTime.state} onChange={spendTime.setState} range={spendTime.range} maxDays={365}
               historyNote="Request-level cost is kept for 12 months, from the day the Unity Gateway cost table started." />
+          )}
+          {activeTab === 'budgets' && (
+            <TimeRangePicker state={budgetTime.state} onChange={budgetTime.setState} range={budgetTime.range} maxDays={365}
+              historyNote="Spend per budget is kept for 12 months; requests blocked by budgets for 30 days. Budget status above the charts is always the current budget period." />
           )}
           {activeTab === 'routing' && <GrainToggle grain={grain} onChange={setGrain} />}
           <RefreshButton
@@ -211,6 +224,8 @@ export default function AIGatewayPage() {
       {activeTab === 'unity' && (
         <div className="space-y-6">
           <UsageExplorerSection range={range} grain={grain} />
+          <UsersBySourceCard range={range} grain={grain} />
+          <DelegationCard range={range} />
           <RequestTagCoverageCard />
         </div>
       )}
@@ -222,6 +237,9 @@ export default function AIGatewayPage() {
 
       {/* Coding agents — session_metadata */}
       {activeTab === 'coding' && <CodingAgentsTab range={range} grain={grain} />}
+
+      {/* AI Functions — ai_classify, ai_parse_document, ai_query, ... */}
+      {activeTab === 'aifunctions' && <AiFunctionsTab range={range} grain={grain} />}
 
       {/* Smart routing — savings vs baseline, routed share, model mix */}
       {activeTab === 'routing' && <SmartRoutingTab grain={grain} />}
@@ -237,7 +255,7 @@ export default function AIGatewayPage() {
       )}
 
       {/* Budgets — native account budgets (read-only), config + MTD spend vs cap */}
-      {activeTab === 'budgets' && <BudgetsTab />}
+      {activeTab === 'budgets' && <BudgetsTab range={{ start: budgetTime.range.start, end: budgetTime.range.end }} grain={budgetTime.range.grain} />}
 
       {/* Migration Helper — legacy serving endpoints still bypassing Unity Gateway */}
       {activeTab === 'migration' && <MigrationHelper />}
@@ -266,7 +284,7 @@ type GwRange = { start: string; end: string; days: number }
 
 type BudgetRow = UagBudgetStatus['budgets'][number]
 
-function BudgetsTab() {
+function BudgetsTab({ range, grain }: { range: { start: string; end: string }; grain: Grain }) {
   const { data, isLoading } = useUagBudgetStatus()
   const { data: user } = useCurrentUser()
   const seesAccountWide = useSeesAccountWide()
@@ -462,7 +480,8 @@ function BudgetsTab() {
         </CardContent>
       </Card>
 
-      <BudgetGatewaySpendCard />
+      <BudgetGatewaySpendCard range={range} grain={grain} />
+      <BudgetDenialsCard range={range} grain={grain} />
 
       {editing && (
         <BudgetFormModal
@@ -506,54 +525,61 @@ function sanitizeAlert(a: any) {
   }
 }
 
-/** Month-to-date spend the gateway itself attributed to each budget (system.ai_gateway.cost
- *  budget_ids) — minutes fresh, unlike billing-based "Spent (MTD)" above. */
-function BudgetGatewaySpendCard() {
-  const today = new Date()
-  const monthStart = new Date(Date.UTC(today.getUTCFullYear(), today.getUTCMonth(), 1)).toISOString().slice(0, 10)
-  const { data } = useBudgetSpend({ start: monthStart, end: today.toISOString().slice(0, 10) })
+/** Spend the gateway itself attributed to each budget (system.ai_gateway.cost budget_ids) in
+ *  the page's date range — minutes fresh, unlike billing-based "Spent (MTD)" above. */
+function BudgetGatewaySpendCard({ range, grain }: { range: { start: string; end: string }; grain: Grain }) {
+  const { data } = useBudgetSpend(range)
+  const cc = useChartColor()
   const rows = data?.budgets ?? []
+  const label = (id: string) => rows.find((r) => r.budget_id === id)?.display_name ?? `${id.slice(0, 8)}…`
+  const { chartRows, series, colors } = useMemo(() => {
+    const top = rows.slice(0, 8).map((r) => r.budget_id)
+    const byDay: Record<string, Record<string, any>> = {}
+    ;(data?.daily ?? []).forEach((d) => {
+      if (!top.includes(d.budget_id)) return
+      const r = (byDay[d.usage_date] ??= { date: d.usage_date })
+      r[label(d.budget_id)] = (r[label(d.budget_id)] ?? 0) + d.spend_usd
+    })
+    const daily = Object.values(byDay).sort((x, y) => x.date.localeCompare(y.date)) as Array<{ date: string }>
+    const s = top.map(label)
+    return {
+      chartRows: rollupByGrain(daily, grain).map((r: any) => ({ ...r, period: bucketLabel(r.date, grain) })),
+      series: s,
+      colors: Object.fromEntries(s.map((k, i) => [k, cc(DB_COLORS[i % DB_COLORS.length])])),
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data, grain, cc])
   if (!rows.length) return null
   return (
     <Card>
       <CardHeader>
-        <CardTitle className="text-base">Gateway Spend by Budget (month to date)</CardTitle>
+        <CardTitle className="text-base">Gateway Spend by Budget</CardTitle>
         <p className="text-[11px] text-gray-400 dark:text-gray-500 max-w-3xl">
-          Spend Unity Gateway attributed to each budget, from the request-level cost table (list price; estimated provider
-          cost for external models). A request counts toward every budget whose scope matches it, so these don’t add up
-          to total spend.{data?.scoped ? ' Only spend from the workspaces you administer.' : ''}
+          Spend Unity Gateway attributed to each budget in this date range, from the request-level cost table (list price;
+          estimated provider cost for external models). A request counts toward every budget whose scope matches it, so these
+          don’t add up to total spend. Progress against each cap (current budget period) is in Budget Status above.
+          {data?.scoped ? ' Only spend from the workspaces you administer.' : ''}
           {rows.some((r) => !r.display_name) && ' Budgets show their id when the discovery job can’t read the account budget list.'}
         </p>
       </CardHeader>
-      <CardContent className="overflow-x-auto">
-        <table className="w-full text-sm">
-          <thead className="border-b dark:border-gray-700 text-left text-xs text-gray-500">
-            <tr>
-              <th className="py-2 px-2">Budget</th><th className="py-2 px-2 text-right">Spend</th>
-              <th className="py-2 px-2 text-right">Cap</th><th className="py-2 px-2 text-right">% of cap</th>
-              <th className="py-2 px-2 text-right">Requests</th><th className="py-2 px-2">Action</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => {
-              const pct = r.limit_usd ? (r.spend_usd * 100) / r.limit_usd : null
-              return (
-                <tr key={r.budget_id} className="border-b border-gray-100 dark:border-gray-700/50">
-                  <td className="py-1.5 px-2">
-                    {r.display_name ?? <span className="font-mono text-xs text-gray-500">{r.budget_id}</span>}
-                  </td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtUsd(r.spend_usd)}</td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{r.limit_usd ? fmtUsd(r.limit_usd) : '—'}</td>
-                  <td className={`py-1.5 px-2 text-right tabular-nums ${pct !== null && pct >= 100 ? 'text-red-600 font-semibold' : pct !== null && pct >= 80 ? 'text-amber-600' : ''}`}>
-                    {pct === null ? '—' : `${pct.toFixed(0)}%`}
-                  </td>
-                  <td className="py-1.5 px-2 text-right tabular-nums">{fmtCompact(r.requests)}</td>
-                  <td className="py-1.5 px-2 text-xs">{r.display_name ? (r.enforce ? 'Blocks at cap' : 'Alerts only') : '—'}</td>
-                </tr>
-              )
-            })}
-          </tbody>
-        </table>
+      <CardContent className="space-y-5">
+        {chartRows.length > 0 && (
+          <StackedBarChart data={chartRows} nameKey="period" series={series} colors={colors} height={240}
+            valueFormatter={(v) => fmtUsd(Number(v))} showTotals={chartRows.length <= 31} />
+        )}
+        <SortablePagedTable rows={rows} defaultSort="spend_usd" rowKey={(r) => r.budget_id}
+          search={(r) => `${r.display_name ?? ''} ${r.budget_id}`} searchPlaceholder="Search budgets…"
+          filter={{ value: (r) => (r.display_name ? (r.enforce ? 'Blocks at cap' : 'Alerts only') : 'Unknown') }}
+          columns={[
+            { key: 'display_name', label: 'Budget', sortValue: (r) => r.display_name ?? r.budget_id,
+              render: (r) => r.display_name ?? <span className="font-mono text-xs text-gray-500">{r.budget_id}</span> },
+            { key: 'spend_usd', label: 'Spend', align: 'right', render: (r) => fmtUsd(r.spend_usd) },
+            { key: 'limit_usd', label: 'Cap', align: 'right', render: (r) => (r.limit_usd ? fmtUsd(r.limit_usd) : '—') },
+            { key: 'time_period', label: 'Period', className: 'text-xs text-gray-500', render: (r) => (r.time_period ? r.time_period.toLowerCase() : '—') },
+            { key: 'requests', label: 'Requests', align: 'right', render: (r) => fmtCompact(r.requests) },
+            { key: 'enforce', label: 'Action', className: 'text-xs', sortValue: (r) => (r.display_name ? (r.enforce ? 2 : 1) : 0),
+              render: (r) => (r.display_name ? (r.enforce ? 'Blocks at cap' : 'Alerts only') : '—') },
+          ]} />
       </CardContent>
     </Card>
   )
@@ -1252,7 +1278,6 @@ function DailyActivityCard({ range, grain }: { range: GwRange; grain: Grain }) {
 
 function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
   const { data, isLoading } = useCodingSessions(range)
-  const { data: uag } = useUnityUsage()
   const [page, setPage] = useState(0)
   const [pageSize, setPageSize] = useState(10)
   const { sort, toggle } = useSort<string>('est_cost_usd', 'desc')
@@ -1268,8 +1293,6 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
   }
   const t = data.totals
   const spendCol = spendLabel(data.spend_source, range.start)
-  const trendSessions = rollupTimestamps(data.trend.map((r) => ({ timestamp: r.usage_date, value: r.sessions })), grain)
-  const trendCost = rollupTimestamps(data.trend.map((r) => ({ timestamp: r.usage_date, value: Math.round(r.est_cost_usd * 100) / 100 })), grain)
   return (
     <div className="space-y-6">
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
@@ -1279,12 +1302,7 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
         <KpiCard title="Reasoning Tokens" value={fmtCompact(t.reasoning_tokens)} />
         <KpiCard title="Harnesses" value={t.harnesses ?? 0} format="number" />
       </div>
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        <Card><CardHeader><CardTitle className="text-sm">{grain === 'day' ? 'Sessions per Day' : `Session-days per ${perGrain(grain)}`}</CardTitle></CardHeader>
-          <CardContent><LineChart data={trendSessions} name={grain === 'day' ? 'Sessions' : 'Session-days'} color={DB_CHART.primary} height={220} grain={grain} valueFormatter={(v) => fmtCompact(Number(v))} /></CardContent></Card>
-        <Card><CardHeader><CardTitle className="text-sm">{spendCol} per {grain === 'day' ? 'Day' : grain === 'week' ? 'Week' : 'Month'}</CardTitle></CardHeader>
-          <CardContent><LineChart data={trendCost} name={spendCol} color={DB_CHART.success} height={220} valueFormatter={(v) => fmtUsd(Number(v))} grain={grain} /></CardContent></Card>
-      </div>
+      <CodingMixCard mix={data.mix ?? []} grain={grain} spendLabel={spendCol} />
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <Card className="lg:col-span-2">
           <CardHeader><CardTitle className="text-sm">By Harness &amp; Surface</CardTitle></CardHeader>
@@ -1308,7 +1326,8 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
             </table>
           </CardContent>
         </Card>
-        <UagBreakdownCard title="Reasoning Effort" subtitle="Coding-agent requests by reasoning effort (7d)" rows={uag?.breakdowns?.reasoning_effort} />
+        <UagBreakdownCard title="Reasoning Effort" subtitle="Coding-agent requests by the reasoning effort the client asked for, in this date range"
+          rows={(data.reasoning_effort ?? []).map((r) => ({ key: r.key, request_count: r.request_count }) as UagBreakdownRow)} />
       </div>
       <Card>
         <CardHeader>

@@ -150,6 +150,14 @@ EXPECTED = [
     "uag_request_tag_spend_daily",   # spend by request tag (30d); empty until callers send request_tags
     "uag_cost_coverage_daily",       # attributed vs billed foundation-model spend per day
     "uag_spend_source",              # date actual request cost starts (one row)
+    "uag_coding_model_daily",        # coding-agent traffic per harness × model
+    "uag_service_principal_names",   # SP application id → display name
+    "uag_budget_denied_daily",       # requests a budget policy blocked
+    "uag_identity_delegation_daily", # run_by ≠ run_as (apps / jobs acting for users)
+    "uag_ai_function_daily",         # AI Functions calls, failures, latency, pages
+    "uag_ai_function_callers_daily", # who ran which AI Function from where
+    "uag_ai_function_billing_daily", # billed AI Functions spend
+    "uag_requester_source_daily",    # requesters by calling source
     "observability_trace_daily_uc",  # exact UC trace counts per table / workspace / day
     "billing_external_model_spend_daily",  # external LLM $ per day and workspace
     "observability_experiment_runs",  # newest 1,000 runs per experiment (drill-down)

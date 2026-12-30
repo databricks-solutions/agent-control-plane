@@ -255,10 +255,10 @@ def get_daily_activity(allowed_workspace_ids: Optional[List[str]] = None,
 def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None,
                         start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
     """Coding-agent sessions (session_metadata): daily trend, harness × surface mix,
-    and the top sessions by estimated spend, within [start_date, end_date] (the
+    harness × model per day (`mix`), and the top sessions by estimated spend, within [start_date, end_date] (the
     cache holds the last 30 days)."""
     if allowed_workspace_ids is not None:
-        return {"restricted": True, "totals": {}, "trend": [], "by_harness": [], "top_sessions": []}
+        return {"restricted": True, "totals": {}, "trend": [], "by_harness": [], "top_sessions": [], "mix": [], "reasoning_effort": []}
     from backend.utils.time_window import resolve_window
     w = resolve_window(start_date, end_date, 30, max_days=30)
     # first_seen / last_seen are ISO text: compare their date prefix (empty never fails)
@@ -294,6 +294,23 @@ def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None,
                   AND LEFT(COALESCE(first_seen, ''), 10) <= %(hi_s)s
                 ORDER BY est_cost_usd DESC, requests DESC LIMIT 200""",
              win, "top coding sessions")
+    # Harness × model per day, for the stacked mix charts (by model, creator or harness).
+    mix = [{"usage_date": str(r["usage_date"]), "coding_agent": r.get("coding_agent") or "unknown",
+            "model": r.get("model") or "unknown", "model_creator": r.get("model_creator") or "Other",
+            "sessions": _int(r.get("sessions")), "requests": _int(r.get("requests")),
+            "tokens": _int(r.get("tokens")), "est_cost_usd": round(_num(r.get("usd")), 4)}
+           for r in _q("""SELECT usage_date, coding_agent, model, MAX(model_creator) AS model_creator,
+                                 SUM(sessions) AS sessions, SUM(requests) AS requests,
+                                 SUM(input_tokens) + SUM(output_tokens) AS tokens, SUM(est_cost_usd) AS usd
+                          FROM uag_coding_model_daily
+                          WHERE usage_date BETWEEN %(lo)s AND %(hi)s
+                          GROUP BY 1, 2, 3 ORDER BY 1""", win, "coding agents by model")]
+    effort = _q("""SELECT key, SUM(request_count) AS n FROM uag_usage_dims_daily
+                   WHERE usage_date BETWEEN %(lo)s AND %(hi)s AND dimension = 'reasoning_effort'
+                   GROUP BY key ORDER BY n DESC""", win, "coding reasoning effort")
+    effort_total = sum(_int(r.get("n")) for r in effort)
+    reasoning_effort = [{"key": r["key"], "request_count": _int(r.get("n")),
+                         "share": _pct(_int(r.get("n")), effort_total)} for r in effort]
     by_harness = sorted(harness.values(), key=lambda h: -h["requests"])
     for h in by_harness:
         h["est_cost_usd"] = round(h["est_cost_usd"], 2)
@@ -313,6 +330,8 @@ def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None,
         "window": {"start": str(w.start), "end": str(w.end), "days": w.days},
         "by_harness": by_harness,
         "top_sessions": [{**r, "est_cost_usd": round(_num(r.get("est_cost_usd")), 4)} for r in top],
+        "mix": mix,
+        "reasoning_effort": reasoning_effort,
         "spend_source": get_spend_source(),
     }
 
@@ -1442,4 +1461,235 @@ def get_budget_spend(
                     for r in _q(f"""SELECT s.usage_date, s.budget_id, SUM(s.spend_usd) AS usd
                                     FROM uag_cost_budget_daily s WHERE {w} AND s.budget_id = ANY(%(ids)s)
                                     GROUP BY 1, 2 ORDER BY 1""", p, "budget spend daily")]
+    return out
+
+
+# ── December 2026 usage fields (workflow 11, 30-day daily tables) ──────────────────
+USAGE_FIELDS_DAYS = 30  # window workflow 11 keeps for the tables below
+_TOP = 25
+
+
+def _daily_where(start_date: Optional[str], end_date: Optional[str],
+                 allowed_workspace_ids: Optional[List[str]], days: int):
+    """(window, WHERE clause on usage_date / workspace_id, params) or (window, None, None)
+    when a scoped caller has no workspaces."""
+    from backend.utils.time_window import resolve_window
+    win = resolve_window(start_date, end_date, days, "day", max_days=USAGE_FIELDS_DAYS)
+    if allowed_workspace_ids is not None and not allowed_workspace_ids:
+        return win, None, None
+    p: Dict[str, Any] = {"lo": win.start, "hi": win.end}
+    w = "usage_date BETWEEN %(lo)s AND %(hi)s"
+    if allowed_workspace_ids is not None:
+        w += " AND workspace_id = ANY(%(ws)s)"
+        p["ws"] = list(allowed_workspace_ids)
+    return win, w, p
+
+
+def _principal_names(ids) -> Dict[str, str]:
+    """Service principal application id → display name (workflow 11 lists the workspace's
+    SPs); ids that aren't SPs, or a missing table, map to nothing."""
+    ids = sorted({i for i in ids if i and "@" not in i})
+    if not ids:
+        return {}
+    return {r["application_id"]: r["display_name"] for r in _q(
+        """SELECT application_id, display_name FROM uag_service_principal_names
+           WHERE application_id = ANY(%(ids)s) AND COALESCE(display_name, '') != ''""",
+        {"ids": ids}, "service principal names")}
+
+
+def get_budget_denials(start_date: Optional[str] = None, end_date: Optional[str] = None,
+                       allowed_workspace_ids: Optional[List[str]] = None,
+                       days: int = USAGE_FIELDS_DAYS) -> Dict[str, Any]:
+    """Model calls a budget policy blocked (budget_decision = DENIED, HTTP 403) over the
+    range: totals against all calls a budget matched, the daily series, and the top
+    requesters, services and sources. The usage row does not name the budget."""
+    win, w, p = _daily_where(start_date, end_date, allowed_workspace_ids, days)
+    out: Dict[str, Any] = {"window": win.as_dict(), "scoped": allowed_workspace_ids is not None,
+                           "retention_days": USAGE_FIELDS_DAYS,
+                           "totals": {"denied": 0, "allowed": 0, "no_match": 0, "denied_share_of_matched": None,
+                                      "requesters": 0},
+                           "daily": [], "by_requester": [], "by_service": [], "by_source": []}
+    if w is None:
+        return out
+    dec = {r["key"]: _int(r.get("n")) for r in _q(
+        f"""SELECT key, SUM(request_count) AS n FROM uag_usage_dims_daily
+            WHERE {w} AND dimension = 'budget_decision' GROUP BY key""", p, "budget decisions")}
+    denied_rows = _q(f"""SELECT SUM(requests) AS n, COUNT(DISTINCT requester) AS u
+                         FROM uag_budget_denied_daily WHERE {w}""", p, "budget denials total")
+    denied = _int((denied_rows[0] if denied_rows else {}).get("n")) or dec.get("DENIED", 0)
+    allowed = dec.get("ALLOWED", 0)
+    out["totals"] = {"denied": denied, "allowed": allowed, "no_match": dec.get("NO_MATCH", 0),
+                     "denied_share_of_matched": _pct(denied, denied + allowed),
+                     "requesters": _int((denied_rows[0] if denied_rows else {}).get("u"))}
+    daily: Dict[str, Dict[str, Any]] = {}
+    for r in _q(f"""SELECT usage_date, key, SUM(request_count) AS n FROM uag_usage_dims_daily
+                    WHERE {w} AND dimension = 'budget_decision' AND key IN ('ALLOWED', 'DENIED')
+                    GROUP BY 1, 2 ORDER BY 1""", p, "budget decisions daily"):
+        d = daily.setdefault(str(r["usage_date"]), {"usage_date": str(r["usage_date"]), "allowed": 0, "denied": 0})
+        d["allowed" if r["key"] == "ALLOWED" else "denied"] = _int(r.get("n"))
+    out["daily"] = [daily[k] for k in sorted(daily)]
+
+    def _top(col: str, extra: str = "") -> List[Dict[str, Any]]:
+        return [{col: r[col], "requests": _int(r.get("n")), "last_denied": r.get("last_denied"),
+                 **({"services": _int(r.get("services"))} if extra else {})}
+                for r in _q(f"""SELECT {col}, SUM(requests) AS n, MAX(last_denied) AS last_denied {extra}
+                                FROM uag_budget_denied_daily WHERE {w}
+                                GROUP BY {col} ORDER BY n DESC LIMIT {_TOP}""", p, f"budget denials by {col}")]
+    out["by_requester"] = _top("requester", ", COUNT(DISTINCT service_name) AS services")
+    names = _principal_names(r["requester"] for r in out["by_requester"])
+    for r in out["by_requester"]:
+        r["requester_name"] = names.get(r["requester"])
+    out["by_service"] = _top("service_name")
+    out["by_source"] = _top("source")
+    return out
+
+
+def get_identity_delegation(start_date: Optional[str] = None, end_date: Optional[str] = None,
+                            allowed_workspace_ids: Optional[List[str]] = None,
+                            days: int = USAGE_FIELDS_DAYS) -> Dict[str, Any]:
+    """Requests where run_by (who started the call — usually an app or job service
+    principal) differs from run_as (whose permissions it used): top delegating
+    principals and the run_by → run_as pairs."""
+    win, w, p = _daily_where(start_date, end_date, allowed_workspace_ids, days)
+    out: Dict[str, Any] = {"window": win.as_dict(), "scoped": allowed_workspace_ids is not None,
+                           "retention_days": USAGE_FIELDS_DAYS,
+                           "totals": {"requests": 0, "run_by": 0, "run_as": 0}, "by_run_by": [], "pairs": []}
+    if w is None:
+        return out
+    t = _q(f"""SELECT SUM(requests) AS n, COUNT(DISTINCT run_by) AS rb, COUNT(DISTINCT run_as) AS ra
+               FROM uag_identity_delegation_daily WHERE {w}""", p, "delegation totals")
+    t0 = t[0] if t else {}
+    out["totals"] = {"requests": _int(t0.get("n")), "run_by": _int(t0.get("rb")), "run_as": _int(t0.get("ra"))}
+    out["by_run_by"] = [
+        {"run_by": r["run_by"], "run_by_name": r.get("run_by_name") or None, "requests": _int(r.get("n")),
+         "users": _int(r.get("users")), "sources": [s for s in (r.get("sources") or []) if s],
+         "last_seen": r.get("last_seen")}
+        for r in _q(f"""SELECT run_by, MAX(run_by_name) AS run_by_name, SUM(requests) AS n,
+                               COUNT(DISTINCT run_as) AS users, ARRAY_AGG(DISTINCT source) AS sources,
+                               MAX(last_seen) AS last_seen
+                        FROM uag_identity_delegation_daily WHERE {w}
+                        GROUP BY run_by ORDER BY n DESC LIMIT {_TOP}""", p, "delegation by run_by")]
+    out["pairs"] = [
+        {"run_by": r["run_by"], "run_by_name": r.get("run_by_name") or None, "run_as": r["run_as"],
+         "source": r.get("source") or None, "service_type": r.get("service_type") or None,
+         "requests": _int(r.get("n")), "last_seen": r.get("last_seen")}
+        for r in _q(f"""SELECT run_by, MAX(run_by_name) AS run_by_name, run_as, source, service_type,
+                               SUM(requests) AS n, MAX(last_seen) AS last_seen
+                        FROM uag_identity_delegation_daily WHERE {w}
+                        GROUP BY run_by, run_as, source, service_type ORDER BY n DESC LIMIT 100""",
+                    p, "delegation pairs")]
+    names = _principal_names([r["run_by"] for r in out["by_run_by"]]
+                             + [x for r in out["pairs"] for x in (r["run_by"], r["run_as"])])
+    for r in out["by_run_by"] + out["pairs"]:
+        r["run_by_name"] = r.get("run_by_name") or names.get(r["run_by"])
+        if "run_as" in r:
+            r["run_as_name"] = names.get(r["run_as"])
+    return out
+
+
+def get_ai_functions(start_date: Optional[str] = None, end_date: Optional[str] = None,
+                     allowed_workspace_ids: Optional[List[str]] = None,
+                     days: int = USAGE_FIELDS_DAYS) -> Dict[str, Any]:
+    """AI Functions (ai_classify, ai_extract, ai_parse_document, ai_query, ...) over the
+    range: calls, failures, latency and pages parsed per function and per calling
+    context, billed spend (system.billing.usage, AI_FUNCTIONS), the daily series and
+    the top callers. Latency p95 per function is the median of its daily p95s (per
+    calling context), so one slow backlog day doesn't dominate it."""
+    win, w, p = _daily_where(start_date, end_date, allowed_workspace_ids, days)
+    out: Dict[str, Any] = {"window": win.as_dict(), "scoped": allowed_workspace_ids is not None,
+                           "retention_days": USAGE_FIELDS_DAYS,
+                           "totals": {"requests": 0, "errors": 0, "error_rate_pct": None, "pages_ok": 0,
+                                      "pages_failed": 0, "billed_usd": 0.0, "users": 0, "functions": 0},
+                           "by_function": [], "by_context": [], "daily": [], "callers": []}
+    if w is None:
+        return out
+    fn = _q(f"""SELECT function_name, SUM(requests) AS n, SUM(errors) AS e, SUM(latency_ms_sum) AS lat,
+                       SUM(latency_count) AS lc,
+                       PERCENTILE_CONT(0.5) WITHIN GROUP (ORDER BY p95_latency_ms) AS p95, SUM(pages_ok) AS pok,
+                       SUM(pages_failed) AS pf, SUM(input_tokens) + SUM(output_tokens) AS tokens
+                FROM uag_ai_function_daily WHERE {w} GROUP BY function_name ORDER BY n DESC""", p,
+            "ai functions")
+    billed = {r["function_name"]: _num(r.get("usd")) for r in _q(
+        f"""SELECT function_name, SUM(list_usd) AS usd FROM uag_ai_function_billing_daily WHERE {w}
+            GROUP BY function_name""", p, "ai functions billing")}
+    users = {r["function_name"]: _int(r.get("u")) for r in _q(
+        f"""SELECT function_name, COUNT(DISTINCT requester) AS u FROM uag_ai_function_callers_daily
+            WHERE {w} GROUP BY function_name""", p, "ai function users")}
+    ut = _q(f"SELECT COUNT(DISTINCT requester) AS u FROM uag_ai_function_callers_daily WHERE {w}", p,
+            "ai function users total")
+    rows = []
+    for r in fn:
+        n, e, lc = _int(r.get("n")), _int(r.get("e")), _int(r.get("lc"))
+        rows.append({"function_name": r["function_name"], "requests": n, "errors": e,
+                     "error_rate_pct": _pct(e, n, 2), "users": users.get(r["function_name"], 0),
+                     "avg_latency_ms": round(_num(r.get("lat")) / lc) if lc else None,
+                     "p95_latency_ms": _int(r.get("p95")) if r.get("p95") is not None else None,
+                     "pages_ok": _int(r.get("pok")), "pages_failed": _int(r.get("pf")),
+                     "tokens": _int(r.get("tokens")),
+                     "billed_usd": round(billed.get(r["function_name"], 0.0), 2)})
+    # Billed functions with no usage rows (e.g. ai_search) still show their spend.
+    seen = {r["function_name"] for r in rows}
+    rows += [{"function_name": k, "requests": 0, "errors": 0, "error_rate_pct": None, "users": 0,
+              "avg_latency_ms": None, "p95_latency_ms": None, "pages_ok": 0, "pages_failed": 0, "tokens": 0,
+              "billed_usd": round(v, 2)} for k, v in sorted(billed.items(), key=lambda kv: -kv[1])
+             if k and k not in seen and v > 0]
+    out["by_function"] = rows
+    n_all, e_all = sum(r["requests"] for r in rows), sum(r["errors"] for r in rows)
+    out["totals"] = {"requests": n_all, "errors": e_all, "error_rate_pct": _pct(e_all, n_all, 2),
+                     "pages_ok": sum(r["pages_ok"] for r in rows),
+                     "pages_failed": sum(r["pages_failed"] for r in rows),
+                     "billed_usd": round(sum(billed.values()), 2),
+                     "users": _int((ut[0] if ut else {}).get("u")),
+                     "functions": sum(1 for r in rows if r["requests"])}
+    out["by_context"] = [{"context_type": r["context_type"], "requests": _int(r.get("n")),
+                          "errors": _int(r.get("e"))}
+                         for r in _q(f"""SELECT context_type, SUM(requests) AS n, SUM(errors) AS e
+                                         FROM uag_ai_function_daily WHERE {w}
+                                         GROUP BY context_type ORDER BY n DESC""", p, "ai functions by context")]
+    top = [r["function_name"] for r in rows if r["requests"]][:8]
+    if top:
+        p2 = {**p, "fns": top}
+        out["daily"] = [{"usage_date": str(r["usage_date"]), "function_name": r["function_name"],
+                         "requests": _int(r.get("n")), "errors": _int(r.get("e"))}
+                        for r in _q(f"""SELECT usage_date, function_name, SUM(requests) AS n, SUM(errors) AS e
+                                        FROM uag_ai_function_daily WHERE {w} AND function_name = ANY(%(fns)s)
+                                        GROUP BY 1, 2 ORDER BY 1""", p2, "ai functions daily")]
+    out["callers"] = [
+        {"requester": r["requester"], "function_name": r["function_name"], "context_type": r["context_type"],
+         "context_id": r.get("context_id") or None, "requests": _int(r.get("n")), "errors": _int(r.get("e")),
+         "pages_ok": _int(r.get("pok")), "last_seen": r.get("last_seen")}
+        for r in _q(f"""SELECT requester, function_name, context_type, context_id, SUM(requests) AS n,
+                               SUM(errors) AS e, SUM(pages_ok) AS pok, MAX(last_seen) AS last_seen
+                        FROM uag_ai_function_callers_daily WHERE {w}
+                        GROUP BY 1, 2, 3, 4 ORDER BY n DESC LIMIT 100""", p, "ai function callers")]
+    names = _principal_names(c["requester"] for c in out["callers"])
+    for c in out["callers"]:
+        c["requester_name"] = names.get(c["requester"])
+    return out
+
+
+def get_users_by_source(start_date: Optional[str] = None, end_date: Optional[str] = None,
+                        allowed_workspace_ids: Optional[List[str]] = None,
+                        days: int = USAGE_FIELDS_DAYS) -> Dict[str, Any]:
+    """Distinct active requesters and requests per calling source (EXTERNAL_CLIENT,
+    DATABRICKS_APPS, GENIE_CODE, AI_CLASSIFY, ...) over the range, plus daily active
+    requesters for the top sources."""
+    win, w, p = _daily_where(start_date, end_date, allowed_workspace_ids, days)
+    out: Dict[str, Any] = {"window": win.as_dict(), "scoped": allowed_workspace_ids is not None,
+                           "retention_days": USAGE_FIELDS_DAYS, "total_users": 0, "sources": [], "daily": []}
+    if w is None:
+        return out
+    t = _q(f"SELECT COUNT(DISTINCT requester) AS u FROM uag_requester_source_daily WHERE {w}", p,
+           "users total")
+    out["total_users"] = _int((t[0] if t else {}).get("u"))
+    out["sources"] = [{"source": r["source"], "users": _int(r.get("u")), "requests": _int(r.get("n"))}
+                      for r in _q(f"""SELECT source, COUNT(DISTINCT requester) AS u, SUM(requests) AS n
+                                      FROM uag_requester_source_daily WHERE {w}
+                                      GROUP BY source ORDER BY u DESC, n DESC""", p, "users by source")]
+    top = [s["source"] for s in out["sources"][:8]]
+    if top:
+        out["daily"] = [{"usage_date": str(r["usage_date"]), "source": r["source"], "users": _int(r.get("u"))}
+                        for r in _q(f"""SELECT usage_date, source, COUNT(DISTINCT requester) AS u
+                                        FROM uag_requester_source_daily WHERE {w} AND source = ANY(%(src)s)
+                                        GROUP BY 1, 2 ORDER BY 1""", {**p, "src": top}, "users by source daily")]
     return out
