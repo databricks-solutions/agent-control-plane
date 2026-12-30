@@ -1141,7 +1141,8 @@ export interface StatusCodes extends GwRangeEnvelope {
 export interface McpServiceHealth {
   service_name: string; requests: number; error_count: number; error_rate: number | null
   throttled_count: number; p50_latency_ms: number | null; p95_latency_ms: number | null
-  last_seen: string | null; top_errors?: { status_code: string | number; requests: number }[]
+  /** null when the status-code breakdown isn't available (not synced / failed), [] when there were no errors. */
+  last_seen: string | null; top_errors?: { status_code: string | number; requests: number }[] | null
 }
 export interface McpHealth extends GwRangeEnvelope {
   kpis?: { services: number; requests: number; error_rate: number | null; throttle_rate: number | null

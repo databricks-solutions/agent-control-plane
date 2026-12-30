@@ -89,6 +89,12 @@ def _unavailable(base: Dict[str, Any], table: str) -> Dict[str, Any]:
             "note": f"{table} isn't synced yet. It fills in after the next discovery run."}
 
 
+def _failed(base: Dict[str, Any], what: str) -> Dict[str, Any]:
+    """A query failed (``_try`` returned None): say so rather than show zero traffic."""
+    return {**base, "available": False,
+            "note": f"{what} couldn't be read just now. Reload in a moment; if it persists, check the app logs."}
+
+
 # ── Latency / error trend ─────────────────────────────────────────────────────
 
 def get_performance_trend(allowed_workspace_ids: Optional[List[str]] = None,
@@ -121,7 +127,9 @@ def get_performance_trend(allowed_workspace_ids: Optional[List[str]] = None,
                               {gi._wavg('p95_ttfb_ms', 'streaming_requests')} AS p95_ttfb_ms
                        FROM uag_model_performance_daily
                        WHERE usage_date BETWEEN %(lo)s AND %(hi)s {model_and}
-                       GROUP BY 1 ORDER BY 1""", params, "performance trend") or []
+                       GROUP BY 1 ORDER BY 1""", params, "performance trend")
+    if rows is None:
+        return _failed(base, "Model performance history")
     base["models"] = [{"model": r.get("model"), "requests": gi._int(r.get("requests"))} for r in models]
     base["trend"] = [{
         "period": str(r.get("period")),
@@ -178,17 +186,25 @@ def get_status_codes(allowed_workspace_ids: Optional[List[str]] = None,
 
     trend_rows = gi._try(f"""SELECT {_bucket(w.grain)} AS period, status_code, SUM(requests) AS requests
                              FROM uag_status_code_daily WHERE {where}
-                             GROUP BY 1, 2 ORDER BY 1""", params, "status codes trend") or []
+                             GROUP BY 1, 2 ORDER BY 1""", params, "status codes trend")
     type_rows = gi._try(f"""SELECT service_type, status_code, SUM(requests) AS requests
                             FROM uag_status_code_daily WHERE {where}
-                            GROUP BY 1, 2""", params, "status codes by service type") or []
+                            GROUP BY 1, 2""", params, "status codes by service type")
     model_rows = gi._try(f"""SELECT destination_model AS model, status_code, SUM(requests) AS requests
                              FROM uag_status_code_daily WHERE {where} AND destination_model <> ''
-                             GROUP BY 1, 2""", params, "status codes by model") or []
-    service_rows = gi._try(f"""SELECT service_name, MAX(service_type) AS service_type, status_code,
-                                      SUM(requests) AS requests
+                             GROUP BY 1, 2""", params, "status codes by model")
+    service_rows = gi._try(f"""SELECT service_name, service_type, status_code, SUM(requests) AS requests
                                FROM uag_status_code_daily WHERE {where} AND service_name <> ''
-                               GROUP BY service_name, status_code""", params, "status codes by service") or []
+                               GROUP BY 1, 2, 3""", params, "status codes by service")
+    if trend_rows is None or type_rows is None or model_rows is None or service_rows is None:
+        return _failed(base, "Status-code history")   # never mix real and zero figures on one card
+    # A service's type: the one carrying most of its requests (one service can appear under
+    # several, e.g. '' for some rows), so the type chip doesn't depend on row order.
+    type_req: Dict[str, Dict[str, int]] = {}
+    for r in service_rows:
+        t = type_req.setdefault(r.get("service_name") or "", {})
+        t[r.get("service_type") or ""] = t.get(r.get("service_type") or "", 0) + gi._int(r.get("requests"))
+    svc_type = {s: max(t.items(), key=lambda kv: (kv[1], kv[0]))[0] for s, t in type_req.items()}
 
     # Trend: one row per bucket with a count per class.
     trend: Dict[str, Dict[str, Any]] = {}
@@ -231,7 +247,7 @@ def get_status_codes(allowed_workspace_ids: Optional[List[str]] = None,
     base["by_service_type"] = _rows(by_type, "service_type")
     base["by_model"] = _rows(_rollup(model_rows, "model"), "model", 200)
     base["by_service"] = _rows(_rollup(service_rows, "service_name"), "service_name", 200,
-                               lambda r: {"service_type": r.get("service_type") or OTHER_SERVICE_TYPE})
+                               lambda r: {"service_type": svc_type.get(r.get("service_name") or "") or OTHER_SERVICE_TYPE})
     return base
 
 
@@ -263,28 +279,34 @@ def get_mcp_health(allowed_workspace_ids: Optional[List[str]] = None,
                                   SUM(throttled_count) AS throttled_count, {p50} AS p50_latency_ms,
                                   {p95} AS p95_latency_ms, MAX(max_event_time) AS last_seen
                            FROM uag_service_usage_daily WHERE {where}
-                           GROUP BY service_name ORDER BY requests DESC""", params, "mcp health services") or []
-    k = (gi._try(f"""SELECT COUNT(DISTINCT service_name) AS services, SUM(request_count) AS requests,
-                            SUM(error_count) AS error_count, SUM(throttled_count) AS throttled_count,
-                            {p50} AS p50_latency_ms, {p95} AS p95_latency_ms
-                     FROM uag_service_usage_daily WHERE {where}""", params, "mcp health kpis") or [{}])[0]
+                           GROUP BY service_name ORDER BY requests DESC""", params, "mcp health services")
+    kpi_rows = gi._try(f"""SELECT COUNT(DISTINCT service_name) AS services, SUM(request_count) AS requests,
+                                  SUM(error_count) AS error_count, SUM(throttled_count) AS throttled_count,
+                                  {p50} AS p50_latency_ms, {p95} AS p95_latency_ms
+                           FROM uag_service_usage_daily WHERE {where}""", params, "mcp health kpis")
+    if services is None or kpi_rows is None:
+        return _failed(base, "MCP service history")
+    k = (kpi_rows or [{}])[0]
     base["kpis"] = {"services": gi._int(k.get("services")), "requests": gi._int(k.get("requests")),
                     "error_rate": _rate(k.get("error_count"), k.get("requests")),
                     "throttle_rate": _rate(k.get("throttled_count"), k.get("requests")),
                     "p50_latency_ms": _ms(k.get("p50_latency_ms")), "p95_latency_ms": _ms(k.get("p95_latency_ms"))}
 
-    # Top failing codes per service; optional (status table may not be synced yet).
+    # Top failing codes per service; optional (status table may not be synced yet). When
+    # unavailable, top_errors is None (not []) so the UI doesn't claim "no error responses".
     errors: Dict[str, List[Dict[str, int]]] = {}
-    if gi.daily_synced("uag_status_code_daily"):
-        for r in gi._try("""SELECT service_name, status_code, SUM(requests) AS requests
-                            FROM uag_status_code_daily
-                            WHERE usage_date BETWEEN %(lo)s AND %(hi)s AND service_type = 'MCP_SERVICE'
-                              AND status_code >= 400
-                            GROUP BY service_name, status_code ORDER BY requests DESC""",
-                         params, "mcp health errors") or []:
-            lst = errors.setdefault(r.get("service_name") or "", [])
-            if len(lst) < 3:
-                lst.append({"status_code": gi._int(r.get("status_code")), "requests": gi._int(r.get("requests"))})
+    err_rows = (gi._try("""SELECT service_name, status_code, SUM(requests) AS requests
+                           FROM uag_status_code_daily
+                           WHERE usage_date BETWEEN %(lo)s AND %(hi)s AND service_type = 'MCP_SERVICE'
+                             AND status_code >= 400
+                           GROUP BY service_name, status_code ORDER BY requests DESC""",
+                        params, "mcp health errors")
+                if gi.daily_synced("uag_status_code_daily") else None)
+    base["top_errors_available"] = err_rows is not None
+    for r in err_rows or []:
+        lst = errors.setdefault(r.get("service_name") or "", [])
+        if len(lst) < 3:
+            lst.append({"status_code": gi._int(r.get("status_code")), "requests": gi._int(r.get("requests"))})
 
     base["services"] = [{
         "service_name": r.get("service_name"),
@@ -295,7 +317,7 @@ def get_mcp_health(allowed_workspace_ids: Optional[List[str]] = None,
         "p50_latency_ms": _ms(r.get("p50_latency_ms")),
         "p95_latency_ms": _ms(r.get("p95_latency_ms")),
         "last_seen": str(r["last_seen"]) if r.get("last_seen") else None,
-        "top_errors": errors.get(r.get("service_name") or "", []),
+        "top_errors": errors.get(r.get("service_name") or "", []) if err_rows is not None else None,
     } for r in services]
 
     bucket = _bucket(w.grain)

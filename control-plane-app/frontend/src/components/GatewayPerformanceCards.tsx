@@ -80,7 +80,10 @@ export function PerformanceHealthCard({ range, grain }: P) {
   })), [trend])
   const latency = useMemo(() => rows.map((r) => ({ timestamp: r.timestamp, value: r.p50 as any, p95: r.p95 })), [rows])
   const ttfb = useMemo(() => rows.map((r) => ({ timestamp: r.timestamp, value: r.ttfb50 as any, p95: r.ttfb95 })), [rows])
-  const models = data?.models ?? []
+  // Keep the picked model listed even if it drops out of the new range's top 15, so the
+  // picker always names what the charts are filtered to.
+  const top = data?.models ?? []
+  const models = model && !top.some((m) => m.model === model) ? [...top, { model, requests: 0 }] : top
 
   return (
     <Card>
@@ -96,7 +99,7 @@ export function PerformanceHealthCard({ range, grain }: P) {
           <select value={model} onChange={(e) => setModel(e.target.value)} aria-label="Model"
             className="text-sm border border-gray-300 dark:border-gray-600 rounded-lg px-2 py-1.5 bg-white dark:bg-gray-800 dark:text-gray-200 max-w-[260px]">
             <option value="">All models</option>
-            {models.map((m) => <option key={m.model} value={m.model}>{m.model} ({formatNumber(m.requests)})</option>)}
+            {models.map((m) => <option key={m.model} value={m.model}>{m.model}{m.requests ? ` (${formatNumber(m.requests)})` : ' (not in top 15)'}</option>)}
           </select>
         </div>
       </CardHeader>
@@ -172,7 +175,8 @@ export function StatusCodesCard({ range, grain }: P) {
   }), [data?.trend, present, grain])
 
   const total = data?.totals?.requests ?? 0
-  const errors = total - Number(data?.totals?.by_class?.ok ?? 0)
+  // Same definition as the backend and the per-row error %: status >= 400 (not "everything but 2xx").
+  const errorRate = (data?.totals as any)?.error_rate as number | undefined
   const byModel = useMemo(() => data?.by_model ?? [], [data?.by_model])
   const byService = useMemo(() => data?.by_service ?? [], [data?.by_service])
   const cls = useMemo(() => present.filter((k) => k !== 'ok'), [present])
@@ -198,7 +202,7 @@ export function StatusCodesCard({ range, grain }: P) {
           <div>
             <CardTitle className="text-base flex items-center gap-2"><ListChecks className="w-4 h-4 text-db-red" /> Status Codes</CardTitle>
             <Subtitle range={range} served={data?.window}>
-              Unity Gateway responses by HTTP status class per {grain}; error % is every non-2xx response.
+              Unity Gateway responses by HTTP status class per {grain}; error % is every 4xx / 5xx response.
             </Subtitle>
           </div>
           <div className="flex rounded-md border border-gray-200 dark:border-gray-700 overflow-hidden text-xs" role="group" aria-label="Service type">
@@ -221,7 +225,7 @@ export function StatusCodesCard({ range, grain }: P) {
             <div>
               <div className="grid grid-cols-2 gap-3 mb-4">
                 <KpiCard title="Requests" value={total} />
-                <KpiCard title="Non-2xx" value={total ? `${((errors / total) * 100).toFixed(2)}%` : '—'} />
+                <KpiCard title="Error Rate (4xx/5xx)" value={total && errorRate != null ? `${Number(errorRate).toFixed(2)}%` : '—'} />
               </div>
               <h4 className="text-xs font-medium text-gray-500 dark:text-gray-400 mb-2">Top status codes</h4>
               <ul className="space-y-1.5">
@@ -273,14 +277,16 @@ export function McpHealthCard({ range, grain }: P) {
   // Error rate per period for the top 5 services: one line each.
   const { rows: trendRows, names } = useMemo(() => {
     const st = data?.service_trend ?? []
-    const names = [...new Set(st.map((r) => r.service_name))].slice(0, 5)
+    // Ordered by requests (services is sorted that way), so the busiest server gets the first colour.
+    const inTrend = new Set(st.map((r) => r.service_name))
+    const names = (data?.services ?? []).map((s) => s.service_name).filter((n) => inTrend.has(n)).slice(0, 5)
     const by: Record<string, Record<string, any>> = {}
     st.forEach((r) => {
       const row = (by[r.period] ??= { timestamp: r.period })
       row[`s${names.indexOf(r.service_name)}`] = r.error_rate
     })
     return { rows: Object.values(by).sort((a, b) => String(a.timestamp).localeCompare(String(b.timestamp))), names }
-  }, [data?.service_trend])
+  }, [data?.service_trend, data?.services])
 
   const columns: Column<McpServiceHealth>[] = useMemo(() => [
     { key: 'service_name', label: 'MCP server', className: 'font-mono text-xs max-w-[300px] truncate',
@@ -309,7 +315,7 @@ export function McpHealthCard({ range, grain }: P) {
         <CardHeader>
           <CardTitle className="text-base">MCP Server Health</CardTitle>
           <Subtitle range={range} served={data?.window}>
-            Calls to MCP services through Unity Gateway: error rate (non-2xx), latency and rate limits per server.
+            Calls to MCP services through Unity Gateway: error rate (4xx / 5xx), latency and rate limits per server.
             {hot > 0 && <span className="text-red-600 dark:text-red-400"> {hot} server{hot === 1 ? '' : 's'} at ≥ 10% errors.</span>}
             {data?.percentile_method && ` ${PERCENTILE_NOTE}`}
           </Subtitle>
@@ -336,7 +342,13 @@ export function McpHealthCard({ range, grain }: P) {
               empty="No MCP traffic in this date range."
               expand={(s) => (
                 <div className="px-6 py-3 text-sm">
-                  {(s.top_errors ?? []).length === 0 ? (
+                  {s.top_errors == null ? (
+                    <span className="text-gray-400 dark:text-gray-500">
+                      {s.error_count > 0
+                        ? `${formatNumber(s.error_count)} error responses; the per-status-code breakdown isn't synced yet (fills in after the next discovery run).`
+                        : 'No error responses in this date range.'}
+                    </span>
+                  ) : s.top_errors.length === 0 ? (
                     <span className="text-gray-400 dark:text-gray-500">No error responses in this date range.</span>
                   ) : (
                     <div>

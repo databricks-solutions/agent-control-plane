@@ -121,9 +121,11 @@ STATUS = {
         {"model": "claude", "status_code": 200, "requests": 50},
         {"model": "claude", "status_code": 418, "requests": 50},
         {"model": "gpt", "status_code": 200, "requests": 10}],
-    "SELECT service_name, MAX(service_type)": [
+    "SELECT service_name, service_type, status_code": [
         {"service_name": "system.ai.slack", "service_type": "MCP_SERVICE", "status_code": 401, "requests": 4},
-        {"service_name": "cat.sch.m", "service_type": "MODEL_SERVICE", "status_code": 200, "requests": 80}],
+        {"service_name": "cat.sch.m", "service_type": "MODEL_SERVICE", "status_code": 200, "requests": 80},
+        # same service, a few rows with no type: its type is the one carrying most requests
+        {"service_name": "cat.sch.m", "service_type": "", "status_code": 500, "requests": 5}],
 }
 
 
@@ -146,7 +148,24 @@ def test_status_codes_shape_classes_and_shares():
     claude = out["by_model"][0]
     assert claude["model"] == "claude" and claude["by_class"]["client_other"] == 50 and claude["error_rate"] == 50.0
     assert out["by_service"][0]["service_name"] == "cat.sch.m"
+    assert out["by_service"][0]["service_type"] == "MODEL_SERVICE"   # majority type, not row order
+    assert out["by_service"][0]["requests"] == 85
     assert out["by_service"][1]["service_type"] == "MCP_SERVICE"
+
+
+def test_a_failed_query_is_unavailable_not_zero_traffic():
+    p = _svc()
+
+    class _Boom(_Fake):
+        def __call__(self, sql, params=None):
+            if "destination_model AS model, status_code" in " ".join(sql.split()):   # the by-model query
+                raise Exception("statement timeout")
+            return super().__call__(sql, params)
+
+    with patch(f"{SVC}.execute_query", _Boom(STATUS)):
+        out = p.get_status_codes(None, _iso(6))
+    assert out["available"] is False and "couldn't be read" in out["note"]
+    assert out["totals"]["requests"] == 0 and out["by_service"] == []
 
 
 def test_status_codes_service_type_filter():
@@ -226,7 +245,9 @@ def test_mcp_health_without_status_table_and_before_sync():
     p = _svc()
     with patch(f"{SVC}.execute_query", _Fake(MCP, unsynced=("uag_status_code_daily",))):
         out = p.get_mcp_health(None, _iso(6))
-    assert out["available"] is True and out["services"][0]["top_errors"] == []
+    # None, not []: the breakdown is unavailable, which is not "no error responses"
+    assert out["available"] is True and out["services"][0]["top_errors"] is None
+    assert out["top_errors_available"] is False
     with patch(f"{SVC}.execute_query", _Fake(MCP, unsynced=("uag_service_usage_daily",))):
         u = p.get_mcp_health(None, _iso(6))
     assert u["available"] is False and u["services"] == [] and u["kpis"]["requests"] == 0
