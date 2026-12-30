@@ -1212,24 +1212,30 @@ function CodingAgentsTab({ range, grain }: { range: GwRange; grain: Grain }) {
   const sessions = data?.top_sessions ?? []
   if (isLoading) return <div className="py-12 text-center text-gray-400 dark:text-gray-500">Loading…</div>
   if (data?.restricted) return <RestrictedNotice />
+  // The depth section also covers harnesses that send no session id (Cursor, Antigravity),
+  // so it renders even when there are no session-tagged requests.
   if (!data || data.by_harness.length === 0) {
-    return <Card><CardContent className="py-12 text-center text-gray-400 dark:text-gray-500">
-      No coding-agent sessions in this date range. Sessions appear when coding agents (Claude Code, Codex, …) run through Unity Gateway, e.g. via the <code>ug</code> CLI.
-    </CardContent></Card>
+    return (
+      <div className="space-y-6">
+        <CodingDepthSection range={range} grain={grain} />
+        <Card><CardContent className="py-8 text-center text-gray-400 dark:text-gray-500">
+          No session-tagged coding-agent requests in this date range. Session detail appears when coding agents (Claude Code, Codex, …) send a session id through Unity Gateway, e.g. via the <code>ug</code> CLI.
+        </CardContent></Card>
+      </div>
+    )
   }
   const t = data.totals
   const spendCol = spendLabel(data.spend_source, range.start)
   return (
     <div className="space-y-6">
-      {/* Session counts, users and per-session figures live in the depth section below;
-          these are the all-harness totals it doesn't repeat. */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        <KpiCard title="Requests" value={fmtCompact(t.requests)} />
-        <KpiCard title={spendCol} value={fmtUsd(t.est_cost_usd)} />
-        <KpiCard title="Reasoning Tokens" value={fmtCompact(t.reasoning_tokens)} />
-        <KpiCard title="Harnesses" value={t.harnesses ?? 0} format="number" />
-      </div>
       <CodingDepthSection range={range} grain={grain} />
+      {/* Below: requests that carry a session id only, so these totals can be lower than
+          the depth figures above (which include harnesses without session ids). */}
+      <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <KpiCard title="Session-tagged Requests" value={fmtCompact(t.requests)} />
+        <KpiCard title={`Session-tagged ${spendCol}`} value={fmtUsd(t.est_cost_usd)} />
+        <KpiCard title="Reasoning Tokens" value={fmtCompact(t.reasoning_tokens)} />
+      </div>
       <CodingMixCard mix={data.mix ?? []} grain={grain} spendLabel={spendCol} />
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <Card className="lg:col-span-2">

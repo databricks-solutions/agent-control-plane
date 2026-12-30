@@ -117,7 +117,7 @@ def test_shape_and_values():
 
     cc = next(h for h in out["harnesses"] if h["harness"] == "Claude Code")
     assert cc["has_sessions"] is True and cc["sessions"] == 4 and cc["sessions_per_user"] == 2.0
-    assert cc["peak_daily_users"] == 2 and cc["avg_daily_users"] == round(3 / out["window"]["days"], 1)
+    assert cc["peak_daily_users"] == 2 and cc["avg_daily_users"] == 1.5  # 3 user-days over the 2 days with data
     assert cc["models"] == 2 and cc["top_model"] == "claude-sonnet"
     assert cc["tokens_per_session_median"] == 15000 and cc["cost_per_session_p90"] == 4.5
     assert set(cc) == {"harness", "variants", "has_sessions", "users", "avg_daily_users", "peak_daily_users",
@@ -193,9 +193,16 @@ def test_restricted_for_scoped_callers():
 
 
 def test_not_synced_is_unavailable():
-    out, fake = _run(unsynced=("uag_coding_session_daily",))
+    out, fake = _run(unsynced=("uag_coding_user_daily",))
     assert out["available"] is False and "synced" in out["note"]
     assert out["kpis"]["users"] == 0 and fake.calls == []
+
+
+def test_empty_session_tables_still_available():
+    # sessionless harnesses only (Cursor, Antigravity): the session tables are empty,
+    # which is zero sessions, not "not synced"
+    out, _ = _run(unsynced=("uag_coding_session_daily", "uag_coding_session_model_daily"))
+    assert out["available"] is True
 
 
 def test_failed_query_is_unavailable_not_zero():

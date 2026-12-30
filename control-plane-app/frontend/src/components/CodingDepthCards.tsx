@@ -107,16 +107,18 @@ const OTHER = 'Other'
  */
 export function CodingDepthSection({ range, grain }: { range: GwRange; grain: Grain }) {
   const [harness, setHarness] = useState('')
-  const { data, isLoading } = useCodingDepth({ ...range, grain }, harness || undefined)
+  const { data, isLoading, isPlaceholderData } = useCodingDepth({ ...range, grain }, harness || undefined)
 
   // Chip list: the families from the unfiltered view (a filtered response only lists the
-  // picked harness), kept while a chip is selected so the others stay clickable.
+  // picked harness), kept while a chip is selected so the others stay clickable. Only a
+  // fresh unfiltered response rebuilds it: the placeholder after clicking All can still be
+  // the previous one-harness response.
   const [families, setFamilies] = useState<Array<{ id: string; label: string; n: number }>>([])
   useEffect(() => {
-    if (!harness && data?.harnesses) {
+    if (!harness && !isPlaceholderData && data && !data.harness && data.harnesses) {
       setFamilies(data.harnesses.map((h) => ({ id: h.harness, label: h.harness, n: h.users })))
     }
-  }, [harness, data?.harnesses])
+  }, [harness, isPlaceholderData, data])
   const chipOptions = useMemo(() => {
     const opts = [{ id: '', label: 'All' }, ...families]
     if (harness && !families.some((f) => f.id === harness)) opts.push({ id: harness, label: harness, n: 0 })

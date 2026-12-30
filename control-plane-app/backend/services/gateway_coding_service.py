@@ -117,10 +117,11 @@ def get_coding_depth(allowed_workspace_ids: Optional[List[str]] = None,
         "top_users": []}
     if allowed_workspace_ids is not None:
         return {**base, "restricted": True}
-    for table in (USER_TABLE, SESSION_TABLE, SESSION_MODEL_TABLE):
-        if not gi.daily_synced(table):
-            return {**base, "available": False,
-                    "note": "Coding-agent history isn't synced yet. It fills in after the next discovery run."}
+    # gate on the user table only: the session tables are legitimately empty when every
+    # harness in use sends no session id (Cursor, Antigravity), which is zero sessions
+    if not gi.daily_synced(USER_TABLE):
+        return {**base, "available": False,
+                "note": "Coding-agent history isn't synced yet. It fills in after the next discovery run."}
     failed = {**base, "available": False,
               "note": "Coding-agent history couldn't be read just now. Reload in a moment; "
                       "if it persists, check the app logs."}
@@ -169,7 +170,7 @@ def get_coding_depth(allowed_workspace_ids: Optional[List[str]] = None,
                                  JOIN {SESSION_TABLE} s ON s.usage_date = m.usage_date AND s.session_id = m.session_id
                                  WHERE {s_where} GROUP BY 1, 2""", p, "coding depth harness models")
     by_model = gi._try(f"""/* cd:models */ SELECT m.model, MAX(m.model_creator) AS model_creator,
-                                  COUNT(DISTINCT m.session_id) AS sessions, COUNT(DISTINCT s.requester) AS users,
+                                  COUNT(DISTINCT m.session_id) AS sessions, COUNT(DISTINCT NULLIF(s.requester, '')) AS users,
                                   SUM(m.requests) AS requests, SUM(m.tokens) AS tokens, SUM(m.cost_usd) AS cost_usd
                            FROM {SESSION_MODEL_TABLE} m
                            JOIN {SESSION_TABLE} s ON s.usage_date = m.usage_date AND s.session_id = m.session_id
@@ -189,7 +190,9 @@ def get_coding_depth(allowed_workspace_ids: Optional[List[str]] = None,
         return failed   # never mix real and zero figures on one card
 
     # ── harnesses ──
-    days = max(w.days, 1)
+    # average over the days that have data, not the whole range (today is partial and
+    # the range can start before collection did)
+    days = max(len({r.get("usage_date") for r in daily_users}), 1)
     daily: Dict[str, List[int]] = {}
     for r in daily_users:
         daily.setdefault(r.get("harness") or "", []).append(gi._int(r.get("users")))

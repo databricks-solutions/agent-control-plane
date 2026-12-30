@@ -2939,7 +2939,7 @@ _PARITY = [
     # (uag_coding_session_daily / uag_coding_session_model_daily, ~83k / ~96k rows, are
     #  mirrored after the legacy daily table below with 5,000-row pages.)
     # Spend per user, 30d (Governance › By Gateway Service).
-    ("uag_user_spend",f"""CREATE TABLE IF NOT EXISTS uag_user_spend (
+    ("uag_user_spend", f"""CREATE TABLE IF NOT EXISTS uag_user_spend (
         requester TEXT NOT NULL, workspace_id TEXT NOT NULL, requests BIGINT DEFAULT 0, mcp_requests BIGINT DEFAULT 0,
         input_tokens BIGINT DEFAULT 0, output_tokens BIGINT DEFAULT 0, cache_read_tokens BIGINT DEFAULT 0,
         est_spend_usd DOUBLE PRECISION DEFAULT 0, unpriced_tokens BIGINT DEFAULT 0, active_days BIGINT DEFAULT 0,
