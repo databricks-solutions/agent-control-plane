@@ -867,6 +867,7 @@ export interface GatewayService {
 
 export interface GatewayServicesResponse {
   as_of: string | null
+  window?: RangeWindow
   traffic_visible: boolean
   totals: {
     services?: number
@@ -880,14 +881,16 @@ export interface GatewayServicesResponse {
 }
 
 /** Unity Gateway services hub (all UC service kinds + config + traffic). */
-export function useGatewayServices() {
+export function useGatewayServices(range?: RangeParams | null) {
+  const params = optRange(range)
   return useQuery({
-    queryKey: ['gateway', 'services'],
+    queryKey: ['gateway', 'services', params],
     queryFn: async () => {
-      const { data } = await apiClient.get('/gateway/services')
+      const { data } = await apiClient.get('/gateway/services', { params })
       return data as GatewayServicesResponse
     },
     staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
   })
 }
 
@@ -1024,6 +1027,14 @@ export interface UnitEconomicsRow {
 /** Date range sent by every view with a time picker. */
 export interface RangeParams { start: string; end: string; grain?: 'day' | 'week' | 'month' }
 
+/** The window a range-aware gateway endpoint actually served: `clamped` when the requested
+ *  start was earlier than the history it keeps (`max_days`). */
+export interface RangeWindow { start: string; end: string; days: number; max_days: number; clamped: boolean }
+
+/** start_date / end_date params for an optional range (none = the endpoint's default window). */
+const optRange = (r?: RangeParams | null): Record<string, string> =>
+  r ? { start_date: r.start, end_date: r.end } : {}
+
 const rangeParams = (r: RangeParams, workspaceIds?: string[] | null): Record<string, string> => {
   const p: Record<string, string> = { start_date: r.start, end_date: r.end }
   if (r.grain) p.grain = r.grain
@@ -1082,11 +1093,14 @@ export interface ModelPerformanceRow {
   error_rate: number | null; throttle_rate: number | null; cache_read_share: number | null
 }
 
-export function useModelPerformance() {
+export function useModelPerformance(range?: RangeParams | null) {
+  const params = optRange(range)
   return useQuery({
-    queryKey: ['gateway', 'model-performance'],
-    queryFn: async () => (await apiClient.get('/gateway/model-performance')).data as { restricted: boolean; models: ModelPerformanceRow[] },
+    queryKey: ['gateway', 'model-performance', params],
+    queryFn: async () => (await apiClient.get('/gateway/model-performance', { params })).data as {
+      restricted: boolean; models: ModelPerformanceRow[]; window?: RangeWindow; percentile_method?: string },
     staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
   })
 }
 
@@ -1208,6 +1222,7 @@ export function useGuardrailCoverage() {
 
 export interface Throttling {
   as_of: string | null
+  window?: RangeWindow
   totals: Partial<{ endpoints: number; total_requests: number; throttled_count: number; server_error_count: number }>
   endpoints: Array<{
     endpoint_name: string
@@ -1219,19 +1234,22 @@ export interface Throttling {
 }
 
 /** Per-endpoint throttling (HTTP 429) + server errors (5xx) from Unity Gateway usage. */
-export function useThrottling() {
+export function useThrottling(range?: RangeParams | null) {
+  const params = optRange(range)
   return useQuery({
-    queryKey: ['gateway', 'throttling'],
+    queryKey: ['gateway', 'throttling', params],
     queryFn: async () => {
-      const { data } = await apiClient.get('/gateway/throttling')
+      const { data } = await apiClient.get('/gateway/throttling', { params })
       return data as Throttling
     },
     staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
   })
 }
 
 export interface FallbackRouting {
   as_of: string | null
+  window?: RangeWindow
   totals: Partial<{ endpoints: number; fallback_requests: number; fallback_recovered: number }>
   endpoints: Array<{
     endpoint_name: string
@@ -1244,14 +1262,16 @@ export interface FallbackRouting {
 }
 
 /** Per-endpoint smart-routing fallback (backup-model routing) from Unity Gateway usage. */
-export function useFallbackRouting() {
+export function useFallbackRouting(range?: RangeParams | null) {
+  const params = optRange(range)
   return useQuery({
-    queryKey: ['gateway', 'fallback-routing'],
+    queryKey: ['gateway', 'fallback-routing', params],
     queryFn: async () => {
-      const { data } = await apiClient.get('/gateway/fallback-routing')
+      const { data } = await apiClient.get('/gateway/fallback-routing', { params })
       return data as FallbackRouting
     },
     staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
   })
 }
 
@@ -2443,6 +2463,7 @@ export interface LegacyTrafficResponse {
   available: boolean
   scoped: boolean
   window_days: number
+  window?: RangeWindow
   note: string | null
   docs_url: string
   totals: {
@@ -2457,11 +2478,13 @@ export interface LegacyTrafficResponse {
   endpoints: LegacyTrafficEndpoint[]
 }
 
-export function useLegacyTraffic() {
+export function useLegacyTraffic(range?: RangeParams | null) {
+  const params = optRange(range)
   return useQuery({
-    queryKey: ['gateway', 'legacy-traffic'],
-    queryFn: async () => (await apiClient.get('/gateway/legacy-traffic')).data as LegacyTrafficResponse,
+    queryKey: ['gateway', 'legacy-traffic', params],
+    queryFn: async () => (await apiClient.get('/gateway/legacy-traffic', { params })).data as LegacyTrafficResponse,
     staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
   })
 }
 
@@ -2482,10 +2505,11 @@ export interface MigrationPlan extends LegacyTrafficResponse {
   grain?: string
 }
 
-export function useMigrationPlan(grain: 'day' | 'week' | 'month') {
+export function useMigrationPlan(grain: 'day' | 'week' | 'month', range?: RangeParams | null) {
+  const params = { grain, ...optRange(range) }
   return useQuery({
-    queryKey: ['gateway', 'migration-plan', grain],
-    queryFn: async () => (await apiClient.get('/gateway/migration-plan', { params: { grain } })).data as MigrationPlan,
+    queryKey: ['gateway', 'migration-plan', params],
+    queryFn: async () => (await apiClient.get('/gateway/migration-plan', { params })).data as MigrationPlan,
     staleTime: GW_STALE,
     placeholderData: (prev) => prev,
   })
@@ -2506,6 +2530,7 @@ export interface TokenEfficiencyRow {
 }
 
 export interface TokenEfficiencyResponse {
+  window?: RangeWindow
   restricted: boolean
   available: boolean
   coding_agent: string | null
@@ -2514,20 +2539,18 @@ export interface TokenEfficiencyResponse {
   models: TokenEfficiencyRow[]
 }
 
-export function useTokenEfficiency(codingAgent = '') {
+export function useTokenEfficiency(codingAgent = '', range?: RangeParams | null) {
+  const params: Record<string, string> = { ...optRange(range) }
+  if (codingAgent) params.coding_agent = codingAgent
   return useQuery({
-    queryKey: ['gateway', 'token-efficiency', codingAgent],
-    queryFn: async () => {
-      const { data } = await apiClient.get('/gateway/token-efficiency', {
-        params: codingAgent ? { coding_agent: codingAgent } : undefined,
-      })
-      return data as TokenEfficiencyResponse
-    },
+    queryKey: ['gateway', 'token-efficiency', params],
+    queryFn: async () => (await apiClient.get('/gateway/token-efficiency', { params })).data as TokenEfficiencyResponse,
     staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
   })
 }
 
-// Request-tag coverage (uag_request_tag_coverage + uag_request_tag_keys, 30d).
+// Request-tag coverage per service and by tag key (daily, summed over the requested range).
 export interface RequestTagServiceRow {
   service_name: string
   service_type: string | null
@@ -2548,13 +2571,16 @@ export interface RequestTagCoverageResponse {
   }
   services: RequestTagServiceRow[]
   tag_keys: Array<{ tag_key: string; requests: number; services: number }>
+  window?: RangeWindow
 }
 
-export function useRequestTagCoverage() {
+export function useRequestTagCoverage(range?: RangeParams | null) {
+  const params = optRange(range)
   return useQuery({
-    queryKey: ['gateway', 'request-tag-coverage'],
-    queryFn: async () => (await apiClient.get('/gateway/request-tag-coverage')).data as RequestTagCoverageResponse,
+    queryKey: ['gateway', 'request-tag-coverage', params],
+    queryFn: async () => (await apiClient.get('/gateway/request-tag-coverage', { params })).data as RequestTagCoverageResponse,
     staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
   })
 }
 
@@ -2591,6 +2617,7 @@ export interface SmartRoutingKpis {
 }
 export interface SmartRouting {
   window_days: number; coding_agent: string | null; scoped: boolean; available: boolean
+  window?: RangeWindow
   kpis: Partial<SmartRoutingKpis>
   agents: SmartRoutingAgent[]
   weekly: Array<{ week: string; routed_spend_usd: number; baseline_spend_usd: number; est_savings_usd: number }>
@@ -2605,8 +2632,10 @@ export interface SmartRouting {
   spend_source?: SpendSource
 }
 
-export function useSmartRouting(f: { days: number; workspace_ids?: string[]; coding_agent?: string }) {
-  const params: Record<string, string> = { days: String(f.days) }
+/** `days` is kept for older backends that only know the 7 / 30 / 90-day windows. */
+export function useSmartRouting(f: { days: number; start?: string; end?: string; workspace_ids?: string[]; coding_agent?: string }) {
+  const params: Record<string, string> = { days: String(Math.min(Math.max(f.days, 1), 90)) }
+  if (f.start && f.end) { params.start_date = f.start; params.end_date = f.end }
   if (f.workspace_ids?.length) params.workspace_ids = f.workspace_ids.join(',')
   if (f.coding_agent) params.coding_agent = f.coding_agent
   return useQuery({
