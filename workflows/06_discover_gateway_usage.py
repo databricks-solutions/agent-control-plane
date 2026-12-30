@@ -149,38 +149,65 @@ def _all_chunks(resp: dict) -> list:
     return rows
 
 
+# System tables are served over Delta Sharing; for short windows they report
+# DELTA_SHARING_PROVISIONING_STATE_NOT_ACTIVE ("currently not usable"), and under load
+# UC_REQUEST_LIMIT_EXCEEDED / 429. Those are retried with backoff instead of being taken
+# as "no data" — a run that still fails keeps the previous snapshot (see the writes).
+_TRANSIENT_MARKERS = ("DELTA_SHARING_PROVISIONING_STATE_NOT_ACTIVE", "UC_REQUEST_LIMIT_EXCEEDED",
+                      "TEMPORARILY_UNAVAILABLE", "429", "Too Many Requests")
+_TRANSIENT_BACKOFF_S = (20, 60, 120)
+
+
+def _is_transient(msg: str) -> bool:
+    return any(m in (msg or "") for m in _TRANSIENT_MARKERS)
+
+
 def _execute_sql(sql):
     """Rows of a SUCCEEDED statement, or None when it FAILED (callers keep the previous
-    snapshot on None rather than writing an empty table)."""
+    snapshot on None rather than writing an empty table). Transient system-table errors
+    are retried with backoff first."""
     if not WAREHOUSE_ID:
         print("  No warehouse ID")
         return None
     w = WorkspaceClient()
     body = {"warehouse_id": WAREHOUSE_ID, "statement": sql,
             "wait_timeout": "50s", "disposition": "INLINE", "format": "JSON_ARRAY"}
-    try:
-        resp = w.api_client.do("POST", "/api/2.0/sql/statements", body=body)
-    except Exception as exc:
-        print(f"  SQL failed: {exc}")
-        return None
-    status = resp.get("status", {}).get("state", "")
-    sid = resp.get("statement_id", "")
-    if status in ("PENDING", "RUNNING") and sid:
-        for _ in range(20):
-            time.sleep(3)
-            try:
-                resp = w.api_client.do("GET", f"/api/2.0/sql/statements/{sid}")
-            except Exception:
+    for attempt in range(len(_TRANSIENT_BACKOFF_S) + 1):
+        try:
+            resp = w.api_client.do("POST", "/api/2.0/sql/statements", body=body)
+        except Exception as exc:
+            if attempt < len(_TRANSIENT_BACKOFF_S) and _is_transient(str(exc)):
+                print(f"  transient error on submit; retrying in {_TRANSIENT_BACKOFF_S[attempt]}s")
+                time.sleep(_TRANSIENT_BACKOFF_S[attempt])
                 continue
-            status = resp.get("status", {}).get("state", "")
-            if status not in ("PENDING", "RUNNING"):
-                break
+            print(f"  SQL failed: {exc}")
+            return None
+        status = resp.get("status", {}).get("state", "")
+        sid = resp.get("statement_id", "")
+        if status in ("PENDING", "RUNNING") and sid:
+            for _ in range(20):
+                time.sleep(3)
+                try:
+                    resp = w.api_client.do("GET", f"/api/2.0/sql/statements/{sid}")
+                except Exception:
+                    continue
+                status = resp.get("status", {}).get("state", "")
+                if status not in ("PENDING", "RUNNING"):
+                    break
+        msg = str(resp.get("status", {}).get("error", {}).get("message", ""))
+        if status == "FAILED" and attempt < len(_TRANSIENT_BACKOFF_S) and _is_transient(msg):
+            print(f"  transient error ({msg[:90]}); retrying in {_TRANSIENT_BACKOFF_S[attempt]}s")
+            time.sleep(_TRANSIENT_BACKOFF_S[attempt])
+            continue
+        break
     if status != "SUCCEEDED":
-        err = resp.get("status", {}).get("error", {})
-        print(f"  SQL {status}: {err.get('message', '')[:200]}")
+        print(f"  SQL {status}: {msg[:200]}")
         return None
     cols = [c["name"] for c in resp.get("manifest", {}).get("schema", {}).get("columns", [])]
     return [dict(zip(cols, row)) for row in _all_chunks(resp)]
+
+
+GATEWAY_PROBE_TRANSIENT = False   # the probe failed only for a transient reason
 
 
 def _gateway_usage_readable() -> bool:
@@ -191,23 +218,34 @@ def _gateway_usage_readable() -> bool:
     fail outright and (in these notebooks) overwrite good tables with empty ones
     or fail the task. Polls so a cold warehouse isn't mistaken for "no access".
     """
+    global GATEWAY_PROBE_TRANSIENT
     try:
         client = WorkspaceClient().api_client
-        resp = client.do("POST", "/api/2.0/sql/statements", body={
-            "warehouse_id": WAREHOUSE_ID,
-            "statement": "SELECT 1 FROM system.ai_gateway.usage LIMIT 1",
-            "wait_timeout": "30s", "disposition": "INLINE", "format": "JSON_ARRAY"})
-        sid = resp.get("statement_id")
-        for _ in range(30):
-            state = resp.get("status", {}).get("state", "")
-            if state not in ("PENDING", "RUNNING") or not sid:
-                break
-            time.sleep(3)
-            resp = client.do("GET", f"/api/2.0/sql/statements/{sid}")
+        for attempt in range(len(_TRANSIENT_BACKOFF_S) + 1):
+            resp = client.do("POST", "/api/2.0/sql/statements", body={
+                "warehouse_id": WAREHOUSE_ID,
+                "statement": "SELECT 1 FROM system.ai_gateway.usage LIMIT 1",
+                "wait_timeout": "30s", "disposition": "INLINE", "format": "JSON_ARRAY"})
+            sid = resp.get("statement_id")
+            for _ in range(30):
+                state = resp.get("status", {}).get("state", "")
+                if state not in ("PENDING", "RUNNING") or not sid:
+                    break
+                time.sleep(3)
+                resp = client.do("GET", f"/api/2.0/sql/statements/{sid}")
+            err = resp.get("status", {}).get("error", {}).get("message", "")
+            if (resp.get("status", {}).get("state") != "SUCCEEDED" and _is_transient(err)
+                    and attempt < len(_TRANSIENT_BACKOFF_S)):
+                print(f"  transient probe error; retrying in {_TRANSIENT_BACKOFF_S[attempt]}s")
+                time.sleep(_TRANSIENT_BACKOFF_S[attempt])
+                continue
+            break
         ok = resp.get("status", {}).get("state") == "SUCCEEDED"
         if not ok:
-            err = resp.get("status", {}).get("error", {}).get("message", "")
-            print(f"  ⚠️  system.ai_gateway.usage not readable ({err[:160]}) — counting endpoint_usage only")
+            GATEWAY_PROBE_TRANSIENT = _is_transient(err)
+            print(f"  ⚠️  system.ai_gateway.usage not readable ({err[:160]}) — "
+                  + ("transient: keeping the previous gateway snapshots" if GATEWAY_PROBE_TRANSIENT
+                     else "counting endpoint_usage only"))
         return ok
     except Exception as exc:
         print(f"  ⚠️  system.ai_gateway.usage probe failed ({exc}) — counting endpoint_usage only")
@@ -306,8 +344,10 @@ daily_rows = (_execute_sql(_model_requests_cte("date_sub(current_date(), 90)") +
         SUM(CASE WHEN u.status_code = 429 THEN 1 ELSE 0 END) AS rate_limited_count
     FROM model_requests u
     GROUP BY DATE(u.request_time), u.endpoint_name, u.requester
-""") or [])
-print(f"  ✅ {len(daily_rows)} daily usage rows")
+"""))
+if GATEWAY_PROBE_TRANSIENT:
+    daily_rows = None   # an endpoint_usage-only count would undercount: keep the previous one
+print(f"  ✅ {len(daily_rows)} daily usage rows" if daily_rows is not None else "  ⚠️  daily usage unavailable")
 
 # COMMAND ----------
 
@@ -325,8 +365,10 @@ hourly_rows = (_execute_sql(_model_requests_cte("date_sub(current_date(), 7)") +
     FROM model_requests u
     GROUP BY DATE_TRUNC('HOUR', u.request_time), u.endpoint_name
     ORDER BY hour
-""") or [])
-print(f"  ✅ {len(hourly_rows)} hourly usage rows")
+"""))
+if GATEWAY_PROBE_TRANSIENT:
+    hourly_rows = None
+print(f"  ✅ {len(hourly_rows)} hourly usage rows" if hourly_rows is not None else "  ⚠️  hourly usage unavailable")
 
 # COMMAND ----------
 
@@ -394,7 +436,21 @@ print(f"  {'✅ ' + str(len(legacy_daily)) + ' legacy daily rows' if legacy_dail
 
 # COMMAND ----------
 
-if daily_rows:
+KEPT_PREVIOUS = []
+
+
+def _keep_or_empty(schema, table: str, label: str) -> None:
+    """A failed read keeps the previous snapshot; only a first run creates it empty."""
+    if spark.catalog.tableExists(table):
+        KEPT_PREVIOUS.append(table.split(".")[-1])
+        print(f"  ↺ {label} read failed — keeping the previous {table}")
+    else:
+        spark.createDataFrame([], schema).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(table)
+
+
+if daily_rows is None:
+    _keep_or_empty(GW_DAILY_SCHEMA, GW_USAGE_DAILY_TABLE, "daily usage")
+elif daily_rows:
     rows = [(r.get("usage_date",""), r.get("endpoint_name",""), r.get("requester",""),
              int(r.get("request_count") or 0), int(r.get("input_tokens") or 0),
              int(r.get("output_tokens") or 0), int(r.get("error_count") or 0),
@@ -405,7 +461,9 @@ if daily_rows:
 else:
     spark.createDataFrame([], GW_DAILY_SCHEMA).write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(GW_USAGE_DAILY_TABLE)
 
-if hourly_rows:
+if hourly_rows is None:
+    _keep_or_empty(GW_HOURLY_SCHEMA, GW_USAGE_HOURLY_TABLE, "hourly usage")
+elif hourly_rows:
     rows = [(r.get("hour",""), r.get("endpoint_name",""),
              int(r.get("request_count") or 0), int(r.get("input_tokens") or 0),
              int(r.get("output_tokens") or 0), int(r.get("error_count") or 0),
@@ -464,8 +522,9 @@ else:
 result = {
     "status": "success",
     "legacy_daily_rows": len(legacy_daily) if legacy_daily is not None else None,
-    "daily_rows": len(daily_rows or []),
-    "hourly_rows": len(hourly_rows or []),
+    "daily_rows": len(daily_rows) if daily_rows is not None else None,
+    "hourly_rows": len(hourly_rows) if hourly_rows is not None else None,
+    "kept_previous": KEPT_PREVIOUS,
     "legacy_traffic_rows": legacy_count,   # None = previous snapshot kept
     "gateway_readable": GATEWAY_USAGE_READABLE,
     "discovered_at": now.isoformat(),
