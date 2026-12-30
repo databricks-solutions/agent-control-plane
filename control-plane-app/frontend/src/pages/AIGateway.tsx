@@ -41,6 +41,7 @@ import { GatewaySpendTab } from '@/components/GatewaySpendTab'
 import { CodingMixCard } from '@/components/CodingMixCard'
 import { SortablePagedTable } from '@/components/SortablePagedTable'
 import { AiFunctionsTab, BudgetDenialsCard, DelegationCard, UsersBySourceCard } from '@/components/GatewayUsageFields'
+import { McpHealthCard, PerformanceHealthCard, StatusCodesCard } from '@/components/GatewayPerformanceCards'
 import { MigrationHelper } from '@/components/MigrationHelper'
 import { GW_HISTORY, RangeClampNote, SnapshotNote, clampRange, rangeText, servedRange } from '@/components/RangeClampNote'
 import { RefreshButton } from '@/components/RefreshButton'
@@ -258,10 +259,13 @@ export default function AIGatewayPage() {
       {activeTab === 'performance' && (
         <div className="space-y-6">
           {note(GW_HISTORY.usage, 'Performance data')}
-          <TokenEfficiencyCard range={usageRange} />
+          <PerformanceHealthCard range={usageRange} grain={grain} />
+          <StatusCodesCard range={usageRange} grain={grain} />
           <ModelPerformanceCard range={usageRange} />
+          <TokenEfficiencyCard range={usageRange} />
           <ThrottlingCard range={usageRange} />
           <FallbackRoutingCard range={usageRange} />
+          <McpHealthCard range={usageRange} grain={grain} />
         </div>
       )}
 
