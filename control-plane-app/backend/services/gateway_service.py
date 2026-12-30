@@ -1297,11 +1297,52 @@ def get_service_grants(full_name: str, service_type: str = "MODEL_SERVICE", user
     return grants_service.get_grants(kind, full_name, user_token)
 
 
-def get_gateway_services(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+SERVICE_TRAFFIC_DAYS = 30   # history of uag_service_usage_daily (workflow 11)
+SERVICE_TRAFFIC_DEFAULT = 7  # window without a date range (the old 7-day column)
+
+
+def _service_usage_in_range(w) -> Optional[Dict[str, Dict[str, Any]]]:
+    """Per-service traffic summed over the window from uag_service_usage_daily, with exact
+    distinct users from uag_requester_service_daily. Latency percentiles are the daily
+    values averaged weighted by requests. None when the daily table isn't synced yet."""
+    from backend.database import execute_query
+    params = {"lo": w.start, "hi": w.end}
+    try:
+        rows = execute_query(
+            """SELECT service_name, MAX(service_type) AS service_type, SUM(request_count) AS request_count,
+                      SUM(error_count) AS error_count, SUM(throttled_count) AS throttled_count,
+                      SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+                      SUM(p50_latency_ms * request_count) / NULLIF(SUM(CASE WHEN p50_latency_ms IS NOT NULL
+                          THEN request_count END), 0) AS p50_latency_ms,
+                      SUM(p95_latency_ms * request_count) / NULLIF(SUM(CASE WHEN p95_latency_ms IS NOT NULL
+                          THEN request_count END), 0) AS p95_latency_ms,
+                      MAX(max_event_time) AS max_event_time
+               FROM uag_service_usage_daily WHERE usage_date BETWEEN %(lo)s AND %(hi)s
+               GROUP BY service_name""", params)
+    except Exception as exc:
+        logger.warning("uag_service_usage_daily not available: %s", exc)
+        return None
+    usage = {r["service_name"]: dict(r) for r in rows if r.get("service_name")}
+    try:
+        for r in execute_query(
+            """SELECT service_name, COUNT(DISTINCT requester) AS unique_users
+               FROM uag_requester_service_daily WHERE usage_date BETWEEN %(lo)s AND %(hi)s
+               GROUP BY service_name""", params):
+            if r.get("service_name") in usage:
+                usage[r["service_name"]]["unique_users"] = r.get("unique_users")
+    except Exception as exc:
+        logger.warning("uag_requester_service_daily not available: %s", exc)
+    return usage
+
+
+def get_gateway_services(allowed_workspace_ids: Optional[List[str]] = None,
+                         start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
     """Unity Gateway services hub: every UC service (model / MCP / provider / agent)
     with owner + config (rate limits, inference table, routing) from
-    `gateway_services_inventory` (workflow 15), merged with 7-day traffic from
-    `uag_service_usage` (workflow 11, system.ai_gateway.usage by service_name).
+    `gateway_services_inventory` (workflow 15), merged with traffic over the date range
+    (default the last 7 days; 30 days of history) from `uag_service_usage_daily`
+    (workflow 11, system.ai_gateway.usage by service_name). Before the daily table is
+    synced, traffic falls back to the 7-day `uag_service_usage` snapshot.
 
     The inventory lists are grant-filtered, so services that carry traffic but
     weren't listable still appear (traffic only, ``in_inventory=False``).
@@ -1311,6 +1352,9 @@ def get_gateway_services(allowed_workspace_ids: Optional[List[str]] = None) -> D
     (``traffic_visible=False``) rather than shown partially.
     """
     from backend.database import execute_query
+    from backend.utils.time_window import resolve_window, window_meta
+    w = resolve_window(start_date, end_date, days=SERVICE_TRAFFIC_DEFAULT, max_days=SERVICE_TRAFFIC_DAYS)
+    window = window_meta(w, start_date, SERVICE_TRAFFIC_DAYS)
     traffic_visible = allowed_workspace_ids is None
     try:
         inv = execute_query(
@@ -1322,7 +1366,12 @@ def get_gateway_services(allowed_workspace_ids: Optional[List[str]] = None) -> D
         logger.warning("gateway_services_inventory not available: %s", exc)
         inv = []
     usage: Dict[str, Dict[str, Any]] = {}
-    if traffic_visible:
+    ranged = _service_usage_in_range(w) if traffic_visible else None
+    if ranged is not None:
+        usage = ranged
+    elif traffic_visible:
+        # Daily table not synced yet: the 7-day snapshot, whatever range was asked for.
+        window = _snapshot_window(start_date)
         try:
             for r in execute_query(
                 """SELECT service_name, service_type, request_count, error_count, throttled_count,
@@ -1383,6 +1432,7 @@ def get_gateway_services(allowed_workspace_ids: Optional[List[str]] = None) -> D
     return {
         "as_of": as_of.isoformat() if hasattr(as_of, "isoformat") else as_of,
         "traffic_visible": traffic_visible,
+        "window": window,
         "totals": {
             "services": len(services),
             "by_type": by_type,
@@ -1540,16 +1590,77 @@ def get_guardrail_coverage(allowed_workspace_ids: Optional[List[str]] = None) ->
     }
 
 
-def get_throttling(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Throttling / reliability per endpoint from `uag_throttling_daily`: HTTP 429
-    (rate-limited) and 5xx (server-error) counts vs total requests, over the
-    discovery window. Answers "which endpoints are getting rate-limited/erroring".
-    Degrades to empty when the table is unsynced or no endpoint saw 429/5xx.
+RELIABILITY_DAYS = 30    # history of uag_endpoint_reliability_daily (workflow 11)
+RELIABILITY_DEFAULT = 7  # window without a date range (the old snapshot's window)
+
+
+def _reliability_window(start_date: Optional[str], end_date: Optional[str]):
+    from backend.utils.time_window import resolve_window, window_meta
+    w = resolve_window(start_date, end_date, days=RELIABILITY_DEFAULT, max_days=RELIABILITY_DAYS)
+    return w, window_meta(w, start_date, RELIABILITY_DAYS)
+
+
+def _reliability_in_range(w, having: str, order: str) -> Optional[List[Dict[str, Any]]]:
+    """Per-endpoint sums over the window from uag_endpoint_reliability_daily, keeping
+    endpoints that match `having`. None when the daily table isn't synced yet."""
+    from backend.database import execute_query
+    try:
+        return execute_query(
+            f"""SELECT endpoint_name, SUM(total_requests) AS total_requests,
+                       SUM(throttled_count) AS throttled_count, SUM(server_error_count) AS server_error_count,
+                       SUM(fallback_requests) AS fallback_requests, SUM(fallback_recovered) AS fallback_recovered,
+                       STRING_AGG(NULLIF(fallback_destinations, ''), ', ') AS fallback_destinations,
+                       MAX(max_event_time) AS max_event_time
+                FROM uag_endpoint_reliability_daily WHERE usage_date BETWEEN %(lo)s AND %(hi)s
+                GROUP BY endpoint_name HAVING {having}
+                ORDER BY {order} DESC LIMIT 200""", {"lo": w.start, "hi": w.end})
+    except Exception as exc:
+        logger.warning("uag_endpoint_reliability_daily not available: %s", exc)
+        return None
+
+
+def _snapshot_window(start_date: Optional[str]) -> Dict[str, Any]:
+    """`window` for the fixed 7-day snapshot used before a daily table is synced:
+    whatever range was asked for, the figures cover the last 7 days."""
+    from backend.utils.time_window import resolve_window, window_meta
+    return {**window_meta(resolve_window(None, None, days=7, max_days=7), start_date, 7), "fallback": True}
+
+
+def _distinct_csv(v: Optional[str]) -> str:
+    """'a, b, a, c' → 'a, b, c' (sorted), for destinations merged across days."""
+    return ", ".join(sorted({p.strip() for p in (v or "").split(",") if p.strip()}))
+
+
+def get_throttling(allowed_workspace_ids: Optional[List[str]] = None,
+                   start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
+    """Throttling / reliability per endpoint: HTTP 429 (rate-limited) and 5xx
+    (server-error) counts vs total requests over the date range (default the last 7
+    days; 30 days of history) from `uag_endpoint_reliability_daily`, keeping endpoints
+    that saw any 429/5xx. Answers "which endpoints are getting rate-limited/erroring".
+    Falls back to the 7-day `uag_throttling_daily` snapshot before the daily table is
+    synced; empty when no endpoint saw 429/5xx.
     """
     from backend.database import execute_query, execute_one
-    empty: Dict[str, Any] = {"as_of": None, "totals": {}, "endpoints": []}
+    w, window = _reliability_window(start_date, end_date)
+    empty: Dict[str, Any] = {"as_of": None, "totals": {}, "endpoints": [], "window": window}
     if allowed_workspace_ids is not None:
         return empty
+    ranged = _reliability_in_range(w, "SUM(throttled_count) + SUM(server_error_count) > 0", "SUM(throttled_count)")
+    if ranged is not None:
+        if not ranged:
+            return empty
+        return {
+            "as_of": max((r.get("max_event_time") for r in ranged if r.get("max_event_time")), default=None),
+            "totals": {
+                "endpoints": len(ranged),
+                "total_requests": sum(_row_int(r, "total_requests") for r in ranged),
+                "throttled_count": sum(_row_int(r, "throttled_count") for r in ranged),
+                "server_error_count": sum(_row_int(r, "server_error_count") for r in ranged),
+            },
+            "endpoints": [_throttle_row(r) for r in ranged],
+            "window": window,
+        }
+    empty["window"] = window = _snapshot_window(start_date)
     try:
         agg = execute_one(
             """SELECT COUNT(*) AS endpoints,
@@ -1584,33 +1695,68 @@ def get_throttling(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[st
             "throttled_count": _row_int(agg, "throttled_count"),
             "server_error_count": _row_int(agg, "server_error_count"),
         },
-        "endpoints": [
-            {
-                "endpoint_name": r.get("endpoint_name", ""),
-                "total_requests": _row_int(r, "total_requests"),
-                "throttled_count": _row_int(r, "throttled_count"),
-                "server_error_count": _row_int(r, "server_error_count"),
-                "throttle_rate": (
-                    _row_int(r, "throttled_count") / _row_int(r, "total_requests")
-                    if _row_int(r, "total_requests") > 0 else None
-                ),
-            }
-            for r in rows
-        ],
+        "endpoints": [_throttle_row(r) for r in rows],
+        "window": window,
     }
 
 
-def get_fallback_routing(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Smart-routing fallback per endpoint from `uag_fallback_routing_daily`: how
-    often the Unity Gateway had to fall back to a backup model (>1 routing attempt),
-    how many recovered (final attempt < 400), and which backup destinations were
-    used. Reliability signal for Unity Gateway smart-routing. Degrades to empty when
-    the table is unsynced or no endpoint fell back.
+def _throttle_row(r: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "endpoint_name": r.get("endpoint_name", ""),
+        "total_requests": _row_int(r, "total_requests"),
+        "throttled_count": _row_int(r, "throttled_count"),
+        "server_error_count": _row_int(r, "server_error_count"),
+        "throttle_rate": (
+            _row_int(r, "throttled_count") / _row_int(r, "total_requests")
+            if _row_int(r, "total_requests") > 0 else None
+        ),
+    }
+
+
+def _fallback_row(r: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "endpoint_name": r.get("endpoint_name", ""),
+        "total_requests": _row_int(r, "total_requests"),
+        "fallback_requests": _row_int(r, "fallback_requests"),
+        "fallback_recovered": _row_int(r, "fallback_recovered"),
+        "fallback_destinations": _distinct_csv(r.get("fallback_destinations")),
+        # share of THIS endpoint's fallbacks that recovered (null if none)
+        "recovery_rate": (
+            _row_int(r, "fallback_recovered") / _row_int(r, "fallback_requests")
+            if _row_int(r, "fallback_requests") > 0 else None
+        ),
+    }
+
+
+def get_fallback_routing(allowed_workspace_ids: Optional[List[str]] = None,
+                         start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
+    """Smart-routing fallback per endpoint over the date range (default the last 7 days;
+    30 days of history) from `uag_endpoint_reliability_daily`: how often the Unity
+    Gateway had to fall back to a backup model (>1 routing attempt), how many recovered
+    (final attempt < 400), and which backup destinations were used. Falls back to the
+    7-day `uag_fallback_routing_daily` snapshot before the daily table is synced; empty
+    when no endpoint fell back.
     """
     from backend.database import execute_query, execute_one
-    empty: Dict[str, Any] = {"as_of": None, "totals": {}, "endpoints": []}
+    w, window = _reliability_window(start_date, end_date)
+    empty: Dict[str, Any] = {"as_of": None, "totals": {}, "endpoints": [], "window": window}
     if allowed_workspace_ids is not None:
         return empty
+    ranged = _reliability_in_range(w, "SUM(fallback_requests) > 0", "SUM(fallback_requests)")
+    if ranged is not None:
+        if not ranged:
+            return empty
+        return {
+            "as_of": max((r.get("max_event_time") for r in ranged if r.get("max_event_time")), default=None),
+            "totals": {
+                "endpoints": len(ranged),
+                "fallback_requests": sum(_row_int(r, "fallback_requests") for r in ranged),
+                "fallback_recovered": sum(_row_int(r, "fallback_recovered") for r in ranged),
+            },
+            "endpoints": [_fallback_row(r) for r in ranged],
+            "window": window,
+        }
+    empty["window"] = window = _snapshot_window(start_date)
     try:
         agg = execute_one(
             """SELECT COUNT(*) AS endpoints,
@@ -1639,21 +1785,8 @@ def get_fallback_routing(allowed_workspace_ids: Optional[List[str]] = None) -> D
             "fallback_requests": _row_int(agg, "fallback_requests"),
             "fallback_recovered": _row_int(agg, "fallback_recovered"),
         },
-        "endpoints": [
-            {
-                "endpoint_name": r.get("endpoint_name", ""),
-                "total_requests": _row_int(r, "total_requests"),
-                "fallback_requests": _row_int(r, "fallback_requests"),
-                "fallback_recovered": _row_int(r, "fallback_recovered"),
-                "fallback_destinations": r.get("fallback_destinations") or "",
-                # share of THIS endpoint's fallbacks that recovered (null if none)
-                "recovery_rate": (
-                    _row_int(r, "fallback_recovered") / _row_int(r, "fallback_requests")
-                    if _row_int(r, "fallback_requests") > 0 else None
-                ),
-            }
-            for r in rows
-        ],
+        "endpoints": [_fallback_row(r) for r in rows],
+        "window": window,
     }
 
 

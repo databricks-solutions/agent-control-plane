@@ -1299,6 +1299,126 @@ _queue_snapshot("n_tag_keys", f"""
     "tag_key STRING, requests BIGINT, services BIGINT",
     "Request-tag keys")
 
+# 8b / 10b / 11b / 12b. Daily versions of the window snapshots above (30d, DETAIL_DAYS), so
+#     the app's page-level date range can sum any window: model performance, token
+#     efficiency, request-tag coverage and tag keys, per-service traffic and per-endpoint
+#     reliability (throttling + fallback). The window tables stay for Genie / other readers.
+#     Percentiles are per day; the app averages them weighted by requests over a range.
+_STREAM = "response_content_type LIKE 'text/event-stream%'"
+_TPS_OK = f"{_STREAM} AND output_tokens > 50 AND latency_ms > time_to_first_byte_ms"
+_queue_snapshot("n_perf_daily", f"""
+    SELECT CAST(CAST(event_time AS DATE) AS STRING)                                    AS usage_date,
+           destination_model,
+           COUNT(*)                                                                    AS requests,
+           SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END)                         AS error_count,
+           SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END)                          AS throttled_count,
+           SUM(CASE WHEN {_STREAM} THEN 1 ELSE 0 END)                                  AS streaming_requests,
+           SUM(CASE WHEN {_TPS_OK} THEN 1 ELSE 0 END)                                  AS tps_requests,
+           CAST(PERCENTILE_APPROX(latency_ms, 0.5) AS BIGINT)                          AS p50_latency_ms,
+           CAST(PERCENTILE_APPROX(latency_ms, 0.95) AS BIGINT)                         AS p95_latency_ms,
+           CAST(PERCENTILE_APPROX(CASE WHEN {_STREAM} THEN time_to_first_byte_ms END, 0.5) AS BIGINT)  AS p50_ttfb_ms,
+           CAST(PERCENTILE_APPROX(CASE WHEN {_STREAM} THEN time_to_first_byte_ms END, 0.95) AS BIGINT) AS p95_ttfb_ms,
+           ROUND(PERCENTILE_APPROX(CASE WHEN {_TPS_OK}
+                                        THEN output_tokens * 1000.0 / (latency_ms - time_to_first_byte_ms) END, 0.5), 1)
+                                                                                       AS p50_output_tps,
+           COALESCE(SUM(input_tokens), 0)                                              AS input_tokens,
+           COALESCE(SUM(token_details.cache_read_input_tokens), 0)                     AS cache_read_tokens,
+           COALESCE(SUM(token_details.output_reasoning_tokens), 0)                     AS reasoning_tokens
+    FROM {_U} AND destination_model IS NOT NULL AND destination_model != ''
+    GROUP BY 1, 2
+""", T("uag_model_performance_daily"),
+    "usage_date STRING, destination_model STRING, requests BIGINT, error_count BIGINT, throttled_count BIGINT, "
+    "streaming_requests BIGINT, tps_requests BIGINT, p50_latency_ms BIGINT, p95_latency_ms BIGINT, "
+    "p50_ttfb_ms BIGINT, p95_ttfb_ms BIGINT, p50_output_tps DOUBLE, input_tokens BIGINT, "
+    "cache_read_tokens BIGINT, reasoning_tokens BIGINT",
+    "Model performance daily")
+_queue_snapshot("n_token_eff_daily", f"""
+    SELECT CAST(CAST(event_time AS DATE) AS STRING)                             AS usage_date,
+           COALESCE(destination_model, '')                                      AS model,
+           COALESCE(session_metadata.coding_agent, '')                          AS coding_agent,
+           COUNT(*)                                                             AS requests,
+           COALESCE(SUM(input_tokens), 0)                                       AS input_tokens,
+           COALESCE(SUM(output_tokens), 0)                                      AS output_tokens,
+           COALESCE(SUM(token_details.output_reasoning_tokens), 0)              AS reasoning_tokens,
+           COALESCE(SUM(token_details.cache_read_input_tokens), 0)              AS cache_read_tokens,
+           COALESCE(SUM(token_details.cache_creation_input_tokens), 0)          AS cache_creation_tokens
+    FROM {_U} AND service_type IS DISTINCT FROM 'MCP_SERVICE'
+    GROUP BY 1, 2, 3
+""", T("uag_token_efficiency_daily"),
+    "usage_date STRING, model STRING, coding_agent STRING, requests BIGINT, input_tokens BIGINT, "
+    "output_tokens BIGINT, reasoning_tokens BIGINT, cache_read_tokens BIGINT, cache_creation_tokens BIGINT",
+    "Token efficiency daily")
+_queue_snapshot("n_tag_cov_daily", f"""
+    SELECT CAST(CAST(event_time AS DATE) AS STRING)                             AS usage_date,
+           COALESCE(service_name, '')                                           AS service_name,
+           COALESCE(MAX(service_type), '')                                      AS service_type,
+           COUNT(*)                                                             AS requests,
+           SUM(CASE WHEN request_tags IS NOT NULL AND size(request_tags) > 0
+                    THEN 1 ELSE 0 END)                                          AS tagged_requests
+    FROM {_U}
+    GROUP BY 1, 2
+""", T("uag_request_tag_coverage_daily"),
+    "usage_date STRING, service_name STRING, service_type STRING, requests BIGINT, tagged_requests BIGINT",
+    "Request-tag coverage daily")
+# Per day × key × service, so the app can count distinct services per key over any range.
+_queue_snapshot("n_tag_keys_daily", f"""
+    SELECT CAST(CAST(r.event_time AS DATE) AS STRING)                           AS usage_date,
+           k                                                                    AS tag_key,
+           COALESCE(r.service_name, '')                                         AS service_name,
+           COUNT(*)                                                             AS requests
+    FROM (SELECT event_time, service_name, request_tags FROM {_U} AND request_tags IS NOT NULL) r
+    LATERAL VIEW explode(r.request_tags) t AS k, v
+    WHERE k IS NOT NULL AND k != ''
+    GROUP BY 1, 2, 3
+""", T("uag_request_tag_keys_daily"),
+    "usage_date STRING, tag_key STRING, service_name STRING, requests BIGINT",
+    "Request-tag keys daily")
+# Services › traffic columns over the page range. Distinct users per service come from
+# uag_requester_service_daily (per requester per day, exact).
+_queue_snapshot("n_service_daily", f"""
+    SELECT CAST(CAST(event_time AS DATE) AS STRING)                    AS usage_date,
+           service_name,
+           MAX(service_type)                                          AS service_type,
+           COUNT(*)                                                   AS request_count,
+           SUM(CASE WHEN status_code >= 400 THEN 1 ELSE 0 END)        AS error_count,
+           SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END)         AS throttled_count,
+           COALESCE(SUM(input_tokens), 0)                             AS input_tokens,
+           COALESCE(SUM(output_tokens), 0)                            AS output_tokens,
+           CAST(PERCENTILE_APPROX(latency_ms, 0.5) AS BIGINT)         AS p50_latency_ms,
+           CAST(PERCENTILE_APPROX(latency_ms, 0.95) AS BIGINT)        AS p95_latency_ms,
+           CAST(MAX(event_time) AS STRING)                            AS max_event_time
+    FROM {_U} AND service_name IS NOT NULL AND service_name != ''
+    GROUP BY 1, 2
+""", T("uag_service_usage_daily"),
+    "usage_date STRING, service_name STRING, service_type STRING, request_count BIGINT, error_count BIGINT, "
+    "throttled_count BIGINT, input_tokens BIGINT, output_tokens BIGINT, p50_latency_ms BIGINT, "
+    "p95_latency_ms BIGINT, max_event_time STRING",
+    "Service usage daily")
+# Performance › Throttling and Fallback Routing over the page range: every endpoint-day
+# (the app keeps endpoints that saw 429 / 5xx or a fallback in the range).
+_queue_snapshot("n_reliability_daily", f"""
+    SELECT CAST(CAST(event_time AS DATE) AS STRING)                         AS usage_date,
+           endpoint_name,
+           COUNT(*)                                                         AS total_requests,
+           SUM(CASE WHEN status_code = 429 THEN 1 ELSE 0 END)               AS throttled_count,
+           SUM(CASE WHEN status_code >= 500 AND status_code < 600 THEN 1 ELSE 0 END) AS server_error_count,
+           SUM(CASE WHEN size(routing_information.attempts) > 1 THEN 1 ELSE 0 END)   AS fallback_requests,
+           SUM(CASE WHEN size(routing_information.attempts) > 1
+                     AND element_at(routing_information.attempts, -1).status_code < 400
+                    THEN 1 ELSE 0 END)                                      AS fallback_recovered,
+           concat_ws(', ', array_sort(array_distinct(flatten(collect_list(
+               CASE WHEN size(routing_information.attempts) > 1
+                    THEN array(element_at(routing_information.attempts, -1).destination)
+                    END)))))                                                AS fallback_destinations,
+           CAST(MAX(event_time) AS STRING)                                  AS max_event_time
+    FROM {_U} AND endpoint_name IS NOT NULL
+    GROUP BY 1, 2
+""", T("uag_endpoint_reliability_daily"),
+    "usage_date STRING, endpoint_name STRING, total_requests BIGINT, throttled_count BIGINT, "
+    "server_error_count BIGINT, fallback_requests BIGINT, fallback_recovered BIGINT, "
+    "fallback_destinations STRING, max_event_time STRING",
+    "Endpoint reliability daily")
+
 # 12b–12d. Daily, workspace- and service-keyed versions of what the old 7-day "Unity
 # Gateway Usage" section showed and the filterable Usage Explorer lacked: status codes,
 # MCP methods and routing outcomes; per-tool MCP activity; guardrail coverage. Same
@@ -1536,6 +1656,21 @@ _queue_snapshot("n_sr_totals", f"""
     "window_days INT, workspace_id STRING, coding_agent STRING, sessions BIGINT, routed_sessions BIGINT, "
     "users BIGINT, routed_users BIGINT",
     "Smart routing totals")
+# 15b. One row per user per day × workspace × agent (~17k rows over 90 days on a large
+#      account), so distinct users and routed users are exact over any page range. Sessions
+#      per session would be ~10x larger, so the app sums daily sessions instead (a session
+#      that spans midnight counts once per day) unless the range is one of SR_WINDOWS.
+_queue_snapshot("n_sr_users", f"""
+    SELECT CAST(CAST(event_time AS DATE) AS STRING)                    AS usage_date,
+           COALESCE(CAST(workspace_id AS STRING), '')                  AS workspace_id,
+           session_metadata.coding_agent                               AS coding_agent,
+           requester,
+           MAX(COALESCE(session_metadata.smart_router_name, '') != '')  AS routed
+    FROM {_SR_U} AND requester IS NOT NULL AND requester != ''
+    GROUP BY 1, 2, 3, 4
+""", T("uag_smart_routing_user_daily"),
+    "usage_date STRING, workspace_id STRING, coding_agent STRING, requester STRING, routed BOOLEAN",
+    "Smart routing users daily")
 
 # 16–17. Spend per user (30d, Governance › By Gateway Service). Actual request cost from
 # COST_START, the per-model blended $/token estimate before; billed $ per user comes from
@@ -2026,7 +2161,11 @@ parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_acti
                  "cost_coverage_daily": n_cost_cov, "spend_source": n_spend_source,
                  "budget_denied_daily": n_budget_denied, "identity_delegation_daily": n_delegation,
                  "ai_function_daily": n_ai_fn_daily, "ai_function_callers_daily": n_ai_fn_callers,
-                 "ai_function_billing_daily": n_ai_fn_billing, "requester_source_daily": n_requester_source}
+                 "ai_function_billing_daily": n_ai_fn_billing, "requester_source_daily": n_requester_source,
+                 "model_performance_daily": n_perf_daily, "token_efficiency_daily": n_token_eff_daily,
+                 "request_tag_coverage_daily": n_tag_cov_daily, "request_tag_keys_daily": n_tag_keys_daily,
+                 "service_usage_daily": n_service_daily, "endpoint_reliability_daily": n_reliability_daily,
+                 "smart_routing_user_daily": n_sr_users}
 
 # COMMAND ----------
 

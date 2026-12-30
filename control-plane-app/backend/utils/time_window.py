@@ -55,6 +55,14 @@ def resolve_window(start_date: Optional[str] = None, end_date: Optional[str] = N
     return TimeWindow(start, end, g)
 
 
+def window_meta(w: TimeWindow, start_date: Optional[str], max_days: int) -> dict:
+    """The ``window`` object range-aware endpoints return: the range actually used, the
+    history the endpoint keeps, and whether the requested start fell before it."""
+    requested = _parse(start_date)
+    return {"start": w.start.isoformat(), "end": w.end.isoformat(), "days": w.days,
+            "max_days": max_days, "clamped": bool(requested and requested < w.start)}
+
+
 def bucket_sql(col: str, grain: str) -> str:
     """Postgres expression bucketing a DATE column by grain (weeks start on Monday)."""
     if grain not in GRAINS or grain == "day":

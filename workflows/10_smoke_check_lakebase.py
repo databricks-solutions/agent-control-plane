@@ -158,6 +158,14 @@ EXPECTED = [
     "uag_ai_function_callers_daily", # who ran which AI Function from where
     "uag_ai_function_billing_daily", # billed AI Functions spend
     "uag_requester_source_daily",    # requesters by calling source
+    "uag_model_performance_daily",   # per-model latency / TTFB / tokens-per-sec per day (30d)
+    "uag_token_efficiency_daily",    # token mix per model × coding agent per day (30d)
+    "uag_request_tag_coverage_daily",  # tagged vs all requests per service per day (30d)
+    "uag_request_tag_keys_daily",    # request-tag keys per service per day; empty until callers send tags
+    "uag_service_usage_daily",       # traffic per Unity Gateway service per day (30d)
+    "uag_endpoint_reliability_daily",  # 429 / 5xx / fallbacks per endpoint per day (30d)
+    "uag_smart_routing_user_daily",  # coding-agent users per day, routed or not (90d)
+    "legacy_endpoint_traffic_daily", # legacy traffic per endpoint × caller per day (90d)
     "observability_trace_daily_uc",  # exact UC trace counts per table / workspace / day
     "billing_external_model_spend_daily",  # external LLM $ per day and workspace
     "observability_experiment_runs",  # newest 1,000 runs per experiment (drill-down)

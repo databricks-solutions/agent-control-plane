@@ -44,9 +44,12 @@ LEGACY_ROWS = {
 }
 
 
+_NO_DAILY = ("legacy_endpoint_traffic_daily",)  # daily table not synced: the 30-day snapshot path
+
+
 def test_legacy_traffic_totals_split_and_top_requesters():
     from backend.services import gateway_insights_service as g
-    rec = _Fake(LEGACY_ROWS)
+    rec = _Fake(LEGACY_ROWS, fail_on=_NO_DAILY)
     with patch(f"{SVC}.execute_query", rec):
         out = g.get_legacy_traffic(allowed_workspace_ids=None)
     assert out["available"] is True and out["scoped"] is False
@@ -155,7 +158,7 @@ def test_token_efficiency_coding_agent_filter_is_parameterised():
         out = g.get_token_efficiency("claude-code'; drop", allowed_workspace_ids=None)
     main = [c for c in rec.calls if "FROM uag_token_efficiency WHERE" in c[0] or "GROUP BY model" in c[0]]
     assert main and "coding_agent = %(ca)s" in main[0][0]
-    assert main[0][1] == {"ca": "claude-code'; drop"}
+    assert main[0][1]["ca"] == "claude-code'; drop"
     assert out["coding_agent"] == "claude-code'; drop"
 
 
@@ -218,7 +221,8 @@ def test_tag_coverage_scoped_is_restricted_without_query():
     rec = _Fake(TAG_ROWS)
     with patch(f"{SVC}.execute_query", rec):
         out = g.get_request_tag_coverage(allowed_workspace_ids=["ws1"])
-    assert out == {"restricted": True, "available": False, "totals": {}, "services": [], "tag_keys": []}
+    assert {k: v for k, v in out.items() if k != "window"} == {
+        "restricted": True, "available": False, "totals": {}, "services": [], "tag_keys": []}
     assert rec.calls == []
 
 
@@ -262,7 +266,7 @@ def test_token_efficiency_route_passes_coding_agent_filter(app_client):
     assert r.status_code == 200
     body = r.json()
     assert body["coding_agent"] == "codex" and body["restricted"] is False
-    assert any(p == {"ca": "codex"} for _, p in rec.calls)
+    assert any(p.get("ca") == "codex" for _, p in rec.calls)
 
 
 def test_v3_routes_account_wide_for_admin(app_client):
@@ -274,19 +278,19 @@ def test_v3_routes_account_wide_for_admin(app_client):
 
 
 def test_legacy_traffic_prefers_exact_totals_over_capped_sums():
-    """The per-caller table is a capped ranking; KPIs come from legacy_endpoint_traffic_totals."""
+    """The 30-day snapshot is a capped ranking; KPIs come from legacy_endpoint_traffic_totals."""
     from backend.services import gateway_insights_service as g
     answers = {**LEGACY_ROWS, "FROM legacy_endpoint_traffic_totals": [
         {"endpoints": 3267, "pay_per_token_endpoints": 3000, "requesters": 9000, "requests": 99_000_000,
          "input_tokens": 1, "output_tokens": 2}]}
-    rec = _Fake(answers)
+    rec = _Fake(answers, fail_on=_NO_DAILY)
     with patch(f"{SVC}.execute_query", rec):
         out = g.get_legacy_traffic(allowed_workspace_ids=None)
     assert out["totals"] == {"endpoints": 3267, "requesters": 9000, "requests": 99_000_000, "input_tokens": 1,
                              "output_tokens": 2, "pay_per_token_endpoints": 3000, "custom_endpoints": 267}
     assert any("workspace_id = '*'" in c[0] for c in rec.calls if "legacy_endpoint_traffic_totals" in c[0])
 
-    rec = _Fake(answers)
+    rec = _Fake(answers, fail_on=_NO_DAILY)
     with patch(f"{SVC}.execute_query", rec):
         g.get_legacy_traffic(allowed_workspace_ids=["ws1"])
     q = [c for c in rec.calls if "legacy_endpoint_traffic_totals" in c[0]][0]

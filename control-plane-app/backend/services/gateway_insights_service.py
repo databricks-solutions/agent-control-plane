@@ -489,15 +489,48 @@ def get_tag_spend(
 
 # ── Performance per model ────────────────────────────────────────────────────
 
-def get_model_performance(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Per destination model (7d): latency, streaming TTFB, output tokens/sec,
-    cache-read share, error / 429 rates."""
+GATEWAY_DETAIL_DAYS = 30  # history workflow 11 keeps in the uag_*_daily tables below
+PERCENTILE_METHOD = "request-weighted daily"
+
+
+def _wavg(col: str, weight: str) -> str:
+    """SQL: the daily `col` averaged over days, weighted by `weight` (days without a value
+    don't count). How a range's p50 / p95 is formed from per-day percentiles."""
+    return (f"ROUND((SUM({col}::numeric * {weight}) / NULLIF(SUM(CASE WHEN {col} IS NOT NULL "
+            f"THEN {weight} END), 0))::numeric, 1)")
+
+
+def get_model_performance(allowed_workspace_ids: Optional[List[str]] = None,
+                          start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
+    """Per destination model over the date range (default the last 7 days; 30 days of
+    history) from ``uag_model_performance_daily``: latency, streaming TTFB, output
+    tokens/sec, cache-read share, error / 429 rates. Percentiles are per day, averaged
+    over the range weighted by requests (``percentile_method``); latency by all requests,
+    TTFB by streaming requests, tokens/sec by the streaming requests it is measured on.
+    Before the daily table is synced, the 7-day ``uag_model_performance`` snapshot."""
+    from backend.utils.time_window import resolve_window, window_meta
+    w = resolve_window(start_date, end_date, days=7, max_days=GATEWAY_DETAIL_DAYS)
+    window = window_meta(w, start_date, GATEWAY_DETAIL_DAYS)
     if allowed_workspace_ids is not None:
-        return {"restricted": True, "models": []}
-    rows = _q("""SELECT destination_model, requests, error_count, throttled_count, streaming_requests,
-                        p50_latency_ms, p95_latency_ms, p50_ttfb_ms, p95_ttfb_ms, p50_output_tps,
-                        input_tokens, cache_read_tokens, reasoning_tokens
-                 FROM uag_model_performance ORDER BY requests DESC LIMIT 200""", {}, "model performance")
+        return {"restricted": True, "models": [], "window": window, "percentile_method": PERCENTILE_METHOD}
+    rows = _try(f"""SELECT destination_model, SUM(requests) AS requests, SUM(error_count) AS error_count,
+                           SUM(throttled_count) AS throttled_count, SUM(streaming_requests) AS streaming_requests,
+                           {_wavg('p50_latency_ms', 'requests')} AS p50_latency_ms,
+                           {_wavg('p95_latency_ms', 'requests')} AS p95_latency_ms,
+                           {_wavg('p50_ttfb_ms', 'streaming_requests')} AS p50_ttfb_ms,
+                           {_wavg('p95_ttfb_ms', 'streaming_requests')} AS p95_ttfb_ms,
+                           {_wavg('p50_output_tps', 'tps_requests')} AS p50_output_tps,
+                           SUM(input_tokens) AS input_tokens, SUM(cache_read_tokens) AS cache_read_tokens,
+                           SUM(reasoning_tokens) AS reasoning_tokens
+                    FROM uag_model_performance_daily WHERE usage_date BETWEEN %(lo)s AND %(hi)s
+                    GROUP BY destination_model ORDER BY requests DESC LIMIT 200""",
+                {"lo": w.start, "hi": w.end}, "model performance daily")
+    if rows is None:
+        window = _snapshot_window(start_date)
+        rows = _q("""SELECT destination_model, requests, error_count, throttled_count, streaming_requests,
+                            p50_latency_ms, p95_latency_ms, p50_ttfb_ms, p95_ttfb_ms, p50_output_tps,
+                            input_tokens, cache_read_tokens, reasoning_tokens
+                     FROM uag_model_performance ORDER BY requests DESC LIMIT 200""", {}, "model performance")
     models = []
     for r in rows:
         req = _int(r.get("requests"))
@@ -509,8 +542,24 @@ def get_model_performance(allowed_workspace_ids: Optional[List[str]] = None) -> 
             # cache_read_input_tokens are reported alongside input_tokens → share of total prompt
             "cache_read_share": round(cr * 100.0 / (inp + cr), 1) if (inp + cr) else None,
             "p50_output_tps": float(r["p50_output_tps"]) if r.get("p50_output_tps") is not None else None,
+            **{k: int(round(float(r[k]))) if r.get(k) is not None else None
+               for k in ("p50_latency_ms", "p95_latency_ms", "p50_ttfb_ms", "p95_ttfb_ms")},
         })
-    return {"restricted": False, "models": models}
+    return {"restricted": False, "models": models, "window": window, "percentile_method": PERCENTILE_METHOD}
+
+
+def _snapshot_window(start_date: Optional[str], days: int = 7) -> Dict[str, Any]:
+    """`window` for a fixed snapshot read before its daily table is synced: whatever
+    range was asked for, the figures cover the last `days` days (``fallback``)."""
+    from backend.utils.time_window import resolve_window, window_meta
+    return {**window_meta(resolve_window(None, None, days=days, max_days=days), start_date, days), "fallback": True}
+
+
+def _range(start_date: Optional[str], end_date: Optional[str], default_days: int, max_days: int):
+    """(TimeWindow, window dict) for a range-aware endpoint."""
+    from backend.utils.time_window import resolve_window, window_meta
+    w = resolve_window(start_date, end_date, days=default_days, max_days=max_days)
+    return w, window_meta(w, start_date, max_days)
 
 
 # ── Skills ───────────────────────────────────────────────────────────────────
@@ -544,8 +593,38 @@ def _try(sql: str, params: Optional[dict] = None, label: str = "") -> Optional[L
         return None
 
 
-def get_legacy_traffic(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Serving endpoints still receiving traffic that bypasses Unity Gateway (30d).
+LEGACY_HISTORY_DAYS = 90  # legacy_endpoint_traffic_daily (workflow 06, LEGACY_DAILY_DAYS)
+
+
+def _legacy_source(allowed_workspace_ids: Optional[List[str]], start_date: Optional[str],
+                   end_date: Optional[str], daily: bool = True) -> Dict[str, Any]:
+    """Where per-caller legacy traffic comes from for a date range: a per endpoint ×
+    caller aggregate of ``legacy_endpoint_traffic_daily`` over the window (exact, any
+    range in 90 days), or (``daily=False``, before that table is synced) the 30-day
+    ``legacy_endpoint_traffic`` snapshot. ``src`` has the snapshot's columns either way;
+    ``where`` scopes it (empty for the daily source, which is scoped inside)."""
+    w, window = _range(start_date, end_date, LEGACY_TRAFFIC_DAYS, LEGACY_HISTORY_DAYS)
+    scoped = allowed_workspace_ids is not None
+    params: Dict[str, Any] = {"lo": w.start, "hi": w.end}
+    if scoped:
+        params["ws"] = list(allowed_workspace_ids)
+    ws_and = "AND workspace_id = ANY(%(ws)s)" if scoped else ""
+    if daily:
+        src = f"""(SELECT workspace_id, endpoint_name, requester, SUM(request_count) AS request_count,
+                          SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+                          MAX(last_seen) AS last_seen, BOOL_OR(is_pay_per_token) AS is_pay_per_token
+                   FROM legacy_endpoint_traffic_daily
+                   WHERE usage_date BETWEEN %(lo)s AND %(hi)s {ws_and}
+                   GROUP BY workspace_id, endpoint_name, requester) lt"""
+        return {"src": src, "where": "", "params": params, "window": window, "daily": True, "w": w}
+    return {"src": "legacy_endpoint_traffic", "where": "WHERE workspace_id = ANY(%(ws)s)" if scoped else "",
+            "params": params, "window": _snapshot_window(start_date, LEGACY_TRAFFIC_DAYS), "daily": False, "w": w}
+
+
+def get_legacy_traffic(allowed_workspace_ids: Optional[List[str]] = None,
+                       start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
+    """Serving endpoints still receiving traffic that bypasses Unity Gateway, over the
+    date range (default the last 30 days; 90 days of history, ``window``).
 
     Feeds the migration-readiness panel: "Enforce Unity Gateway" disables legacy
     pay-per-token endpoints, so the callers listed here need to move first.
@@ -555,6 +634,7 @@ def get_legacy_traffic(allowed_workspace_ids: Optional[List[str]] = None) -> Dic
     scoped = allowed_workspace_ids is not None
     empty: Dict[str, Any] = {
         "available": False, "scoped": scoped, "window_days": LEGACY_TRAFFIC_DAYS,
+        "window": _range(start_date, end_date, LEGACY_TRAFFIC_DAYS, LEGACY_HISTORY_DAYS)[1],
         "totals": {"endpoints": 0, "requesters": 0, "requests": 0, "input_tokens": 0,
                    "output_tokens": 0, "pay_per_token_endpoints": 0, "custom_endpoints": 0},
         "endpoints": [], "note": None, "docs_url": LEGACY_DOCS_URL,
@@ -562,32 +642,35 @@ def get_legacy_traffic(allowed_workspace_ids: Optional[List[str]] = None) -> Dic
     if scoped and not allowed_workspace_ids:
         return {**empty, "available": True, "note": "No workspaces are in your access scope."}
 
-    where, params = "", {}
-    if scoped:
-        where = "WHERE workspace_id = ANY(%(ws)s)"
-        params["ws"] = list(allowed_workspace_ids)
-
-    per_endpoint = _try(f"""SELECT workspace_id, endpoint_name,
-                                   COUNT(DISTINCT requester) AS requesters,
-                                   SUM(request_count) AS request_count,
-                                   SUM(input_tokens) AS input_tokens,
-                                   SUM(output_tokens) AS output_tokens,
-                                   MAX(last_seen) AS last_seen,
-                                   BOOL_OR(is_pay_per_token) AS is_pay_per_token
-                            FROM legacy_endpoint_traffic {where}
-                            GROUP BY workspace_id, endpoint_name
-                            ORDER BY request_count DESC""", params, "legacy traffic endpoints")
+    per_endpoint = None
+    for daily in (True, False):   # the daily table, else (not synced yet) the 30-day snapshot
+        ls = _legacy_source(allowed_workspace_ids, start_date, end_date, daily=daily)
+        src, where, params = ls["src"], ls["where"], ls["params"]
+        per_endpoint = _try(f"""SELECT workspace_id, endpoint_name,
+                                       COUNT(DISTINCT requester) AS requesters,
+                                       SUM(request_count) AS request_count,
+                                       SUM(input_tokens) AS input_tokens,
+                                       SUM(output_tokens) AS output_tokens,
+                                       MAX(last_seen) AS last_seen,
+                                       BOOL_OR(is_pay_per_token) AS is_pay_per_token
+                                FROM {src} {where}
+                                GROUP BY workspace_id, endpoint_name
+                                ORDER BY request_count DESC""", params, "legacy traffic endpoints")
+        if per_endpoint is not None:
+            break
+    empty["window"] = ls["window"]
+    empty["window_days"] = ls["window"]["days"]
     if per_endpoint is None:
         return {**empty, "note": "Legacy traffic table isn't synced yet. It fills in after the next "
                                  "discovery run, and then this panel shows which callers still bypass Unity Gateway."}
 
-    requester_rows = _try(f"SELECT COUNT(DISTINCT requester) AS requesters FROM legacy_endpoint_traffic {where}",
+    requester_rows = _try(f"SELECT COUNT(DISTINCT requester) AS requesters FROM {src} {where}",
                           params, "legacy traffic requesters") or []
     top_rows = _try(f"""SELECT workspace_id, endpoint_name, requester, request_count, last_seen FROM (
                             SELECT workspace_id, endpoint_name, requester, request_count, last_seen,
                                    ROW_NUMBER() OVER (PARTITION BY workspace_id, endpoint_name
                                                       ORDER BY request_count DESC) AS rn
-                            FROM legacy_endpoint_traffic {where}) t
+                            FROM {src} {where}) t
                         WHERE rn <= {_LEGACY_TOP_REQUESTERS}""", params, "legacy top requesters") or []
 
     tops: Dict[tuple, List[Dict[str, Any]]] = {}
@@ -623,10 +706,11 @@ def get_legacy_traffic(allowed_workspace_ids: Optional[List[str]] = None) -> Dic
         "pay_per_token_endpoints": pay,
         "custom_endpoints": len(endpoints) - pay,
     }
-    # The per-caller table is a capped ranking, so its sums undercount; prefer the exact
-    # totals workflow 06 writes (account row '*', or the caller's workspaces summed —
-    # requesters is then a per-workspace sum and can count one caller more than once).
-    exact = _try(
+    # The daily source is complete, so the sums above are exact. The 30-day snapshot is a
+    # capped ranking whose sums undercount; there, prefer the exact totals workflow 06
+    # writes (account row '*', or the caller's workspaces summed — requesters is then a
+    # per-workspace sum and can count one caller more than once).
+    exact = None if ls["daily"] else _try(
         "SELECT SUM(endpoints) AS endpoints, SUM(pay_per_token_endpoints) AS pay_per_token_endpoints, "
         "SUM(requesters) AS requesters, SUM(requests) AS requests, SUM(input_tokens) AS input_tokens, "
         "SUM(output_tokens) AS output_tokens FROM legacy_endpoint_traffic_totals "
@@ -640,7 +724,9 @@ def get_legacy_traffic(allowed_workspace_ids: Optional[List[str]] = None) -> Dic
     return {
         "available": True,
         "scoped": scoped,
-        "window_days": LEGACY_TRAFFIC_DAYS,
+        "window_days": ls["window"]["days"],
+        "window": ls["window"],
+        "legacy_source": "daily" if ls["daily"] else "snapshot",
         "totals": totals,
         "endpoints": endpoints[:_LEGACY_ENDPOINT_ROWS],
         "note": None,
@@ -651,34 +737,50 @@ def get_legacy_traffic(allowed_workspace_ids: Optional[List[str]] = None) -> Dic
 # ── Token efficiency (Performance tab) ───────────────────────────────────────
 
 def get_token_efficiency(coding_agent: Optional[str] = None,
-                         allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Per-model token mix over 30 days from ``uag_token_efficiency`` (non-MCP traffic):
-    reasoning share of output, cache-read share of input, cache-write tokens and tokens
-    per request. ``coding_agent`` narrows to one harness. Account-wide (no workspace
-    column), so suppressed for scoped callers."""
+                         allowed_workspace_ids: Optional[List[str]] = None,
+                         start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
+    """Per-model token mix over the date range (default the last 30 days; 30 days of
+    history) from ``uag_token_efficiency_daily`` (non-MCP traffic): reasoning share of
+    output, cache-read share of input, cache-write tokens and tokens per request.
+    ``coding_agent`` narrows to one harness. Account-wide (no workspace column), so
+    suppressed for scoped callers. Before the daily table is synced, the 30-day
+    ``uag_token_efficiency`` snapshot."""
+    w, window = _range(start_date, end_date, 30, GATEWAY_DETAIL_DAYS)
     if allowed_workspace_ids is not None:
         return {"restricted": True, "available": False, "coding_agent": coding_agent or None,
-                "coding_agents": [], "totals": {}, "models": []}
+                "coding_agents": [], "totals": {}, "models": [], "window": window}
 
-    where, params = "", {}
-    if coding_agent:
-        where = "WHERE coding_agent = %(ca)s"
-        params["ca"] = coding_agent
-    # Workflow 11 names the column `model` (its destination_model, '' when unknown).
-    rows = _try(f"""SELECT model AS destination_model, SUM(requests) AS requests,
-                           SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
-                           SUM(reasoning_tokens) AS reasoning_tokens,
-                           SUM(cache_read_tokens) AS cache_read_tokens,
-                           SUM(cache_creation_tokens) AS cache_creation_tokens
-                    FROM uag_token_efficiency {where}
-                    GROUP BY model ORDER BY requests DESC LIMIT 200""",
-                params, "token efficiency")
-    agents = _try("""SELECT DISTINCT coding_agent FROM uag_token_efficiency
-                     WHERE coding_agent IS NOT NULL AND coding_agent <> '' ORDER BY coding_agent""",
-                  {}, "token efficiency agents") or []
+    def _read(table: str, ranged: bool):
+        conds, params = [], {}
+        if ranged:
+            conds.append("usage_date BETWEEN %(lo)s AND %(hi)s")
+            params.update(lo=w.start, hi=w.end)
+        a_where = ("WHERE " + " AND ".join(conds)) if conds else ""
+        if coding_agent:
+            conds.append("coding_agent = %(ca)s")
+            params["ca"] = coding_agent
+        where = ("WHERE " + " AND ".join(conds)) if conds else ""
+        # Workflow 11 names the column `model` (its destination_model, '' when unknown).
+        rows = _try(f"""SELECT model AS destination_model, SUM(requests) AS requests,
+                               SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+                               SUM(reasoning_tokens) AS reasoning_tokens,
+                               SUM(cache_read_tokens) AS cache_read_tokens,
+                               SUM(cache_creation_tokens) AS cache_creation_tokens
+                        FROM {table} {where}
+                        GROUP BY model ORDER BY requests DESC LIMIT 200""",
+                    params, "token efficiency")
+        agents = _try(f"""SELECT DISTINCT coding_agent FROM {table} {a_where}
+                          {'AND' if a_where else 'WHERE'} coding_agent IS NOT NULL AND coding_agent <> ''
+                          ORDER BY coding_agent""", params, "token efficiency agents") or []
+        return rows, agents
+
+    rows, agents = _read("uag_token_efficiency_daily", True)
+    if rows is None:
+        window = _snapshot_window(start_date, 30)
+        rows, agents = _read("uag_token_efficiency", False)
     if rows is None:
         return {"restricted": False, "available": False, "coding_agent": coding_agent or None,
-                "coding_agents": [], "totals": {}, "models": []}
+                "coding_agents": [], "totals": {}, "models": [], "window": window}
 
     def _derive(r: Dict[str, Any], name_key: str, name: Any) -> Dict[str, Any]:
         req = _int(r.get("requests"))
@@ -716,24 +818,40 @@ def get_token_efficiency(coding_agent: Optional[str] = None,
         "coding_agents": [str(r["coding_agent"]) for r in agents if r.get("coding_agent")],
         "totals": totals,
         "models": models,
+        "window": window,
     }
 
 
 # ── Request-tag coverage (Usage tab) ─────────────────────────────────────────
 
-def get_request_tag_coverage(allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
-    """Share of 30-day requests that carry request tags, per service (lowest first), and
-    the most common tag keys. Service policies can require request tags (Beta), so low
-    coverage flags services that would reject untagged calls. Account-wide: suppressed
-    for scoped callers."""
+def get_request_tag_coverage(allowed_workspace_ids: Optional[List[str]] = None,
+                             start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
+    """Share of requests over the date range (default the last 30 days; 30 days of
+    history) that carry request tags, per service (lowest first), and the most common
+    tag keys with the exact number of services sending each. Service policies can
+    require request tags (Beta), so low coverage flags services that would reject
+    untagged calls. Account-wide: suppressed for scoped callers. Before the daily
+    tables are synced, the 30-day snapshots."""
+    w, window = _range(start_date, end_date, 30, GATEWAY_DETAIL_DAYS)
     if allowed_workspace_ids is not None:
         return {"restricted": True, "available": False,
-                "totals": {}, "services": [], "tag_keys": []}
+                "totals": {}, "services": [], "tag_keys": [], "window": window}
 
-    cov = _try("""SELECT service_name, service_type, requests, tagged_requests
-                  FROM uag_request_tag_coverage""", {}, "request tag coverage")
-    keys = _try("""SELECT tag_key, requests, services FROM uag_request_tag_keys
-                   ORDER BY requests DESC LIMIT 50""", {}, "request tag keys") or []
+    rp = {"lo": w.start, "hi": w.end}
+    cov = _try("""SELECT service_name, MAX(service_type) AS service_type, SUM(requests) AS requests,
+                         SUM(tagged_requests) AS tagged_requests
+                  FROM uag_request_tag_coverage_daily WHERE usage_date BETWEEN %(lo)s AND %(hi)s
+                  GROUP BY service_name""", rp, "request tag coverage daily")
+    keys = _try("""SELECT tag_key, SUM(requests) AS requests, COUNT(DISTINCT service_name) AS services
+                   FROM uag_request_tag_keys_daily WHERE usage_date BETWEEN %(lo)s AND %(hi)s
+                   GROUP BY tag_key ORDER BY requests DESC LIMIT 50""", rp, "request tag keys daily")
+    if cov is None:
+        window = _snapshot_window(start_date, 30)
+        cov = _try("""SELECT service_name, service_type, requests, tagged_requests
+                      FROM uag_request_tag_coverage""", {}, "request tag coverage")
+        keys = _try("""SELECT tag_key, requests, services FROM uag_request_tag_keys
+                       ORDER BY requests DESC LIMIT 50""", {}, "request tag keys")
+    keys = keys or []
 
     services: List[Dict[str, Any]] = []
     for r in cov or []:
@@ -765,6 +883,7 @@ def get_request_tag_coverage(allowed_workspace_ids: Optional[List[str]] = None) 
         "services": services,
         "tag_keys": [{"tag_key": r.get("tag_key"), "requests": _int(r.get("requests")),
                       "services": _int(r.get("services"))} for r in keys if r.get("tag_key")],
+        "window": window,
     }
 
 
@@ -786,11 +905,16 @@ def _pct(part: float, whole: float, digits: int = 1) -> Optional[float]:
     return round(part * 100.0 / whole, digits) if whole else None
 
 
+SR_DAYS = 90  # history workflow 11 keeps for smart routing
+
+
 def get_smart_routing(
     days: int = 30,
     workspace_ids: Optional[List[str]] = None,
     coding_agent: Optional[str] = None,
     allowed_workspace_ids: Optional[List[str]] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Smart routing for coding agents: estimated savings against each agent's baseline
     model, routed share of requests / sessions / users, weekly savings, daily sessions
@@ -802,12 +926,32 @@ def get_smart_routing(
     the baseline is the same tokens at the baseline model's per-model $/token. Routed
     tokens without a price are reported as unpriced instead of counting as savings.
     Opt-out isn't logged by the platform.
+
+    With ``start_date`` / ``end_date`` every figure covers that range (90 days of
+    history, ``window``). Users and routed users are then exact distinct counts from
+    ``uag_smart_routing_user_daily``; sessions are exact when the range is the last 7 /
+    30 / 90 days, otherwise daily distinct sessions summed (a session spanning midnight
+    counts once per day) — ``kpis.sessions_method`` says which. Without dates, ``days``
+    snaps up to 7 / 30 / 90 as before.
     """
-    window = next((w for w in SR_WINDOWS if w >= int(days or 30)), SR_WINDOWS[-1])
+    from backend.utils.time_window import resolve_window, window_meta
+    today = date.today()
+    ranged = bool(start_date or end_date)
+    if ranged:
+        w_obj = resolve_window(start_date, end_date, days=days or 30, max_days=SR_DAYS)
+        lo, hi = w_obj.start, w_obj.end
+        window = w_obj.days
+        window_info = window_meta(w_obj, start_date, SR_DAYS)
+    else:
+        window = next((w for w in SR_WINDOWS if w >= int(days or 30)), SR_WINDOWS[-1])
+        lo, hi = today - timedelta(days=window), today
+        window_info = {"start": lo.isoformat(), "end": hi.isoformat(), "days": (hi - lo).days + 1,
+                       "max_days": SR_DAYS, "clamped": False}
     scope = _scope(workspace_ids or [], allowed_workspace_ids)
     agent = (coding_agent or "").strip() or None
     empty: Dict[str, Any] = {
-        "window_days": window, "coding_agent": agent, "scoped": allowed_workspace_ids is not None,
+        "window_days": window, "window": window_info, "coding_agent": agent,
+        "scoped": allowed_workspace_ids is not None,
         "available": False, "kpis": {}, "agents": [], "weekly": [], "cost_daily": [], "daily": [],
         "model_mix": {"routed": [], "not_routed": []}, "top_routed_models": [], "routers": [],
         "options": {"workspaces": [], "agents": []}, "opt_out_reported": False,
@@ -815,9 +959,8 @@ def get_smart_routing(
     if scope is not None and not scope:
         return empty
 
-    lo = date.today() - timedelta(days=window)
-    base_where = ["usage_date >= %(lo)s"]
-    params: Dict[str, Any] = {"lo": lo}
+    base_where = ["usage_date BETWEEN %(lo)s AND %(hi)s"]
+    params: Dict[str, Any] = {"lo": lo, "hi": hi}
     if scope is not None:
         base_where.append("workspace_id = ANY(%(ws)s)")
         params["ws"] = scope
@@ -856,18 +999,43 @@ def get_smart_routing(
     # Exact distinct sessions / users: '*' rolls up across workspaces and / or agents.
     # With several scoped workspaces we sum per-workspace rows (a user active in two
     # workspaces counts twice) and say so — same for the daily activity below.
-    t_params: Dict[str, Any] = {"d": window, "agent": agent or "*"}
+    t_params: Dict[str, Any] = {"d": window, "agent": agent or "*", "lo": lo, "hi": hi}
     if scope is None:
         t_where = "workspace_id = '*'"
     else:
         t_where = "workspace_id = ANY(%(ws)s)"
         t_params["ws"] = scope
-    tot = _q(f"""SELECT SUM(sessions) AS sessions, SUM(routed_sessions) AS routed_sessions,
-                        SUM(users) AS users, SUM(routed_users) AS routed_users
-                 FROM uag_smart_routing_totals
-                 WHERE window_days = %(d)s AND coding_agent = %(agent)s AND {t_where}""",
-             t_params, "smart routing totals")
-    t = tot[0] if tot else {}
+    # Exact window totals exist for the last 7 / 30 / 90 days only.
+    exact_window = (not ranged) or (hi == today and window in SR_WINDOWS)
+    if exact_window:
+        tot = _q(f"""SELECT SUM(sessions) AS sessions, SUM(routed_sessions) AS routed_sessions,
+                            SUM(users) AS users, SUM(routed_users) AS routed_users
+                     FROM uag_smart_routing_totals
+                     WHERE window_days = %(d)s AND coding_agent = %(agent)s AND {t_where}""",
+                 t_params, "smart routing totals")
+    else:
+        tot = _q(f"""SELECT SUM(sessions) AS sessions, SUM(routed_sessions) AS routed_sessions,
+                            SUM(users) AS users, SUM(routed_users) AS routed_users
+                     FROM uag_smart_routing_activity
+                     WHERE usage_date BETWEEN %(lo)s AND %(hi)s AND coding_agent = %(agent)s AND {t_where}""",
+                 t_params, "smart routing daily totals")
+    t = dict(tot[0]) if tot else {}
+    sessions_method = "exact" if exact_window else "daily_sum"
+    users_exact = exact_window and scope is None
+    if ranged:
+        # Exact distinct users over any range (and across several scoped workspaces).
+        u_where = ["usage_date BETWEEN %(lo)s AND %(hi)s"]
+        if scope is not None:
+            u_where.append("workspace_id = ANY(%(ws)s)")
+        if agent:
+            u_where.append("coding_agent = %(agent)s")
+        urow = _try(f"""SELECT COUNT(DISTINCT requester) AS users,
+                               COUNT(DISTINCT CASE WHEN routed THEN requester END) AS routed_users
+                        FROM uag_smart_routing_user_daily WHERE {' AND '.join(u_where)}""",
+                    t_params, "smart routing users")
+        if urow:
+            t["users"], t["routed_users"] = urow[0].get("users"), urow[0].get("routed_users")
+            users_exact = True
 
     req = sum(a["requests"] for a in picked)
     routed_req = sum(a["routed_requests"] for a in picked)
@@ -885,7 +1053,10 @@ def get_smart_routing(
         "routed_session_share": _pct(routed_sessions, sessions, 2),
         "users": users, "routed_users": routed_users, "routed_user_share": _pct(routed_users, users),
         "unpriced_routed_tokens": sum(a["unpriced_routed_tokens"] for a in picked),
-        "approx_distinct": scope is not None and len(scope) > 1,
+        # True when a session / user count is a sum: per scoped workspace, or per day.
+        "approx_distinct": (scope is not None and len(scope) > 1) or not exact_window,
+        "sessions_method": sessions_method,
+        "users_method": "exact" if users_exact else ("workspace_sum" if exact_window else "daily_sum"),
     }
 
     # Weekly savings (Monday weeks), agents with a baseline only.
@@ -913,7 +1084,7 @@ def get_smart_routing(
                             "est_savings_usd": round(b["baseline_spend_usd"] - b["routed_spend_usd"], 2)})
 
     # Activity has '*' roll-ups like the totals: read exact rows, never sum agents.
-    a_params: Dict[str, Any] = {"lo": lo, "agent": agent or "*"}
+    a_params: Dict[str, Any] = {"lo": lo, "hi": hi, "agent": agent or "*"}
     if scope is None:
         a_where = "workspace_id = '*'"
     else:
@@ -925,7 +1096,7 @@ def get_smart_routing(
              for r in _q(f"""SELECT usage_date, SUM(sessions) AS sessions, SUM(routed_sessions) AS routed_sessions,
                                     SUM(users) AS users, SUM(routed_users) AS routed_users
                              FROM uag_smart_routing_activity
-                             WHERE usage_date >= %(lo)s AND coding_agent = %(agent)s AND {a_where}
+                             WHERE usage_date BETWEEN %(lo)s AND %(hi)s AND coding_agent = %(agent)s AND {a_where}
                              GROUP BY usage_date ORDER BY usage_date""", a_params, "smart routing activity")
              if r.get("usage_date")]
 
@@ -1153,20 +1324,30 @@ def _migration_status(is_ppt: bool, entity_type: Optional[str], replacement: Opt
     return "not_supported"
 
 
-def get_migration_plan(grain: str = "week", allowed_workspace_ids: Optional[List[str]] = None) -> Dict[str, Any]:
+def get_migration_plan(grain: str = "week", allowed_workspace_ids: Optional[List[str]] = None,
+                       start_date: Optional[str] = None, end_date: Optional[str] = None) -> Dict[str, Any]:
     """Everything the Migration Helper needs to move callers off legacy serving endpoints:
     the readiness totals, each endpoint's kind, its Unity Gateway replacement and what it
     takes to switch, the callers to contact, and legacy vs Unity Gateway requests over
-    time. Workspace-scoped like the legacy traffic panel."""
+    time. Workspace-scoped like the legacy traffic panel.
+
+    Totals, endpoints and callers cover the date range (default the last 30 days; 90
+    days of legacy history, ``window``). With dates the trend covers the range too
+    (Unity Gateway requests only for the 30 days the usage fact keeps); without, the
+    trend shows all the history, as before."""
     from backend.utils.time_window import bucket_sql
-    base = get_legacy_traffic(allowed_workspace_ids)
+    base = get_legacy_traffic(allowed_workspace_ids, start_date, end_date)
     out: Dict[str, Any] = {**base, "plan": [], "status_summary": [], "callers": [], "trend": [],
                            "legacy_share": None, "status_labels": MIGRATION_STATUS}
     if not base.get("available") or (allowed_workspace_ids is not None and not allowed_workspace_ids):
         return out
     scoped = allowed_workspace_ids is not None
-    params: Dict[str, Any] = {"ws": list(allowed_workspace_ids)} if scoped else {}
+    ls = _legacy_source(allowed_workspace_ids, start_date, end_date,
+                        daily=base.get("legacy_source") == "daily")
+    src, where = ls["src"], ls["where"]
+    params: Dict[str, Any] = dict(ls["params"])
     ws_and = "AND workspace_id = ANY(%(ws)s)" if scoped else ""
+    date_and = "AND usage_date BETWEEN %(lo)s AND %(hi)s" if (start_date or end_date) else ""
 
     endpoints = base.get("endpoints", [])
     # Served entity kind per endpoint (FOUNDATION_MODEL / EXTERNAL_MODEL / CUSTOM_MODEL / FEATURE_SPEC).
@@ -1198,7 +1379,6 @@ def get_migration_plan(grain: str = "week", allowed_workspace_ids: Optional[List
     out["status_summary"] = sorted(by_status.values(), key=lambda b: -b["requests"])
 
     # Callers still on legacy endpoints (who to contact), biggest first.
-    where = "WHERE workspace_id = ANY(%(ws)s)" if scoped else ""
     out["callers"] = [
         {"requester": r.get("requester"), "requests": _int(r.get("requests")), "endpoints": _int(r.get("endpoints")),
          "pay_per_token_requests": _int(r.get("ppt")), "last_seen": str(r["last_seen"]) if r.get("last_seen") else None}
@@ -1206,7 +1386,7 @@ def get_migration_plan(grain: str = "week", allowed_workspace_ids: Optional[List
                                COUNT(DISTINCT workspace_id || '/' || endpoint_name) AS endpoints,
                                SUM(CASE WHEN is_pay_per_token THEN request_count ELSE 0 END) AS ppt,
                                MAX(last_seen) AS last_seen
-                        FROM legacy_endpoint_traffic {where}
+                        FROM {src} {where}
                         GROUP BY requester ORDER BY requests DESC LIMIT {_MIGRATION_TOP_CALLERS}""",
                     params, "migration callers")
     ]
@@ -1216,10 +1396,10 @@ def get_migration_plan(grain: str = "week", allowed_workspace_ids: Optional[List
     legacy = {str(r["k"]): r for r in _q(f"""
         SELECT ({bucket_sql("usage_date", g)})::TEXT AS k, SUM(requests) AS requests,
                SUM(CASE WHEN is_pay_per_token THEN requests ELSE 0 END) AS ppt
-        FROM legacy_traffic_daily WHERE TRUE {ws_and} GROUP BY 1""", params, "legacy daily") if r.get("k")}
+        FROM legacy_traffic_daily WHERE TRUE {ws_and} {date_and} GROUP BY 1""", params, "legacy daily") if r.get("k")}
     ug = {str(r["k"]): _int(r.get("requests")) for r in _q(f"""
         SELECT ({bucket_sql("usage_date", g)})::TEXT AS k, SUM(request_count) AS requests
-        FROM uag_usage_daily_fact WHERE service_type <> 'MCP_SERVICE' {ws_and} GROUP BY 1""",
+        FROM uag_usage_daily_fact WHERE service_type <> 'MCP_SERVICE' {ws_and} {date_and} GROUP BY 1""",
         params, "gateway daily") if r.get("k")}
     trend = []
     for k in sorted(set(legacy) | set(ug)):

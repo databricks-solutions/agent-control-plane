@@ -237,12 +237,19 @@ def unity_usage(user: UserInfo = Depends(get_current_user)):
     return gateway_service.get_unity_usage(allowed_workspace_ids=get_allowed_workspace_ids(user))
 
 
+_START = Query(None, description="YYYY-MM-DD; clamped to the history the view keeps (see `window`)")
+_END = Query(None, description="YYYY-MM-DD; defaults to today")
+
+
 @router.get("/services")
-def gateway_services(user: UserInfo = Depends(get_current_user)):
+def gateway_services(start_date: Optional[str] = _START, end_date: Optional[str] = _END,
+                     user: UserInfo = Depends(get_current_user)):
     """Unity Gateway services hub: every UC service (model / MCP / provider / agent)
-    with owner, rate limits, inference table and routing, plus 7-day traffic.
-    Traffic is account-wide, so it's hidden for scoped callers (traffic_visible)."""
-    return gateway_service.get_gateway_services(allowed_workspace_ids=get_allowed_workspace_ids(user))
+    with owner, rate limits, inference table and routing, plus traffic over the date
+    range (default the last 7 days; 30 days kept). Traffic is account-wide, so it's
+    hidden for scoped callers (traffic_visible)."""
+    return gateway_service.get_gateway_services(allowed_workspace_ids=get_allowed_workspace_ids(user),
+                                                start_date=start_date, end_date=end_date)
 
 
 @router.get("/services/grants")
@@ -388,17 +395,23 @@ def guardrail_coverage(user: UserInfo = Depends(get_current_user)):
 
 
 @router.get("/throttling")
-def throttling(user: UserInfo = Depends(get_current_user)):
-    """Throttling / reliability per endpoint from Unity Gateway usage —
-    HTTP 429 (rate-limited) and 5xx (server-error) counts + throttle rate."""
-    return gateway_service.get_throttling(allowed_workspace_ids=get_allowed_workspace_ids(user))
+def throttling(start_date: Optional[str] = _START, end_date: Optional[str] = _END,
+               user: UserInfo = Depends(get_current_user)):
+    """Throttling / reliability per endpoint from Unity Gateway usage — HTTP 429
+    (rate-limited) and 5xx (server-error) counts + throttle rate over the date range
+    (default the last 7 days; 30 days kept)."""
+    return gateway_service.get_throttling(allowed_workspace_ids=get_allowed_workspace_ids(user),
+                                          start_date=start_date, end_date=end_date)
 
 
 @router.get("/fallback-routing")
-def fallback_routing(user: UserInfo = Depends(get_current_user)):
-    """Smart-routing fallback per endpoint from Unity Gateway usage — how often
-    routing fell back to a backup model, recovery rate, and backup destinations."""
-    return gateway_service.get_fallback_routing(allowed_workspace_ids=get_allowed_workspace_ids(user))
+def fallback_routing(start_date: Optional[str] = _START, end_date: Optional[str] = _END,
+                     user: UserInfo = Depends(get_current_user)):
+    """Smart-routing fallback per endpoint from Unity Gateway usage — how often routing
+    fell back to a backup model, recovery rate, and backup destinations over the date
+    range (default the last 7 days; 30 days kept)."""
+    return gateway_service.get_fallback_routing(allowed_workspace_ids=get_allowed_workspace_ids(user),
+                                                start_date=start_date, end_date=end_date)
 
 
 @router.get("/usage-explorer")
@@ -423,12 +436,16 @@ def smart_routing(
     days: int = Query(30, ge=1, le=90, description="snapped up to 7 / 30 / 90"),
     workspace_ids: Optional[str] = Query(None, description="comma-separated; intersected with the caller's scope"),
     coding_agent: Optional[str] = Query(None),
+    start_date: Optional[str] = _START,
+    end_date: Optional[str] = _END,
     user: UserInfo = Depends(get_current_user),
 ):
-    """Smart routing for coding agents: savings vs baseline, routed share, model mix."""
+    """Smart routing for coding agents: savings vs baseline, routed share, model mix.
+    With start_date / end_date the range replaces `days` (90 days kept)."""
     selected = [w.strip() for w in (workspace_ids or "").split(",") if w.strip()]
     return gateway_insights_service.get_smart_routing(
-        days, selected, coding_agent or None, allowed_workspace_ids=get_allowed_workspace_ids(user))
+        days, selected, coding_agent or None, allowed_workspace_ids=get_allowed_workspace_ids(user),
+        start_date=start_date, end_date=end_date)
 
 
 @router.get("/user-spend")
@@ -506,9 +523,13 @@ def tag_spend(
 
 
 @router.get("/model-performance")
-def model_performance(user: UserInfo = Depends(get_current_user)):
-    """Per-model latency, streaming TTFB, output tokens/sec, cache share (7d)."""
-    return gateway_insights_service.get_model_performance(allowed_workspace_ids=get_allowed_workspace_ids(user))
+def model_performance(start_date: Optional[str] = _START, end_date: Optional[str] = _END,
+                      user: UserInfo = Depends(get_current_user)):
+    """Per-model latency, streaming TTFB, output tokens/sec, cache share over the date
+    range (default the last 7 days; 30 days kept). Percentiles: per-day values averaged
+    weighted by requests (`percentile_method`)."""
+    return gateway_insights_service.get_model_performance(allowed_workspace_ids=get_allowed_workspace_ids(user),
+                                                          start_date=start_date, end_date=end_date)
 
 
 @router.get("/skills")
@@ -520,37 +541,49 @@ def skills(user: UserInfo = Depends(get_current_user)):
 
 @router.get("/migration-plan")
 def migration_plan(grain: str = Query("week", pattern="^(day|week|month)$"),
+                   start_date: Optional[str] = _START, end_date: Optional[str] = _END,
                    user: UserInfo = Depends(get_current_user)):
     """Migration Helper: legacy endpoints with their Unity Gateway replacement and status,
-    callers to contact, and legacy vs Unity Gateway requests over time."""
-    return gateway_insights_service.get_migration_plan(grain, allowed_workspace_ids=get_allowed_workspace_ids(user))
+    callers to contact, and legacy vs Unity Gateway requests over time. Totals, endpoints
+    and callers cover the date range (default the last 30 days; 90 days kept)."""
+    return gateway_insights_service.get_migration_plan(grain, allowed_workspace_ids=get_allowed_workspace_ids(user),
+                                                       start_date=start_date, end_date=end_date)
 
 
 @router.get("/legacy-traffic")
-def legacy_traffic(user: UserInfo = Depends(get_current_user)):
-    """Serving endpoints still receiving traffic outside Unity Gateway (30d, from
-    legacy_endpoint_traffic). Workspace-scoped: scoped callers see only their
-    workspaces. Feeds the Legacy tab's migration-readiness panel."""
-    return gateway_insights_service.get_legacy_traffic(allowed_workspace_ids=get_allowed_workspace_ids(user))
+def legacy_traffic(start_date: Optional[str] = _START, end_date: Optional[str] = _END,
+                   user: UserInfo = Depends(get_current_user)):
+    """Serving endpoints still receiving traffic outside Unity Gateway over the date
+    range (default the last 30 days; 90 days kept, legacy_endpoint_traffic_daily).
+    Workspace-scoped: scoped callers see only their workspaces. Feeds the Legacy tab's
+    migration-readiness panel."""
+    return gateway_insights_service.get_legacy_traffic(allowed_workspace_ids=get_allowed_workspace_ids(user),
+                                                       start_date=start_date, end_date=end_date)
 
 
 @router.get("/token-efficiency")
 def token_efficiency(
     coding_agent: Optional[str] = Query(None, description="narrow to one coding harness, e.g. claude-code"),
+    start_date: Optional[str] = _START,
+    end_date: Optional[str] = _END,
     user: UserInfo = Depends(get_current_user),
 ):
-    """Per-model reasoning / cache / tokens-per-request mix (30d, uag_token_efficiency).
-    Account-wide: restricted for scoped callers."""
+    """Per-model reasoning / cache / tokens-per-request mix over the date range (default
+    the last 30 days; 30 days kept, uag_token_efficiency_daily). Account-wide:
+    restricted for scoped callers."""
     return gateway_insights_service.get_token_efficiency(
-        coding_agent or None, allowed_workspace_ids=get_allowed_workspace_ids(user))
+        coding_agent or None, allowed_workspace_ids=get_allowed_workspace_ids(user),
+        start_date=start_date, end_date=end_date)
 
 
 @router.get("/request-tag-coverage")
-def request_tag_coverage(user: UserInfo = Depends(get_current_user)):
-    """Share of requests carrying request tags, per service and by tag key (30d).
-    Account-wide: restricted for scoped callers."""
+def request_tag_coverage(start_date: Optional[str] = _START, end_date: Optional[str] = _END,
+                         user: UserInfo = Depends(get_current_user)):
+    """Share of requests carrying request tags, per service and by tag key, over the date
+    range (default the last 30 days; 30 days kept). Account-wide: restricted for scoped
+    callers."""
     return gateway_insights_service.get_request_tag_coverage(
-        allowed_workspace_ids=get_allowed_workspace_ids(user))
+        allowed_workspace_ids=get_allowed_workspace_ids(user), start_date=start_date, end_date=end_date)
 
 
 @router.get("/cost")
