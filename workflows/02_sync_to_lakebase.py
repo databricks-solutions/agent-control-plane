@@ -2918,6 +2918,15 @@ _PARITY = [
         PRIMARY KEY (usage_date, workspace_id, coding_agent, requester));
         CREATE INDEX IF NOT EXISTS idx_usrud_date ON uag_smart_routing_user_daily (usage_date)""",
      ["usage_date", "workspace_id", "coding_agent", "requester", "routed", "discovered_at"]),
+    # Performance › status codes / MCP health: requests per day × service × model × status (30d).
+    ("uag_status_code_daily", f"""CREATE TABLE IF NOT EXISTS uag_status_code_daily (
+        usage_date DATE NOT NULL, service_type TEXT NOT NULL DEFAULT '', service_name TEXT NOT NULL DEFAULT '',
+        destination_model TEXT NOT NULL DEFAULT '', status_code INTEGER NOT NULL DEFAULT 0,
+        requests BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, service_type, service_name, destination_model, status_code));
+        CREATE INDEX IF NOT EXISTS idx_uscd_date ON uag_status_code_daily (usage_date)""",
+     ["usage_date", "service_type", "service_name", "destination_model", "status_code", "requests",
+      "discovered_at"]),
     # Spend per user, 30d (Governance › By Gateway Service).
     ("uag_user_spend", f"""CREATE TABLE IF NOT EXISTS uag_user_spend (
         requester TEXT NOT NULL, workspace_id TEXT NOT NULL, requests BIGINT DEFAULT 0, mcp_requests BIGINT DEFAULT 0,

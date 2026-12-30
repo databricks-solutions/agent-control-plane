@@ -1108,6 +1108,87 @@ export function useModelPerformance(range?: RangeParams | null) {
   })
 }
 
+/* ── Performance & MCP health (P3) ─────────────────────────────── */
+
+/** Shared envelope of the P3 endpoints: scoped callers get `restricted`; before the daily
+ *  tables are synced `available` is false with a `note`. */
+interface GwRangeEnvelope {
+  restricted?: boolean; available?: boolean; note?: string | null
+  window?: RangeWindow; grain?: string; percentile_method?: string
+}
+
+export interface PerfTrendPoint {
+  period: string; requests: number; error_rate: number | null; throttle_rate: number | null
+  p50_latency_ms: number | null; p95_latency_ms: number | null; p50_ttfb_ms: number | null; p95_ttfb_ms: number | null
+}
+export interface PerformanceTrend extends GwRangeEnvelope {
+  models?: { model: string; requests: number }[]
+  trend?: PerfTrendPoint[]
+}
+
+export type StatusClassKey = 'ok' | 'bad_request' | 'auth' | 'not_found' | 'rate_limited' | 'client_other' | 'server' | 'other'
+export interface StatusBreakdownRow { requests: number; error_rate: number | null; by_class: Partial<Record<StatusClassKey, number>> }
+export interface StatusCodes extends GwRangeEnvelope {
+  classes?: { key: StatusClassKey; label: string }[]
+  totals?: { requests: number; by_class: Partial<Record<StatusClassKey, number>> }
+  trend?: Array<{ period: string } & Partial<Record<StatusClassKey, number>>>
+  by_service_type?: Array<StatusBreakdownRow & { service_type: string }>
+  by_model?: Array<StatusBreakdownRow & { model: string }>
+  by_service?: Array<StatusBreakdownRow & { service_name: string; service_type: string }>
+  top_codes?: { status_code: string | number; requests: number; share: number | null }[]
+}
+
+export interface McpServiceHealth {
+  service_name: string; requests: number; error_count: number; error_rate: number | null
+  throttled_count: number; p50_latency_ms: number | null; p95_latency_ms: number | null
+  /** null when the status-code breakdown isn't available (not synced / failed), [] when there were no errors. */
+  last_seen: string | null; top_errors?: { status_code: string | number; requests: number }[] | null
+}
+export interface McpHealth extends GwRangeEnvelope {
+  kpis?: { services: number; requests: number; error_rate: number | null; throttle_rate: number | null
+           p50_latency_ms: number | null; p95_latency_ms: number | null }
+  services?: McpServiceHealth[]
+  trend?: { period: string; requests: number; error_rate: number | null; p95_latency_ms: number | null }[]
+  service_trend?: { period: string; service_name: string; requests: number; error_rate: number | null; p95_latency_ms: number | null }[]
+}
+
+const p3Params = (range: RangeParams, extra: Record<string, string | undefined>) => {
+  const p: Record<string, string> = { start_date: range.start, end_date: range.end }
+  if (range.grain) p.grain = range.grain
+  Object.entries(extra).forEach(([k, v]) => { if (v) p[k] = v })
+  return p
+}
+
+export function usePerformanceTrend(range: RangeParams, model?: string) {
+  const params = p3Params(range, { model })
+  return useQuery({
+    queryKey: ['gateway', 'performance-trend', params],
+    queryFn: async () => (await apiClient.get('/gateway/performance-trend', { params })).data as PerformanceTrend,
+    staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
+  })
+}
+
+export function useStatusCodes(range: RangeParams, serviceType?: string) {
+  const params = p3Params(range, { service_type: serviceType })
+  return useQuery({
+    queryKey: ['gateway', 'status-codes', params],
+    queryFn: async () => (await apiClient.get('/gateway/status-codes', { params })).data as StatusCodes,
+    staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
+  })
+}
+
+export function useMcpHealth(range: RangeParams) {
+  const params = p3Params(range, {})
+  return useQuery({
+    queryKey: ['gateway', 'mcp-health', params],
+    queryFn: async () => (await apiClient.get('/gateway/mcp-health', { params })).data as McpHealth,
+    staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
+  })
+}
+
 export interface SkillUsageRow { skill_name: string; loads: number; bundle_fetches: number; users: number; last_used: string | null }
 export interface SkillUserRow { user_name: string; skills: number; loads: number; last_used: string | null }
 

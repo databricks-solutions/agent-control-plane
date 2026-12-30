@@ -1394,6 +1394,21 @@ _queue_snapshot("n_service_daily", f"""
     "throttled_count BIGINT, input_tokens BIGINT, output_tokens BIGINT, p50_latency_ms BIGINT, "
     "p95_latency_ms BIGINT, max_event_time STRING",
     "Service usage daily")
+# Performance › status codes and MCP health: requests per day × service × model × HTTP
+# status (~17k rows over 30 days). Account-wide, like the other Performance cards.
+_queue_snapshot("n_status_daily", f"""
+    SELECT CAST(CAST(event_time AS DATE) AS STRING)                    AS usage_date,
+           COALESCE(service_type, '')                                 AS service_type,
+           COALESCE(service_name, '')                                 AS service_name,
+           COALESCE(destination_model, '')                            AS destination_model,
+           CAST(COALESCE(status_code, 0) AS INT)                      AS status_code,
+           COUNT(*)                                                   AS requests
+    FROM {_U}
+    GROUP BY 1, 2, 3, 4, 5
+""", T("uag_status_code_daily"),
+    "usage_date STRING, service_type STRING, service_name STRING, destination_model STRING, "
+    "status_code INT, requests BIGINT",
+    "Status codes daily")
 # Performance › Throttling and Fallback Routing over the page range: every endpoint-day
 # (the app keeps endpoints that saw 429 / 5xx or a fallback in the range).
 _queue_snapshot("n_reliability_daily", f"""
@@ -2165,7 +2180,7 @@ parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_acti
                  "model_performance_daily": n_perf_daily, "token_efficiency_daily": n_token_eff_daily,
                  "request_tag_coverage_daily": n_tag_cov_daily, "request_tag_keys_daily": n_tag_keys_daily,
                  "service_usage_daily": n_service_daily, "endpoint_reliability_daily": n_reliability_daily,
-                 "smart_routing_user_daily": n_sr_users}
+                 "smart_routing_user_daily": n_sr_users, "status_code_daily": n_status_daily}
 
 # COMMAND ----------
 

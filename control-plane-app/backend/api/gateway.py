@@ -2,7 +2,7 @@
 from fastapi import APIRouter, HTTPException, Query, Depends, Request
 from pydantic import BaseModel
 from typing import Optional, List
-from backend.services import gateway_service, gateway_insights_service
+from backend.services import gateway_service, gateway_insights_service, gateway_performance_service
 from backend.utils.auth import get_current_user, require_admin, require_account_admin, UserInfo, _is_sp_fallback
 from backend.utils.access_scope import get_allowed_workspace_ids
 
@@ -530,6 +530,38 @@ def model_performance(start_date: Optional[str] = _START, end_date: Optional[str
     weighted by requests (`percentile_method`)."""
     return gateway_insights_service.get_model_performance(allowed_workspace_ids=get_allowed_workspace_ids(user),
                                                           start_date=start_date, end_date=end_date)
+
+
+_GRAIN = Query("day", pattern="^(day|week|month)$")
+
+
+@router.get("/performance-trend")
+def performance_trend(start_date: Optional[str] = _START, end_date: Optional[str] = _END, grain: str = _GRAIN,
+                      model: Optional[str] = Query(None, description="one destination model; none = all"),
+                      user: UserInfo = Depends(get_current_user)):
+    """Requests, error / 429 rate and latency / TTFB p50 / p95 per bucket (30 days kept).
+    Account-wide: restricted for scoped callers."""
+    return gateway_performance_service.get_performance_trend(
+        get_allowed_workspace_ids(user), start_date, end_date, grain, model or None)
+
+
+@router.get("/status-codes")
+def status_codes(start_date: Optional[str] = _START, end_date: Optional[str] = _END, grain: str = _GRAIN,
+                 service_type: Optional[str] = Query(
+                     None, description="MODEL_SERVICE | MCP_SERVICE | MODEL_PROVIDER_SERVICE | Other; none = all"),
+                 user: UserInfo = Depends(get_current_user)):
+    """Requests by HTTP status class over time and by service type / model / service
+    (30 days kept). Account-wide: restricted for scoped callers."""
+    return gateway_performance_service.get_status_codes(
+        get_allowed_workspace_ids(user), start_date, end_date, grain, service_type or None)
+
+
+@router.get("/mcp-health")
+def mcp_health(start_date: Optional[str] = _START, end_date: Optional[str] = _END, grain: str = _GRAIN,
+               user: UserInfo = Depends(get_current_user)):
+    """MCP services: requests, error / 429 rate, latency p50 / p95, top failing status
+    codes and trends (30 days kept). Account-wide: restricted for scoped callers."""
+    return gateway_performance_service.get_mcp_health(get_allowed_workspace_ids(user), start_date, end_date, grain)
 
 
 @router.get("/skills")

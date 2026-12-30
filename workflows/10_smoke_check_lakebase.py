@@ -165,6 +165,7 @@ EXPECTED = [
     "uag_service_usage_daily",       # traffic per Unity Gateway service per day (30d)
     "uag_endpoint_reliability_daily",  # 429 / 5xx / fallbacks per endpoint per day (30d)
     "uag_smart_routing_user_daily",  # coding-agent users per day, routed or not (90d)
+    "uag_status_code_daily",         # requests per service × model × HTTP status per day (30d)
     "legacy_endpoint_traffic_daily", # legacy traffic per endpoint × caller per day (90d)
     "observability_trace_daily_uc",  # exact UC trace counts per table / workspace / day
     "billing_external_model_spend_daily",  # external LLM $ per day and workspace
