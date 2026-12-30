@@ -485,3 +485,89 @@ class TestMigrationPlan:
         scoped = [c for c in rec.calls if any(t in c[0] for t in ("serving_endpoints_inventory", "legacy_endpoint_traffic",
                                                                   "legacy_traffic_daily", "uag_usage_daily_fact"))]
         assert scoped and all(c[1].get("ws") == ["w1"] for c in scoped)
+
+
+class TestActualCost:
+    """Request-level cost (uag_cost_daily / uag_cost_budget_daily / uag_request_tag_spend_daily)."""
+
+    def test_spend_source_needs_priced_flag(self):
+        from backend.services import gateway_insights_service as g
+        with patch(f"{SVC}.execute_query", _Recorder({"uag_spend_source": [{"cost_start": "2026-12-09", "priced": True}]})):
+            assert g.get_spend_source() == {"cost_start": "2026-12-09", "actual": True}
+        with patch(f"{SVC}.execute_query", _Recorder({"uag_spend_source": [{"cost_start": "2026-12-09", "priced": False}]})):
+            assert g.get_spend_source() == {"cost_start": None, "actual": False}
+        with patch(f"{SVC}.execute_query", _Recorder(fail=True)):   # table not synced yet
+            assert g.get_spend_source() == {"cost_start": None, "actual": False}
+
+    def test_cost_groups_token_types_and_long_context(self):
+        from backend.services import gateway_insights_service as g
+        rows = [
+            {"period": "2026-12-20", "token_type": "INPUT", "usage_unit": "TOKEN", "token_flavor": "NORMAL",
+             "usd": 10, "qty": 1_000_000, "ext": 0},
+            {"period": "2026-12-20", "token_type": "CACHE_READ", "usage_unit": "TOKEN", "token_flavor": "LONG_CONTEXT",
+             "usd": 5, "qty": 10_000_000, "ext": 1},
+            {"period": "2026-12-21", "token_type": None, "usage_unit": "DBU", "token_flavor": None,
+             "usd": 5, "qty": 3, "ext": 0},
+        ]
+        rec = _Recorder({"GROUP BY 1, 2, 3, 4": rows,
+                         "uag_cost_coverage_daily": [{"attributed": 20, "billed": 50, "billed_gateway": 20}]})
+        with patch(f"{SVC}.execute_query", rec):
+            out = g.get_gateway_cost("2026-12-20", "2026-12-21", "day", [], allowed_workspace_ids=None)
+        assert out["available"] and out["totals"]["spend_usd"] == 20
+        assert out["totals"]["long_ctx_spend_usd"] == 5 and out["totals"]["long_ctx_share"] == 25.0
+        types = {t["token_type"]: t for t in out["by_token_type"]}
+        assert types["Input"]["usd_per_1m_tokens"] == 10 and types["Cache read"]["share"] == 25.0
+        assert types["Batch (DBU)"]["tokens"] == 0          # DBU quantity isn't tokens
+        assert [t["period"] for t in out["trend"]] == ["2026-12-20", "2026-12-21"]
+        assert out["coverage"] == {"attributed_usd": 20, "billed_usd": 50, "billed_gateway_usd": 20,
+                                   "bypassed_usd": 30, "attributed_share": 40.0}
+
+    def test_cost_is_workspace_scoped(self):
+        from backend.services import gateway_insights_service as g
+        rec = _Recorder()
+        with patch(f"{SVC}.execute_query", rec):
+            out = g.get_gateway_cost(None, None, "day", ["ws9"], allowed_workspace_ids=["ws1"])
+        assert out["available"] is False and not [c for c in rec.calls if "uag_cost_daily" in c[0]]
+        rec = _Recorder()
+        with patch(f"{SVC}.execute_query", rec):
+            g.get_gateway_cost(None, None, "day", [], allowed_workspace_ids=["ws1"])
+        cost_calls = [c for c in rec.calls if "uag_cost_daily" in c[0]]
+        assert cost_calls and all(c[1]["ws"] == ["ws1"] for c in cost_calls)
+
+    def test_request_tag_spend_keys_and_values(self):
+        from backend.services import gateway_insights_service as g
+        rec = _Recorder({
+            "GROUP BY tag_key": [{"tag_key": "app", "vals": 2, "requests": 9, "tokens": 90, "usd": 3}],
+            "GROUP BY tag_value": [{"tag_value": "a", "requests": 6, "tokens": 60, "usd": 2},
+                                   {"tag_value": "b", "requests": 3, "tokens": 30, "usd": 1}],
+        })
+        with patch(f"{SVC}.execute_query", rec):
+            out = g.get_request_tag_spend(None, None, [], "app", allowed_workspace_ids=None)
+        assert out["keys"][0]["spend_usd"] == 3 and out["values"][0]["share"] == 66.7
+        lo = date.fromisoformat(out["window"]["start_date"])
+        assert lo >= date.today() - timedelta(days=g.REQUEST_TAG_DAYS)
+        vals = [c for c in rec.calls if "GROUP BY tag_value" in c[0]][0]
+        assert vals[1]["tk"] == "app"
+
+    def test_budget_spend_joins_names_and_scopes(self):
+        from backend.services import gateway_insights_service as g
+        rec = _Recorder({
+            "GROUP BY s.budget_id ORDER BY": [{"budget_id": "b1", "usd": 12.5, "requests": 4,
+                                               "first_day": date(2026, 12, 20), "last_day": date(2026, 12, 21)}],
+            "FROM uag_budget_status": [{"budget_id": "b1", "display_name": "Team A", "max_threshold_usd": 100,
+                                        "time_period": "MONTH", "enforce": True}],
+        })
+        with patch(f"{SVC}.execute_query", rec):
+            out = g.get_budget_spend(None, None, allowed_workspace_ids=["ws1"])
+        b = out["budgets"][0]
+        assert b["display_name"] == "Team A" and b["limit_usd"] == 100 and b["enforce"] and b["spend_usd"] == 12.5
+        spend_calls = [c for c in rec.calls if "uag_cost_budget_daily" in c[0]]
+        assert spend_calls and all(c[1]["ws"] == ["ws1"] for c in spend_calls)
+        rec = _Recorder()
+        with patch(f"{SVC}.execute_query", rec):
+            assert g.get_budget_spend(None, None, allowed_workspace_ids=[])["budgets"] == [] and rec.calls == []
+
+
+def test_cost_model_names_match_usage_form():
+    from backend.services import gateway_insights_service as g
+    assert g._model_name("CLAUDE_OPUS_5_5") == "claude-opus-5-5" and g._model_name(None) is None

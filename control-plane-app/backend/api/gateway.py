@@ -551,3 +551,39 @@ def request_tag_coverage(user: UserInfo = Depends(get_current_user)):
     Account-wide: restricted for scoped callers."""
     return gateway_insights_service.get_request_tag_coverage(
         allowed_workspace_ids=get_allowed_workspace_ids(user))
+
+
+@router.get("/cost")
+def gateway_cost(
+    start_date: Optional[str] = Query(None), end_date: Optional[str] = Query(None),
+    grain: str = Query("day", pattern="^(day|week|month)$"),
+    workspace_ids: Optional[str] = Query(None, description="comma-separated; intersected with the caller's scope"),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Actual gateway spend (system.ai_gateway.cost): by token type over time, long-context
+    premium, by model / creator, and the share of billed foundation-model spend it covers."""
+    return gateway_insights_service.get_gateway_cost(
+        start_date, end_date, grain, _ws_list(workspace_ids), allowed_workspace_ids=get_allowed_workspace_ids(user))
+
+
+@router.get("/request-tag-spend")
+def request_tag_spend(
+    start_date: Optional[str] = Query(None), end_date: Optional[str] = Query(None),
+    workspace_ids: Optional[str] = Query(None),
+    tag_key: Optional[str] = Query(None),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Spend by request tag (30d): every key with its spend, or the values of one key."""
+    return gateway_insights_service.get_request_tag_spend(
+        start_date, end_date, _ws_list(workspace_ids), tag_key or None,
+        allowed_workspace_ids=get_allowed_workspace_ids(user))
+
+
+@router.get("/budget-spend")
+def budget_spend(
+    start_date: Optional[str] = Query(None), end_date: Optional[str] = Query(None),
+    user: UserInfo = Depends(get_current_user),
+):
+    """Actual spend attributed to each Unity Gateway budget, with its limit."""
+    return gateway_insights_service.get_budget_spend(
+        start_date, end_date, allowed_workspace_ids=get_allowed_workspace_ids(user))

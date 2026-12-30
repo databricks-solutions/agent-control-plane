@@ -22,6 +22,7 @@ import { SortableHeader, useSort, sortRows } from '@/components/SortableTable'
 import { BarChart } from '@/components/charts/BarChart'
 import { DB_CHART } from '@/lib/brand'
 import { ModelCreatorCard } from '@/components/ModelCreatorCard'
+import { spendSourceNote } from '@/lib/spendSource'
 import { UserSpendCard } from '@/components/UserSpendCard'
 import { TagSpendCard } from '@/components/TagSpendCard'
 import { TimeRangePicker } from '@/components/TimeRangePicker'
@@ -367,8 +368,8 @@ const SVC_TYPE_LABEL: Record<string, string> = {
   MODEL_SERVICE: 'Model', MCP_SERVICE: 'MCP', MODEL_PROVIDER_SERVICE: 'Provider', AGENT_SERVICE: 'Agent',
 }
 
-/** Model spend share by model creator, for the page's date range. Estimated: billing is attributed per
- *  gateway endpoint, not per model, so spend is tokens × the endpoint's $/token. */
+/** Model spend share by model creator, for the page's date range: actual request cost from the
+ *  Unity Gateway cost table, tokens × the endpoint's $/token before it existed. */
 function CreatorSpendCard({ workspaceIds, range }: { workspaceIds: string[]; range: RangeParams }) {
   const { data } = useUsageExplorer({ start_date: range.start, end_date: range.end, workspace_ids: workspaceIds })
   if (!data?.by_creator?.totals?.length) return null
@@ -377,7 +378,7 @@ function CreatorSpendCard({ workspaceIds, range }: { workspaceIds: string[]; ran
   return (
     <ModelCreatorCard
       title="Model Spend by Model Creator"
-      subtitle={`Estimated from tokens × each gateway endpoint’s $/token, since billing is attributed per endpoint rather than per model.${clipped ? ` Gateway usage detail covers ${f.start_date} – ${f.end_date}.` : ''}`}
+      subtitle={`${spendSourceNote(data.spend_source, f?.start_date ?? range.start)}${clipped ? ` Gateway usage detail covers ${f.start_date} – ${f.end_date}.` : ''}`}
       totals={data.by_creator.totals}
       trend={data.by_creator.trend}
       defaultMetric="est_spend_usd"

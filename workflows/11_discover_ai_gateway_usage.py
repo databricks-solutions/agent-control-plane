@@ -24,7 +24,7 @@
 
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List
 
 from databricks.sdk import WorkspaceClient
@@ -309,20 +309,78 @@ def _empty_or_keep(schema, table: str) -> None:
 # routing, model rates) still read the source. If the copy fails, UAG_SRC is the source.
 UAG_SNAPSHOT_DAYS = max(30, RETENTION_DAYS)
 UAG_SNAPSHOT_TABLE = f"{CATALOG}.{SCHEMA}._uag_usage_recent"
+
+# Actual spend per request from system.ai_gateway.cost (Beta): one row per charge
+# component, joined to usage on (workspace_id, request_id, invocation_id) — unique in
+# usage, and every cost dollar matches a usage row on it. Matches billed gateway spend
+# (system.billing.usage with an ai_gateway endpoint id) to the dollar; it does not cover
+# traffic that bypasses the gateway (legacy endpoints, task AI Functions), so billing
+# stays the source for totals. From COST_START (the first full day in the table) spend
+# is the actual cost; earlier days keep the tokens × $/token estimate. COST_START None
+# (table unreadable / empty) → estimates everywhere, as before.
+COST_DAYS = 90  # covers the longest window that prices requests (smart routing)
+COST_LOCAL = f"{CATALOG}.{SCHEMA}._uag_cost_recent"
+COST_START = None
 try:
+    _cmin = spark.sql("SELECT CAST(MIN(event_time) AS DATE) AS d FROM system.ai_gateway.cost").collect()[0]["d"]
+    if _cmin is not None:
+        spark.sql(f"""CREATE OR REPLACE TABLE {COST_LOCAL} AS
+            SELECT workspace_id,
+                   request_metadata.request_id    AS request_id,
+                   request_metadata.invocation_id AS invocation_id,
+                   CAST(SUM(COALESCE(cost_info.list_cost, external_cost_info.estimated_cost)) AS DOUBLE) AS actual_usd,
+                   CAST(SUM(CASE WHEN pricing_info.token_flavor = 'LONG_CONTEXT'
+                                 THEN COALESCE(cost_info.list_cost, external_cost_info.estimated_cost) END) AS DOUBLE)
+                                                                                   AS long_ctx_usd
+            FROM system.ai_gateway.cost
+            WHERE event_time >= current_timestamp() - INTERVAL {COST_DAYS} DAYS
+              AND request_metadata.request_id IS NOT NULL
+            GROUP BY 1, 2, 3""")
+        COST_START = (_cmin + timedelta(days=1)).isoformat()
+        print(f"▸ Request costs ({COST_DAYS}d) → {COST_LOCAL}; actual spend from {COST_START}")
+except Exception as exc:
+    print(f"  ⚠️  system.ai_gateway.cost unavailable — spend stays estimated: {str(exc)[:200]}")
+
+_COST_JOIN = (f"LEFT JOIN {COST_LOCAL} c ON c.workspace_id = CAST(u.workspace_id AS STRING) "
+              "AND c.request_id = u.request_id AND c.invocation_id = u.invocation_id")
+try:
+    _cost_cols = ("c.actual_usd, c.long_ctx_usd" if COST_START
+                  else "CAST(NULL AS DOUBLE) AS actual_usd, CAST(NULL AS DOUBLE) AS long_ctx_usd")
     spark.sql(f"""CREATE OR REPLACE TABLE {UAG_SNAPSHOT_TABLE} AS
-                  SELECT * FROM system.ai_gateway.usage
-                  WHERE event_time >= current_timestamp() - INTERVAL {UAG_SNAPSHOT_DAYS} DAYS""")
+                  SELECT u.*, {_cost_cols}
+                  FROM system.ai_gateway.usage u {_COST_JOIN if COST_START else ""}
+                  WHERE u.event_time >= current_timestamp() - INTERVAL {UAG_SNAPSHOT_DAYS} DAYS""")
     UAG_SRC = UAG_SNAPSHOT_TABLE
     print(f"▸ Local copy of system.ai_gateway.usage ({UAG_SNAPSHOT_DAYS}d) → {UAG_SNAPSHOT_TABLE}")
 except Exception as exc:
     UAG_SRC = "system.ai_gateway.usage"
     print(f"  ⚠️  local copy failed, reading the source directly: {str(exc)[:200]}")
 
+# Requests carry actual_usd / long_ctx_usd only when the local copy was built with costs.
+PRICED = COST_START is not None and UAG_SRC == UAG_SNAPSHOT_TABLE
+
 
 def _uag_src(days: int) -> str:
     """The table to read for a `days` window: the local copy when it covers it."""
     return UAG_SRC if int(days) <= UAG_SNAPSHOT_DAYS else "system.ai_gateway.usage"
+
+
+def _priced_src(days: int) -> str:
+    """Like _uag_src, but always with actual_usd / long_ctx_usd when PRICED: windows longer
+    than the local copy join the source to the local request costs."""
+    if int(days) <= UAG_SNAPSHOT_DAYS or not PRICED:
+        return _uag_src(days)
+    return (f"(SELECT u.*, c.actual_usd, c.long_ctx_usd FROM system.ai_gateway.usage u {_COST_JOIN} "
+            f"WHERE u.event_time >= current_timestamp() - INTERVAL {int(days)} DAYS) pu")
+
+
+def _spend(prefix: str, estimate: str) -> str:
+    """Per-request spend: the actual cost from COST_START, `estimate` before (NULL =
+    unpriced). `prefix` qualifies the usage columns ('u.' or '')."""
+    if not PRICED:
+        return estimate
+    return (f"(CASE WHEN {prefix}event_time >= DATE'{COST_START}' THEN {prefix}actual_usd "
+            f"ELSE {estimate} END)")
 
 # COMMAND ----------
 
@@ -830,17 +888,39 @@ _RATE_CTE = f"""
 STEP_SECONDS: Dict[str, float] = {}
 
 
+# System tables are served over Delta Sharing and now and then fail for a few seconds
+# ("Failed to open delta log file: delta-sharing-log:…", provisioning state not active).
+# One retry turns most of those into a fresh snapshot instead of a kept one.
+SNAPSHOT_RETRY_S = 15
+_SNAPSHOT_TRANSIENT = ("delta-sharing-log", "DELTA_SHARING_PROVISIONING_STATE_NOT_ACTIVE",
+                       "TEMPORARILY_UNAVAILABLE", "UC_REQUEST_LIMIT_EXCEEDED")
+
+
+def _snapshot_transient(exc: Exception) -> bool:
+    msg = str(exc)
+    return any(m in msg for m in _SNAPSHOT_TRANSIENT)
+
+
 def _spark_snapshot(sql: str, table: str, empty_schema: str, label: str, _log: list = None) -> int:
-    """Run sql → overwrite `table`. On failure keep the previous snapshot (or, on a first
-    run, create an empty table from `empty_schema` so sync/smoke find it). Timed; log
+    """Run sql → overwrite `table` (one retry on a transient system-table error). On
+    failure keep the previous snapshot (or, on a first run, create an empty table from
+    `empty_schema` so sync/smoke find it). Timed; log
     lines go to `_log` when given (parallel runs print them afterwards, in order)."""
     import time as _time
     out = _log if _log is not None else []
     t0 = _time.time()
     out.append(f"▸ {label} …")
     try:
-        df = spark.sql(sql).withColumn("discovered_at", F.lit(now))
-        df.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(table)
+        for attempt in range(2):
+            try:
+                df = spark.sql(sql).withColumn("discovered_at", F.lit(now))
+                df.write.mode("overwrite").option("overwriteSchema", "true").saveAsTable(table)
+                break
+            except Exception as exc:
+                if attempt or not _snapshot_transient(exc):
+                    raise
+                out.append(f"  ↻ transient system-table error, retrying in {SNAPSHOT_RETRY_S}s: {str(exc)[:160]}")
+                _time.sleep(SNAPSHOT_RETRY_S)
         n = spark.table(table).count()
         out.append(f"  ✅ {n} rows → {table}  ({_time.time() - t0:.1f}s)")
         return n
@@ -924,8 +1004,10 @@ except Exception as exc:
     BILLING_READABLE = False
     print(f"  ⚠️  system.billing not readable — usage fact built without spend estimates: {str(exc)[:200]}")
 _fact_with = f"WITH {_RATE_CTE}" if BILLING_READABLE else ""
-_fact_spend = ("COALESCE(SUM((COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) * r.usd_per_token), 0)"
-               if BILLING_READABLE else "CAST(0 AS DOUBLE)")
+_EP_EST = "(COALESCE(u.input_tokens, 0) + COALESCE(u.output_tokens, 0)) * r.usd_per_token"
+_fact_spend = (f"COALESCE(SUM({_spend('u.', _EP_EST)}), 0)" if BILLING_READABLE
+               else f"COALESCE(SUM({_spend('u.', 'CAST(NULL AS DOUBLE)')}), 0)" if PRICED
+               else "CAST(0 AS DOUBLE)")
 _fact_join = "LEFT JOIN rate r ON u.endpoint_id = r.endpoint_id" if BILLING_READABLE else ""
 _queue_snapshot("n_fact", f"""
     {_fact_with}
@@ -993,7 +1075,7 @@ _queue_snapshot("n_coding_daily", f"""
            COALESCE(SUM(u.input_tokens), 0)                             AS input_tokens,
            COALESCE(SUM(u.output_tokens), 0)                            AS output_tokens,
            COALESCE(SUM(u.token_details.output_reasoning_tokens), 0)    AS reasoning_tokens,
-           ROUND(COALESCE(SUM((COALESCE(u.input_tokens, 0) + COALESCE(u.output_tokens, 0)) * r.usd_per_token), 0), 4) AS est_cost_usd
+           ROUND(COALESCE(SUM({_spend('u.', _EP_EST)}), 0), 4) AS est_cost_usd
     FROM {UAG_SRC} u
     LEFT JOIN rate r ON r.endpoint_id = u.endpoint_id
     WHERE u.event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
@@ -1022,7 +1104,7 @@ _queue_snapshot("n_coding_top", f"""
                COALESCE(SUM(u.input_tokens), 0)                                AS input_tokens,
                COALESCE(SUM(u.output_tokens), 0)                               AS output_tokens,
                COALESCE(SUM(u.token_details.output_reasoning_tokens), 0)       AS reasoning_tokens,
-               ROUND(COALESCE(SUM((COALESCE(u.input_tokens, 0) + COALESCE(u.output_tokens, 0)) * r.usd_per_token), 0), 4) AS est_cost_usd
+               ROUND(COALESCE(SUM({_spend('u.', _EP_EST)}), 0), 4) AS est_cost_usd
         FROM {UAG_SRC} u
         LEFT JOIN rate r ON r.endpoint_id = u.endpoint_id
         WHERE u.event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
@@ -1256,9 +1338,9 @@ _queue_snapshot("n_guard_daily", f"""
 # 13–15. Smart routing (coding agents). The router is per request: a request is routed when
 # session_metadata.smart_router_name is set; a session / user counts as routed when any of
 # its requests were. Savings = what the routed requests' tokens would have cost on the
-# agent's baseline model minus what they cost on the model the router picked, both at a
-# blended per-model $/token from billing (usage_metadata.ai_gateway.destination_model —
-# per model, not per endpoint: one endpoint can serve many models). Baselines follow the
+# agent's baseline model (tokens × the baseline's blended per-model $/token, see
+# _model_rate_cte) minus what they cost on the model the router picked (actual request
+# cost from COST_START, the same per-model estimate before). Baselines follow the
 # built-in dashboard; agents without one get no savings figure. No opt-out field exists.
 SR_DAYS = 90
 SR_WINDOWS = (7, 30, 90)
@@ -1266,17 +1348,38 @@ SMART_ROUTING_BASELINES = {
     "claude-code": "claude-opus-5-5", "claude-desktop": "claude-opus-5-5",
     "codex": "gpt-6-1-sol", "codex-desktop": "gpt-6-1-sol",
 }
-_SR_U = (f"system.ai_gateway.usage WHERE event_time >= current_timestamp() - INTERVAL {SR_DAYS} DAYS "
-         "AND session_metadata.coding_agent IS NOT NULL AND session_metadata.coding_agent != ''")
+_SR_WHERE = (f"event_time >= current_timestamp() - INTERVAL {SR_DAYS} DAYS "
+             "AND session_metadata.coding_agent IS NOT NULL AND session_metadata.coding_agent != ''")
+_SR_U = f"system.ai_gateway.usage WHERE {_SR_WHERE}"
 _sr_baselines = ", ".join(f"('{a}', '{m}')" for a, m in SMART_ROUTING_BASELINES.items())
 def _model_rate_cte(days: int) -> str:
-    """CTEs ending in `mrate(model, usd_per_token)`: a blended $/token per model from
-    billing (usage_metadata.ai_gateway.destination_model) over `days`. Per model, not
-    per endpoint — one endpoint can serve many models. Empty without billing access."""
+    """CTEs ending in `mrate(model, usd_per_token)`: a blended $/token per model. From the
+    actual request costs where they exist (priced requests in the local copy), else from
+    billing (usage_metadata.ai_gateway.destination_model) over `days`. Per model, not per
+    endpoint — one endpoint can serve many models. Prices days before COST_START and the
+    smart-routing baseline. Empty without either source."""
+    cost_rate = f"""
+    mrate_c AS (
+        SELECT destination_model AS model,
+               SUM(actual_usd) / NULLIF(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)), 0) AS usd_per_token
+        FROM {UAG_SRC}
+        WHERE event_time >= DATE'{COST_START}' AND actual_usd IS NOT NULL
+          AND destination_model IS NOT NULL AND destination_model != ''
+        GROUP BY 1
+    ),""" if PRICED else ""
     if not BILLING_READABLE:
+        if PRICED:
+            return cost_rate + """
+    mrate AS (SELECT model, usd_per_token FROM mrate_c),"""
         return """
     mrate AS (SELECT CAST(NULL AS STRING) AS model, CAST(NULL AS DOUBLE) AS usd_per_token WHERE 1 = 0),"""
-    return f"""
+    final = ("""
+    mrate AS (
+        SELECT COALESCE(c.model, b.model) AS model, COALESCE(c.usd_per_token, b.usd_per_token) AS usd_per_token
+        FROM mrate_c c FULL OUTER JOIN mrate_b b ON c.model = b.model
+    ),""" if PRICED else """
+    mrate AS (SELECT model, usd_per_token FROM mrate_b),""")
+    return cost_rate + f"""
     mbill AS (
         SELECT u.usage_metadata.ai_gateway.destination_model AS model,
                SUM(u.usage_quantity * COALESCE(lp.pricing.effective_list.default, lp.pricing.default)) AS cost
@@ -1295,10 +1398,10 @@ def _model_rate_cte(days: int) -> str:
         WHERE event_time >= current_timestamp() - INTERVAL {days} DAYS AND destination_model IS NOT NULL
         GROUP BY 1
     ),
-    mrate AS (
+    mrate_b AS (
         SELECT b.model, CAST(b.cost AS DOUBLE) / NULLIF(t.tokens, 0) AS usd_per_token
         FROM mbill b JOIN mtoks t ON b.model = t.model
-    ),"""
+    ),""" + final
 
 
 _SR_RATE_CTE = _model_rate_cte(SR_DAYS)
@@ -1315,8 +1418,11 @@ _queue_snapshot("n_sr_daily", f"""
                session_metadata.coding_agent                               AS coding_agent,
                COALESCE(session_metadata.smart_router_name, '')            AS router_name,
                COALESCE(destination_model, '')                             AS destination_model,
-               COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)      AS tokens
-        FROM {_SR_U}
+               COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)      AS tokens,
+               {_spend("", "(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)) * r.usd_per_token")} AS spend
+        FROM {_priced_src(SR_DAYS)}
+        LEFT JOIN mrate r ON r.model = destination_model
+        WHERE {_SR_WHERE}
     )
     SELECT b.usage_date, b.workspace_id, b.coding_agent,
            b.router_name != ''                                             AS routed,
@@ -1325,12 +1431,11 @@ _queue_snapshot("n_sr_daily", f"""
            COALESCE(MAX(bl.baseline_model), '')                            AS baseline_model,
            COUNT(*)                                                        AS requests,
            SUM(b.tokens)                                                   AS tokens,
-           ROUND(COALESCE(SUM(b.tokens) * MAX(r.usd_per_token), 0), 4)     AS est_spend_usd,
-           CASE WHEN b.router_name = '' THEN ROUND(COALESCE(SUM(b.tokens) * MAX(r.usd_per_token), 0), 4)
-                WHEN MAX(r.usd_per_token) IS NULL OR MAX(br.usd_per_token) IS NULL THEN NULL
+           ROUND(COALESCE(SUM(b.spend), 0), 4)                             AS est_spend_usd,
+           CASE WHEN b.router_name = '' THEN ROUND(COALESCE(SUM(b.spend), 0), 4)
+                WHEN SUM(b.spend) IS NULL OR MAX(br.usd_per_token) IS NULL THEN NULL
                 ELSE ROUND(SUM(b.tokens) * MAX(br.usd_per_token), 4) END   AS baseline_spend_usd
     FROM base b
-    LEFT JOIN mrate r  ON r.model = b.destination_model
     LEFT JOIN bl       ON bl.coding_agent = b.coding_agent
     LEFT JOIN mrate br ON br.model = bl.baseline_model
     GROUP BY b.usage_date, b.workspace_id, b.coding_agent, b.router_name, b.destination_model
@@ -1392,12 +1497,20 @@ _queue_snapshot("n_sr_totals", f"""
     "users BIGINT, routed_users BIGINT",
     "Smart routing totals")
 
-# 16–17. Spend per user (30d, Governance › By Gateway Service). Estimated at the same
-# per-model blended $/token as smart routing; billed $ per user comes from
+# 16–17. Spend per user (30d, Governance › By Gateway Service). Actual request cost from
+# COST_START, the per-model blended $/token estimate before; billed $ per user comes from
 # billing_gateway_cost_daily (run_by) in the app. Cache hit rate = cache reads / input
-# tokens (input includes cached). "Long context" = requests with > 400k input tokens,
-# which most providers price at a premium.
+# tokens (input includes cached).
 LONG_CONTEXT_TOKENS = 400_000
+# Long context: from COST_START, charges the cost table prices as LONG_CONTEXT (the
+# provider's own threshold); before, requests with > LONG_CONTEXT_TOKENS input tokens.
+_LC_EST = (f"CASE WHEN COALESCE(u.input_tokens, 0) > {LONG_CONTEXT_TOKENS} THEN "
+           "(COALESCE(u.input_tokens, 0) + COALESCE(u.output_tokens, 0)) * r.usd_per_token END")
+_LC_EST_FLAG = f"COALESCE(u.input_tokens, 0) > {LONG_CONTEXT_TOKENS}"
+_LONG_CTX_SPEND = (f"(CASE WHEN u.event_time >= DATE'{COST_START}' THEN u.long_ctx_usd ELSE {_LC_EST} END)"
+                   if PRICED else _LC_EST)
+_LONG_CTX_FLAG = (f"(CASE WHEN u.event_time >= DATE'{COST_START}' THEN COALESCE(u.long_ctx_usd, 0) > 0 "
+                  f"ELSE {_LC_EST_FLAG} END)" if PRICED else _LC_EST_FLAG)
 _USER_RATE_CTE = _model_rate_cte(DETAIL_DAYS)
 _USER_BASE = f"""
     base AS (
@@ -1411,7 +1524,9 @@ _USER_BASE = f"""
                COALESCE(u.input_tokens, 0)                                         AS input_tokens,
                COALESCE(u.output_tokens, 0)                                        AS output_tokens,
                COALESCE(u.token_details.cache_read_input_tokens, 0)                AS cache_read_tokens,
-               (COALESCE(u.input_tokens, 0) + COALESCE(u.output_tokens, 0)) * r.usd_per_token AS spend
+               {_spend("u.", "(COALESCE(u.input_tokens, 0) + COALESCE(u.output_tokens, 0)) * r.usd_per_token")} AS spend,
+               {_LONG_CTX_SPEND}                                                   AS long_ctx_spend,
+               {_LONG_CTX_FLAG}                                                    AS is_long_ctx
         FROM {UAG_SRC} u
         LEFT JOIN mrate r ON r.model = u.destination_model
         WHERE u.event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
@@ -1434,9 +1549,8 @@ _queue_snapshot("n_user_spend", f"""
            SUM(CASE WHEN destination_model != '' AND spend IS NULL
                     THEN input_tokens + output_tokens ELSE 0 END)                  AS unpriced_tokens,
            COUNT(DISTINCT d)                                                       AS active_days,
-           SUM(CASE WHEN input_tokens > {LONG_CONTEXT_TOKENS} THEN 1 ELSE 0 END)   AS long_ctx_requests,
-           ROUND(COALESCE(SUM(CASE WHEN input_tokens > {LONG_CONTEXT_TOKENS} THEN spend END), 0), 4)
-                                                                                   AS long_ctx_spend_usd,
+           SUM(CASE WHEN is_long_ctx THEN 1 ELSE 0 END)                            AS long_ctx_requests,
+           ROUND(COALESCE(SUM(long_ctx_spend), 0), 4)                              AS long_ctx_spend_usd,
            CAST(MIN(event_time) AS STRING)                                         AS first_seen,
            CAST(MAX(event_time) AS STRING)                                         AS last_seen
     FROM base
@@ -1482,6 +1596,224 @@ _queue_snapshot("n_requester_daily", f"""
     "usage_date DATE, requester STRING, service_name STRING, requests BIGINT, last_active TIMESTAMP",
     "Requesters per service per day")
 
+# 19–23. Request-level cost (system.ai_gateway.cost, Beta). Daily cost by model × token
+#     type and per budget come from incremental caches (the cost table grows by ~400k rows
+#     a day; a full year re-read each run would be slow). Same helper as 01_discover_agents.py
+#     (also in 03 and 07) — keep the four copies in sync. Normal runs replace only the last
+#     CACHE_LOOKBACK_DAYS (late-arriving rows included); a full reload runs when the cache is
+#     missing, its window or query changed, or weekly. Any failure returns `source`.
+CACHE_LOOKBACK_DAYS = 3
+CACHE_FULL_EVERY_DAYS = 7
+CACHE_SECONDS: Dict[str, float] = {}
+
+
+def _cached_source(name: str, select_sql: str, window_days: int, source: str) -> str:
+    """Refresh `_cache_<name>` from `select_sql` (with a `{lo}` DATE placeholder and an
+    `event_date` column) and return its name, or `source` on any failure.
+
+    Full reload when the cache is missing, its window or query changed (`acp.sql_hash`),
+    it is older than CACHE_FULL_EVERY_DAYS, or it predates `acp.last_refresh`. Otherwise
+    replace from the earlier of today - CACHE_LOOKBACK_DAYS and the last refresh date, so
+    days the job missed (paused, failing) are refilled, not left as a gap until the
+    weekly reload."""
+    import hashlib
+    import time as _t
+    from datetime import date as _date, timedelta as _td
+    tbl = f"{CATALOG}.{SCHEMA}._cache_{name}"
+    t0 = _t.time()
+    sql_hash = hashlib.sha1(select_sql.encode()).hexdigest()[:16]
+    today = datetime.now(timezone.utc).date()   # no Spark job: avoids waiting for executors
+    try:
+        full, last_refresh = True, None
+        if spark.catalog.tableExists(tbl):
+            props = {r["key"]: r["value"] for r in spark.sql(f"SHOW TBLPROPERTIES {tbl}").collect()}
+            fresh = False
+            try:
+                fresh = (datetime.now(timezone.utc)
+                         - datetime.fromisoformat(props.get("acp.last_full", ""))).days < CACHE_FULL_EVERY_DAYS
+            except ValueError:
+                fresh = False
+            try:
+                last_refresh = _date.fromisoformat(props.get("acp.last_refresh", ""))
+            except ValueError:
+                last_refresh = None
+            full = not (fresh and props.get("acp.window_days") == str(window_days)
+                        and props.get("acp.sql_hash") == sql_hash
+                        and last_refresh is not None and (today - last_refresh).days < window_days)
+        if full:
+            spark.sql(f"CREATE OR REPLACE TABLE {tbl} AS "
+                      + select_sql.format(lo=f"current_date() - INTERVAL {window_days} DAYS"))
+            spark.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('acp.window_days' = '{window_days}', "
+                      f"'acp.last_full' = '{datetime.now(timezone.utc).isoformat()}', "
+                      f"'acp.sql_hash' = '{sql_hash}', 'acp.last_refresh' = '{today.isoformat()}')")
+            mode = "full"
+        else:
+            cutoff = min(today - _td(days=CACHE_LOOKBACK_DAYS), last_refresh).isoformat()
+            (spark.sql(select_sql.format(lo=f"DATE'{cutoff}'")).write.mode("overwrite")
+                .option("replaceWhere", f"event_date >= '{cutoff}'").option("mergeSchema", "true")
+                .saveAsTable(tbl))
+            spark.sql(f"DELETE FROM {tbl} WHERE event_date < current_date() - INTERVAL {window_days} DAYS")
+            spark.sql(f"ALTER TABLE {tbl} SET TBLPROPERTIES ('acp.last_refresh' = '{today.isoformat()}')")
+            mode = f"incremental from {cutoff}"
+        CACHE_SECONDS[name] = round(_t.time() - t0, 1)
+        print(f"  ▸ cache {name}: {mode} in {CACHE_SECONDS[name]}s")
+        return tbl
+    except Exception as exc:
+        CACHE_SECONDS[name] = round(_t.time() - t0, 1)
+        print(f"  ⚠️ cache {name} unavailable, reading {source}: {str(exc)[:200]}")
+        return source
+
+
+
+COST_HISTORY_DAYS = 365
+_COST_SPEND = "COALESCE(cost_info.list_cost, external_cost_info.estimated_cost)"
+_COST_DAILY_SQL = """
+    SELECT CAST(event_time AS DATE)                            AS event_date,
+           COALESCE(workspace_id, '')                          AS workspace_id,
+           COALESCE(pricing_info.model, '')                    AS model,
+           COALESCE(pricing_info.token_type, '')               AS token_type,
+           COALESCE(pricing_info.token_flavor, '')             AS token_flavor,
+           COALESCE(pricing_info.service_tier, '')             AS service_tier,
+           COALESCE(usage_unit, '')                            AS usage_unit,
+           COALESCE(charge_type, '')                           AS charge_type,
+           COALESCE(billing_origin_product, '')                AS billing_origin_product,
+           CAST(SUM(usage_quantity) AS DOUBLE)                 AS quantity,
+           CAST(SUM(cost_info.list_cost) AS DOUBLE)            AS list_usd,
+           CAST(SUM(external_cost_info.estimated_cost) AS DOUBLE) AS external_usd,
+           COUNT(DISTINCT request_metadata.request_id)         AS requests
+    FROM system.ai_gateway.cost
+    WHERE event_time >= {lo}
+    GROUP BY ALL"""
+_COST_BUDGET_SQL = """
+    SELECT CAST(event_time AS DATE)                            AS event_date,
+           COALESCE(workspace_id, '')                          AS workspace_id,
+           b                                                   AS budget_id,
+           CAST(SUM(COALESCE(cost_info.list_cost, external_cost_info.estimated_cost)) AS DOUBLE) AS spend_usd,
+           COUNT(DISTINCT request_metadata.request_id)         AS requests
+    FROM system.ai_gateway.cost LATERAL VIEW explode(budget_ids) t AS b
+    WHERE event_time >= {lo} AND b IS NOT NULL
+    GROUP BY ALL"""
+
+
+def _cost_cache(name: str, sql: str) -> str:
+    """The cache table, or (when the cache failed) the same aggregate over the source."""
+    src = _cached_source(name, sql, COST_HISTORY_DAYS, "system.ai_gateway.cost")
+    if src == "system.ai_gateway.cost":
+        return f"({sql.format(lo=f'current_date() - INTERVAL {COST_HISTORY_DAYS} DAYS')}) x"
+    return src
+
+
+if COST_START:
+    _COST_DAILY_SRC = _cost_cache("uag_cost_daily", _COST_DAILY_SQL)
+    _COST_BUDGET_SRC = _cost_cache("uag_cost_budget_daily", _COST_BUDGET_SQL)
+else:  # unreadable / empty: the snapshots below fail and keep the previous copy
+    _COST_DAILY_SRC = _COST_BUDGET_SRC = "system.ai_gateway.cost"
+
+# 19. Cost per day × workspace × model × token type / flavour / tier (Usage › spend by
+#     token type, long-context premium). list_usd = Databricks-billed (list price);
+#     external_usd = estimated provider cost for external models.
+#     The cost table spells some models both ways (CLAUDE_OPUS_5 and claude-opus-5): fold
+#     them into the usage table's form so one model is one row (and one Lakebase key).
+_queue_snapshot("n_cost_daily", f"""
+    WITH c AS (
+        SELECT CAST(event_date AS STRING) AS usage_date, workspace_id,
+               lower(replace(model, '_', '-')) AS model,
+               token_type, token_flavor, service_tier, usage_unit, charge_type, billing_origin_product,
+               quantity, list_usd, external_usd, requests
+        FROM {_COST_DAILY_SRC}
+    )
+    SELECT usage_date, workspace_id, model, {_creator_case("model")} AS model_creator,
+           token_type, token_flavor, service_tier, usage_unit, charge_type, billing_origin_product,
+           SUM(quantity) AS quantity, SUM(list_usd) AS list_usd, SUM(external_usd) AS external_usd,
+           SUM(requests) AS requests
+    FROM c
+    GROUP BY usage_date, workspace_id, model, token_type, token_flavor, service_tier, usage_unit,
+             charge_type, billing_origin_product
+""", T("uag_cost_daily"),
+    "usage_date STRING, workspace_id STRING, model STRING, model_creator STRING, token_type STRING, "
+    "token_flavor STRING, service_tier STRING, usage_unit STRING, charge_type STRING, "
+    "billing_origin_product STRING, quantity DOUBLE, list_usd DOUBLE, external_usd DOUBLE, requests BIGINT",
+    "Cost daily (model × token type)")
+
+# 20. Spend attributed to each budget per day (a charge can count toward several budgets).
+_queue_snapshot("n_cost_budget", f"""
+    SELECT CAST(event_date AS STRING) AS usage_date, workspace_id, budget_id, spend_usd, requests
+    FROM {_COST_BUDGET_SRC}
+""", T("uag_cost_budget_daily"),
+    "usage_date STRING, workspace_id STRING, budget_id STRING, spend_usd DOUBLE, requests BIGINT",
+    "Cost per budget daily")
+
+# 21. Spend by request tag per day (30d): requests, tokens and spend per tag key = value.
+#     A request with several tags counts once under each.
+_queue_snapshot("n_req_tag_spend", f"""
+    WITH {_USER_RATE_CTE}
+    priced AS (
+        SELECT CAST(CAST(u.event_time AS DATE) AS STRING)                    AS usage_date,
+               COALESCE(CAST(u.workspace_id AS STRING), '')                 AS workspace_id,
+               u.request_tags,
+               COALESCE(u.input_tokens, 0) + COALESCE(u.output_tokens, 0)   AS tokens,
+               {_spend("u.", "(COALESCE(u.input_tokens, 0) + COALESCE(u.output_tokens, 0)) * r.usd_per_token")} AS spend
+        FROM {UAG_SRC} u
+        LEFT JOIN mrate r ON r.model = u.destination_model
+        WHERE u.event_time >= current_timestamp() - INTERVAL {DETAIL_DAYS} DAYS
+          AND u.request_tags IS NOT NULL AND size(u.request_tags) > 0
+    )
+    SELECT usage_date, workspace_id, k AS tag_key, COALESCE(v, '') AS tag_value,
+           COUNT(*)                          AS requests,
+           SUM(tokens)                       AS tokens,
+           ROUND(COALESCE(SUM(spend), 0), 4) AS spend_usd
+    FROM priced LATERAL VIEW explode(request_tags) t AS k, v
+    WHERE k IS NOT NULL AND k != ''
+    GROUP BY 1, 2, 3, 4
+""", T("uag_request_tag_spend_daily"),
+    "usage_date STRING, workspace_id STRING, tag_key STRING, tag_value STRING, requests BIGINT, tokens BIGINT, "
+    "spend_usd DOUBLE",
+    "Spend by request tag daily")
+
+# 22. How much of billed foundation-model spend is attributed to requests, per day ×
+#     workspace, from COST_START. billed_gateway_usd = billing rows with an ai_gateway
+#     endpoint (what the cost table should match); the rest bypassed the gateway.
+_queue_snapshot("n_cost_cov", f"""
+    WITH b AS (
+        SELECT CAST(u.usage_date AS STRING) AS usage_date, CAST(u.workspace_id AS STRING) AS workspace_id,
+               CAST(SUM(u.usage_quantity * COALESCE(lp.pricing.effective_list.default, lp.pricing.default)) AS DOUBLE)
+                                                                                           AS billed_usd,
+               CAST(SUM(CASE WHEN u.usage_metadata.ai_gateway.endpoint_id IS NOT NULL
+                             THEN u.usage_quantity * COALESCE(lp.pricing.effective_list.default, lp.pricing.default)
+                        END) AS DOUBLE)                                                   AS billed_gateway_usd
+        FROM system.billing.usage u
+        LEFT JOIN system.billing.list_prices lp
+            ON u.sku_name = lp.sku_name AND u.cloud = lp.cloud
+            AND u.usage_unit = lp.usage_unit AND lp.price_end_time IS NULL
+        WHERE u.product_features.serving_type = 'FOUNDATION_MODEL'
+          AND u.usage_date >= DATE'{COST_START or "9999-12-31"}'
+        GROUP BY 1, 2
+    ),
+    c AS (
+        SELECT CAST(event_date AS STRING) AS usage_date, workspace_id,
+               SUM(list_usd) AS attributed_usd, SUM(external_usd) AS external_usd
+        FROM {_COST_DAILY_SRC}
+        WHERE event_date >= DATE'{COST_START or "9999-12-31"}'
+        GROUP BY 1, 2
+    )
+    SELECT COALESCE(b.usage_date, c.usage_date)     AS usage_date,
+           COALESCE(b.workspace_id, c.workspace_id) AS workspace_id,
+           ROUND(COALESCE(c.attributed_usd, 0), 4)     AS attributed_usd,
+           ROUND(COALESCE(c.external_usd, 0), 4)       AS external_usd,
+           ROUND(COALESCE(b.billed_usd, 0), 4)         AS billed_usd,
+           ROUND(COALESCE(b.billed_gateway_usd, 0), 4) AS billed_gateway_usd
+    FROM b FULL OUTER JOIN c ON b.usage_date = c.usage_date AND b.workspace_id = c.workspace_id
+""", T("uag_cost_coverage_daily"),
+    "usage_date STRING, workspace_id STRING, attributed_usd DOUBLE, external_usd DOUBLE, billed_usd DOUBLE, "
+    "billed_gateway_usd DOUBLE",
+    "Cost coverage daily")
+
+# 23. Where spend figures come from: actual request cost from cost_start, estimates before.
+_queue_snapshot("n_spend_source", f"""
+    SELECT CAST({f"'{COST_START}'" if COST_START else "NULL"} AS STRING) AS cost_start,
+           {"true" if PRICED else "false"}                                  AS priced
+""", T("uag_spend_source"), "cost_start STRING, priced BOOLEAN", "Spend source")
+
 _run_snapshot_queue()
 
 parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_activity": n_activity,
@@ -1494,19 +1826,22 @@ parity_counts = {"usage_daily_fact": n_fact, "service_tags": n_tags, "daily_acti
                  "user_spend": n_user_spend, "user_mix": n_user_mix,
                  "requester_service_daily": n_requester_daily,
                  "usage_dims_daily": n_dims, "mcp_tool_usage_daily": n_mcp_daily,
-                 "guardrail_usage_daily": n_guard_daily}
+                 "guardrail_usage_daily": n_guard_daily, "cost_daily": n_cost_daily,
+                 "cost_budget_daily": n_cost_budget, "request_tag_spend_daily": n_req_tag_spend,
+                 "cost_coverage_daily": n_cost_cov, "spend_source": n_spend_source}
 
 # COMMAND ----------
 
-if UAG_SRC == UAG_SNAPSHOT_TABLE:
+for _tmp in (UAG_SNAPSHOT_TABLE, COST_LOCAL):
     try:
-        spark.sql(f"DROP TABLE IF EXISTS {UAG_SNAPSHOT_TABLE}")
+        spark.sql(f"DROP TABLE IF EXISTS {_tmp}")
     except Exception as exc:
-        print(f"  (could not drop {UAG_SNAPSHOT_TABLE}: {exc})")
+        print(f"  (could not drop {_tmp}: {exc})")
 
 # COMMAND ----------
 
-result = {"status": "success", "step_seconds": STEP_SECONDS, "billing_readable": BILLING_READABLE, "parity": parity_counts, "uag_service_rows": len(sv_rows_raw), "uag_endpoint_service_map_rows": len(map_rows_raw), "kept_previous": _KEPT_PREVIOUS, "uag_endpoint_rows": len(rows_raw), "uag_breakdown_rows": len(bd_rows),
+result = {"status": "success", "step_seconds": STEP_SECONDS, "billing_readable": BILLING_READABLE,
+          "cost_start": COST_START, "priced": PRICED, "cache_seconds": CACHE_SECONDS, "parity": parity_counts, "uag_service_rows": len(sv_rows_raw), "uag_endpoint_service_map_rows": len(map_rows_raw), "kept_previous": _KEPT_PREVIOUS, "uag_endpoint_rows": len(rows_raw), "uag_breakdown_rows": len(bd_rows),
           "uag_mcp_tool_rows": len(mcp_rows_raw), "uag_guardrail_rows": len(gr_rows_raw),
           "uag_timeseries_rows": len(ts_rows_raw), "uag_coding_agent_rows": len(ca_rows_raw),
           "uag_throttling_rows": len(th_rows_raw), "uag_fallback_rows": len(fb_rows_raw),

@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import { daysAgo, spendSourceNote } from '@/lib/spendSource'
 import { rollupTimestamps, type Grain } from '@/lib/timeRange'
 import { Info } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -137,8 +138,9 @@ export function SmartRoutingTab({ grain = 'day' }: { grain?: Grain }) {
         <Hint>
           A request is <strong>routed</strong> when the gateway logged a smart-router name for it; a session or user counts as
           routed when any of their requests were. <strong>Savings</strong> = the routed requests' tokens priced at the agent's
-          baseline model minus the same tokens priced at the model the router picked, using each model's blended $/token from
-          billing over the last 90 days. Negative means routing cost more than the baseline. Agents without a baseline
+          baseline model (its blended $/token) minus what those requests cost on the model the router picked.
+          {' '}{spendSourceNote(data.spend_source, daysAgo(data.window_days))}
+          {' '}Negative means routing cost more than the baseline. Agents without a baseline
           (only Claude Code and Codex have one) show no savings.
         </Hint>
         <span>

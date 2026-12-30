@@ -1,4 +1,5 @@
 import { Fragment, useMemo, useState } from 'react'
+import { daysAgo, spendLabel, spendSourceNote } from '@/lib/spendSource'
 import { ChevronDown, ChevronRight, Search, UserRound } from 'lucide-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { TablePagination } from '@/components/TablePagination'
@@ -66,8 +67,8 @@ function UserDetail({ requester, workspaceIds }: { requester: string; workspaceI
 }
 
 /**
- * Per-user model spend over the last 30 days: estimated (tokens × per-model $/token) next
- * to billed (system.billing run_by), with active days, average daily spend, cache hit
+ * Per-user model spend over the last 30 days: per request (actual request cost from the
+ * Unity Gateway cost table, estimated before it existed) next to billed (system.billing run_by), with active days, average daily spend, cache hit
  * rate, long-context spend and the user's top model and service. Click a row for the
  * user's model, service and workspace mix.
  */
@@ -89,6 +90,8 @@ export function UserSpendCard({ workspaceIds }: { workspaceIds: string[] }) {
   if (isLoading) return null
   if (!data?.available) return null
   const t = data.totals
+  const windowStart = daysAgo(data.window_days)
+  const spendCol = spendLabel(data.spend_source, windowStart)
   return (
     <Card>
       <CardHeader className="space-y-2">
@@ -99,9 +102,9 @@ export function UserSpendCard({ workspaceIds }: { workspaceIds: string[] }) {
               {isFetching && <span className="text-[10px] font-normal text-gray-400">updating…</span>}
             </CardTitle>
             <p className="text-[11px] text-gray-400 dark:text-gray-500 mt-0.5 max-w-3xl">
-              Estimated = tokens × each model’s blended $/token from billing. Billed = gateway-attributed Model Serving
-              charges for the same person. Cache hit = cached input ÷ input tokens. Long context = requests over 400k input
-              tokens, which most providers price higher. Click a user for their model, service and workspace mix.
+              {spendSourceNote(data.spend_source, windowStart)} Billed = gateway-attributed Model Serving
+              charges for the same person. Cache hit = cached input ÷ input tokens. Long context = spend the provider prices
+              at its long-context rate. Click a user for their model, service and workspace mix.
               {data.approx_active_days && ' Active days are the most in any one of your workspaces.'}
             </p>
           </div>
@@ -117,7 +120,7 @@ export function UserSpendCard({ workspaceIds }: { workspaceIds: string[] }) {
         <dl className="grid grid-cols-2 md:grid-cols-5 gap-3 text-xs">
           {[
             ['Users', (t.users ?? 0).toLocaleString()],
-            ['Est. spend', fmtUsd(t.est_spend_usd)],
+            [spendCol, fmtUsd(t.est_spend_usd)],
             ['Top 10 users', fmtPct(t.top10_share)],
             ['Cache hit', fmtPct(t.cache_hit_rate)],
             ['Long-context spend', `${fmtUsd(t.long_ctx_spend_usd)} · ${fmtPct(t.long_ctx_share)}`],
@@ -136,7 +139,7 @@ export function UserSpendCard({ workspaceIds }: { workspaceIds: string[] }) {
               <tr>
                 <th className="w-6" />
                 <SortableHeader label="User" sortKey="requester" current={sort} onToggle={toggle} />
-                <SortableHeader label="Est. spend" sortKey="est_spend_usd" current={sort} onToggle={toggle} align="right" />
+                <SortableHeader label={spendCol} sortKey="est_spend_usd" current={sort} onToggle={toggle} align="right" />
                 <SortableHeader label="Billed" sortKey="billed_usd" current={sort} onToggle={toggle} align="right" />
                 <SortableHeader label="Share" sortKey="share" current={sort} onToggle={toggle} align="right" />
                 <SortableHeader label="Active days" sortKey="active_days" current={sort} onToggle={toggle} align="right" />
@@ -163,13 +166,13 @@ export function UserSpendCard({ workspaceIds }: { workspaceIds: string[] }) {
                         {u.requester}
                         {isSp(u.requester) && <span className="ml-1.5 text-[10px] text-gray-400">service principal</span>}
                       </td>
-                      <td className="py-1.5 px-2 text-right tabular-nums" title={u.unpriced_tokens ? `${fmtCompact(u.unpriced_tokens)} tokens on models without a billed rate aren't included` : undefined}>{fmtUsd(u.est_spend_usd)}</td>
+                      <td className="py-1.5 px-2 text-right tabular-nums" title={u.unpriced_tokens ? `${fmtCompact(u.unpriced_tokens)} tokens without a price aren't included` : undefined}>{fmtUsd(u.est_spend_usd)}</td>
                       <td className="py-1.5 px-2 text-right tabular-nums">{fmtUsd(u.billed_usd)}</td>
                       <td className="py-1.5 px-2 text-right tabular-nums">{fmtPct(u.share)}</td>
                       <td className="py-1.5 px-2 text-right tabular-nums">{u.active_days}</td>
                       <td className="py-1.5 px-2 text-right tabular-nums">{fmtUsd(u.avg_daily_usd)}</td>
                       <td className="py-1.5 px-2 text-right tabular-nums">{fmtPct(u.cache_hit_rate)}</td>
-                      <td className="py-1.5 px-2 text-right tabular-nums" title={u.long_ctx_requests ? `${u.long_ctx_requests.toLocaleString()} requests over 400k input tokens` : undefined}>{u.long_ctx_spend_usd ? fmtUsd(u.long_ctx_spend_usd) : '—'}</td>
+                      <td className="py-1.5 px-2 text-right tabular-nums" title={u.long_ctx_requests ? `${u.long_ctx_requests.toLocaleString()} long-context requests` : undefined}>{u.long_ctx_spend_usd ? fmtUsd(u.long_ctx_spend_usd) : '—'}</td>
                       <td />
                       <td className="py-1.5 px-2 font-mono text-xs text-gray-500 dark:text-gray-400 truncate max-w-[200px]" title={u.top_service ? `top service: ${u.top_service}` : undefined}>{u.top_model || '—'}</td>
                     </tr>
@@ -186,7 +189,7 @@ export function UserSpendCard({ workspaceIds }: { workspaceIds: string[] }) {
           </table>
         </div>
         <TablePagination page={page} totalItems={rows.length} pageSize={pageSize} onPageChange={setPage} onPageSizeChange={setPageSize} />
-        {data.truncated && <p className="text-[11px] text-gray-400 mt-2">Showing the top 500 users by estimated spend.</p>}
+        {data.truncated && <p className="text-[11px] text-gray-400 mt-2">Showing the top 500 users by spend.</p>}
       </CardContent>
     </Card>
   )

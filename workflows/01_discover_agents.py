@@ -262,7 +262,8 @@ _workspace_id_cache: Optional[str] = None
 # missing, its window changed, or weekly. The window and last full load are table
 # properties on the cache itself (tasks run in parallel; no shared state table). Any
 # failure returns the source table, so the queries read it exactly as before.
-# Keep in sync with the copies in 03_discover_knowledge_bases.py and 07_discover_uc_otel_traces.py.
+# Keep in sync with the copies in 03_discover_knowledge_bases.py, 07_discover_uc_otel_traces.py and
+# 11_discover_ai_gateway_usage.py.
 CACHE_LOOKBACK_DAYS = 3
 CACHE_FULL_EVERY_DAYS = 7
 CACHE_SECONDS: Dict[str, float] = {}

@@ -920,6 +920,7 @@ export interface ExplorerBreakdownRow { key: string; requests: number; tokens: n
 export interface UsageExplorer {
   filters: { start_date: string; end_date: string; window_days: number }
   scoped: boolean
+  spend_source?: SpendSource
   totals: {
     requests?: number; errors?: number; throttled?: number; error_rate?: number | null
     input_tokens?: number; output_tokens?: number; cached_tokens?: number; cache_share?: number | null; services?: number
@@ -999,6 +1000,7 @@ export interface CodingSessions {
     output_tokens: number; reasoning_tokens: number; est_cost_usd: number; peak_daily_users: number
   }>
   top_sessions: CodingSessionRow[]
+  spend_source?: SpendSource
 }
 
 export function useCodingSessions(range?: DateRangeParams) {
@@ -2595,6 +2597,7 @@ export interface SmartRouting {
   routers: Array<{ router_name: string; requests: number; tokens: number; est_savings_usd: number; first_seen: string | null; last_seen: string | null }>
   options: { workspaces: string[]; agents: string[] }
   opt_out_reported: boolean
+  spend_source?: SpendSource
 }
 
 export function useSmartRouting(f: { days: number; workspace_ids?: string[]; coding_agent?: string }) {
@@ -2621,6 +2624,7 @@ export interface UserSpend {
   totals: { users?: number; est_spend_usd?: number; billed_usd?: number; long_ctx_spend_usd?: number
             long_ctx_share?: number | null; cache_hit_rate?: number | null; top10_share?: number | null }
   users: UserSpendRow[]
+  spend_source?: SpendSource
 }
 export interface UserSpendMixRow { name: string; requests: number; tokens: number; est_spend_usd: number; creator?: string; service_type?: string }
 export interface UserSpendDetail { requester: string; models: UserSpendMixRow[]; services: UserSpendMixRow[]; workspaces: UserSpendMixRow[] }
@@ -2704,5 +2708,66 @@ export function useAiAuditActivity(range: RangeParams, workspaceIds: string[]) {
     queryKey: ['mlflow', 'ai-audit-activity', params],
     placeholderData: (prev) => prev,
     queryFn: async () => (await apiClient.get('/mlflow/ai-audit/activity', { params })).data as AiAuditActivity,
+  })
+}
+
+
+/* ── Actual request cost (system.ai_gateway.cost, workflow 11) ── */
+/** Gateway spend is the actual request cost from `cost_start`, a tokens × $/token estimate before. */
+export interface SpendSource { cost_start: string | null; actual: boolean }
+
+export interface GatewayCost {
+  window: WindowInfo; spend_source: SpendSource; scoped: boolean; available: boolean
+  totals: { spend_usd?: number; external_usd?: number; long_ctx_spend_usd?: number; long_ctx_share?: number | null }
+  trend: Array<{ period: string; spend_usd: number; by_type: Record<string, number> }>
+  by_token_type: Array<{ token_type: string; spend_usd: number; tokens: number; share: number | null; usd_per_1m_tokens: number | null }>
+  by_model: Array<{ model: string; creator: string; spend_usd: number; long_ctx_spend_usd: number; share: number | null }>
+  by_creator: Array<{ creator: string; spend_usd: number; share: number | null }>
+  coverage: { attributed_usd?: number; billed_usd?: number; billed_gateway_usd?: number; bypassed_usd?: number; attributed_share?: number | null }
+}
+
+export function useGatewayCost(range: RangeParams, workspaceIds?: string[] | null) {
+  const params = rangeParams(range, workspaceIds)
+  return useQuery({
+    queryKey: ['gateway', 'cost', params],
+    queryFn: async () => (await apiClient.get('/gateway/cost', { params })).data as GatewayCost,
+    staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
+  })
+}
+
+export interface RequestTagSpend {
+  window: WindowInfo; window_days: number; spend_source: SpendSource; tag_key: string | null; truncated: boolean
+  keys: Array<{ tag_key: string; values: number; requests: number; tokens: number; spend_usd: number }>
+  values: Array<{ tag_value: string; requests: number; tokens: number; spend_usd: number; share: number | null }>
+}
+
+export function useRequestTagSpend(range: RangeParams, workspaceIds: string[] | null, tagKey?: string) {
+  const params = rangeParams({ start: range.start, end: range.end }, workspaceIds)
+  if (tagKey) params.tag_key = tagKey
+  return useQuery({
+    queryKey: ['gateway', 'request-tag-spend', params],
+    queryFn: async () => (await apiClient.get('/gateway/request-tag-spend', { params })).data as RequestTagSpend,
+    staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
+  })
+}
+
+export interface BudgetSpendRow {
+  budget_id: string; display_name: string | null; limit_usd: number | null; time_period: string | null
+  enforce: boolean; spend_usd: number; requests: number; first_day: string | null; last_day: string | null
+}
+export interface BudgetSpend {
+  window: WindowInfo; scoped: boolean; budgets: BudgetSpendRow[]
+  daily: Array<{ usage_date: string; budget_id: string; spend_usd: number }>
+}
+
+export function useBudgetSpend(range: RangeParams) {
+  const params = rangeParams({ start: range.start, end: range.end })
+  return useQuery({
+    queryKey: ['gateway', 'budget-spend', params],
+    queryFn: async () => (await apiClient.get('/gateway/budget-spend', { params })).data as BudgetSpend,
+    staleTime: GW_STALE,
+    placeholderData: (prev) => prev,
   })
 }

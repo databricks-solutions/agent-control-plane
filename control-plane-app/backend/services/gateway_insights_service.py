@@ -233,6 +233,7 @@ def get_usage_explorer(
         if len(vals) < 50 and r.get("tag_value") is not None:
             vals.append(r["tag_value"])
     out["options"]["tag_keys"] = keys
+    out["spend_source"] = get_spend_source()
     return out
 
 
@@ -312,6 +313,7 @@ def get_coding_sessions(allowed_workspace_ids: Optional[List[str]] = None,
         "window": {"start": str(w.start), "end": str(w.end), "days": w.days},
         "by_harness": by_harness,
         "top_sessions": [{**r, "est_cost_usd": round(_num(r.get("est_cost_usd")), 4)} for r in top],
+        "spend_source": get_spend_source(),
     }
 
 
@@ -776,9 +778,11 @@ def get_smart_routing(
     and users, and the model mix routed vs not.
 
     A request is routed when the gateway logged a smart-router name; sessions and users
-    count as routed when any of their requests were. Savings use per-model blended
-    $/token from billing; routed tokens on a model without a rate are reported as
-    unpriced instead of counting as savings. Opt-out isn't logged by the platform.
+    count as routed when any of their requests were. Routed spend is the actual request
+    cost (system.ai_gateway.cost) from ``spend_source.cost_start``, estimated before;
+    the baseline is the same tokens at the baseline model's per-model $/token. Routed
+    tokens without a price are reported as unpriced instead of counting as savings.
+    Opt-out isn't logged by the platform.
     """
     window = next((w for w in SR_WINDOWS if w >= int(days or 30)), SR_WINDOWS[-1])
     scope = _scope(workspace_ids or [], allowed_workspace_ids)
@@ -957,6 +961,7 @@ def get_smart_routing(
         "routers": routers,
         "options": {"workspaces": workspaces,
                     "agents": [a["coding_agent"] for a in agents if a["routed_requests"] > 0]},
+        "spend_source": get_spend_source(),
     }
 
 
@@ -978,9 +983,10 @@ def get_user_spend(
     workspace_ids: Optional[List[str]] = None,
     allowed_workspace_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
-    """Per-user model spend over the last 30 days: estimated (tokens × per-model $/token)
-    and billed (system.billing run_by), share, active days, average daily spend, cache
-    hit rate, long-context (> 400k input tokens) spend, top model and top service."""
+    """Per-user model spend over the last 30 days: per request (actual request cost from
+    ``spend_source.cost_start``, tokens × per-model $/token before) and billed
+    (system.billing run_by), share, active days, average daily spend, cache hit rate,
+    long-context spend, top model and top service."""
     scope = _scope(workspace_ids or [], allowed_workspace_ids)
     empty: Dict[str, Any] = {"window_days": USER_DAYS, "scoped": allowed_workspace_ids is not None,
                              "available": False, "totals": {}, "users": [], "approx_active_days": False}
@@ -1070,6 +1076,7 @@ def get_user_spend(
         },
         "users": users,
         "truncated": len(rows) > USER_SPEND_LIMIT,
+        "spend_source": get_spend_source(),
     }
 
 
@@ -1210,4 +1217,229 @@ def get_migration_plan(grain: str = "week", allowed_workspace_ids: Optional[List
     lr_sum = sum(t["legacy_requests"] for t in both)
     ur_sum = sum(t["gateway_requests"] or 0 for t in both)
     out["legacy_share"] = _pct(lr_sum, lr_sum + ur_sum) if (lr_sum + ur_sum) else None
+    return out
+
+
+# ── Actual request cost (system.ai_gateway.cost via workflow 11) ─────────────
+
+def get_spend_source() -> Dict[str, Any]:
+    """Where the gateway spend figures come from: the actual request cost from
+    ``cost_start`` (system.ai_gateway.cost), a tokens × $/token estimate before it.
+    ``cost_start`` None → estimates only (cost table not readable yet)."""
+    rows = _q("SELECT cost_start, priced FROM uag_spend_source LIMIT 1", {}, "spend source")
+    r = rows[0] if rows else {}
+    start = r.get("cost_start") if r.get("priced") else None
+    return {"cost_start": str(start) if start else None, "actual": bool(start)}
+
+
+# Token types the cost table prices, grouped for charts (raw types stay in `by_token_type`).
+_TOKEN_GROUPS = {
+    "INPUT": "Input", "OUTPUT": "Output", "CACHE_READ": "Cache read",
+    "CACHE_CREATION": "Cache write (5 min)", "CACHE_CREATION_30M": "Cache write (30 min)",
+    "CACHE_CREATION_1H": "Cache write (1 h)",
+}
+
+
+def _token_group(token_type: Optional[str], usage_unit: Optional[str]) -> str:
+    if usage_unit == "QUERY":
+        return "Web search"
+    if usage_unit == "DBU":
+        return "Batch (DBU)"
+    t = (token_type or "").upper()
+    if t in _TOKEN_GROUPS:
+        return _TOKEN_GROUPS[t]
+    if t.startswith("AUDIO") or t.startswith("IMAGE"):
+        return "Audio / image"
+    return "Other"
+
+
+def _model_name(v: Optional[str]) -> Optional[str]:
+    """The cost table's pricing model (``CLAUDE_OPUS_5_5``) in the usage table's form
+    (``claude-opus-5-5``), so the same model reads the same everywhere."""
+    return v.lower().replace("_", "-") if v else v
+
+
+def get_gateway_cost(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    grain: str = "day",
+    workspace_ids: Optional[List[str]] = None,
+    allowed_workspace_ids: Optional[List[str]] = None,
+    days: int = 30,
+) -> Dict[str, Any]:
+    """Actual gateway spend from the request-level cost table over any range: totals,
+    spend by token type over time, long-context premium, spend by model / creator, and
+    how much of billed foundation-model spend the requests account for (the rest
+    bypassed the gateway: legacy endpoints, task AI Functions)."""
+    from backend.utils.time_window import bucket_sql, resolve_window
+    win = resolve_window(start_date, end_date, days, grain)
+    scope = _scope(workspace_ids or [], allowed_workspace_ids)
+    src = get_spend_source()
+    out: Dict[str, Any] = {"window": win.as_dict(), "spend_source": src, "scoped": allowed_workspace_ids is not None,
+                           "available": False, "totals": {}, "trend": [], "by_token_type": [], "by_model": [],
+                           "by_creator": [], "coverage": {}}
+    if scope is not None and not scope:
+        return out
+    p: Dict[str, Any] = {"lo": win.start, "hi": win.end}
+    w = "usage_date BETWEEN %(lo)s AND %(hi)s"
+    if scope is not None:
+        w += " AND workspace_id = ANY(%(ws)s)"
+        p["ws"] = scope
+    spend = "COALESCE(list_usd, 0) + COALESCE(external_usd, 0)"
+    bucket = bucket_sql("usage_date", win.grain)
+    rows = _q(f"""SELECT ({bucket})::TEXT AS period, token_type, usage_unit, token_flavor,
+                         SUM({spend}) AS usd, SUM(quantity) AS qty, SUM(COALESCE(external_usd, 0)) AS ext
+                  FROM uag_cost_daily WHERE {w}
+                  GROUP BY 1, 2, 3, 4""", p, "gateway cost by token type")
+    if not rows:
+        return out
+    trend: Dict[str, Dict[str, Any]] = {}
+    groups: Dict[str, Dict[str, Any]] = {}
+    total = long_ctx = external = 0.0
+    for r in rows:
+        usd, g = _num(r.get("usd")), _token_group(r.get("token_type"), r.get("usage_unit"))
+        total += usd
+        external += _num(r.get("ext"))
+        if r.get("token_flavor") == "LONG_CONTEXT":
+            long_ctx += usd
+        t = trend.setdefault(r["period"], {"period": r["period"], "spend_usd": 0.0, "by_type": {}})
+        t["spend_usd"] += usd
+        t["by_type"][g] = t["by_type"].get(g, 0.0) + usd
+        grp = groups.setdefault(g, {"token_type": g, "spend_usd": 0.0, "tokens": 0})
+        grp["spend_usd"] += usd
+        if r.get("usage_unit") == "TOKEN":
+            grp["tokens"] += _int(r.get("qty"))
+    out["available"] = True
+    out["totals"] = {"spend_usd": round(total, 2), "external_usd": round(external, 2),
+                     "long_ctx_spend_usd": round(long_ctx, 2), "long_ctx_share": _pct(long_ctx, total)}
+    out["trend"] = [{"period": k, "spend_usd": round(v["spend_usd"], 2),
+                     "by_type": {g: round(x, 2) for g, x in v["by_type"].items()}}
+                    for k, v in sorted(trend.items())]
+    out["by_token_type"] = sorted(
+        [{**g, "spend_usd": round(g["spend_usd"], 2), "share": _pct(g["spend_usd"], total),
+          "usd_per_1m_tokens": round(g["spend_usd"] * 1e6 / g["tokens"], 4) if g["tokens"] else None}
+         for g in groups.values()], key=lambda g: -g["spend_usd"])
+    out["by_model"] = [
+        {"model": _model_name(r.get("model")), "creator": r.get("creator") or "Other", "spend_usd": round(_num(r.get("usd")), 2),
+         "long_ctx_spend_usd": round(_num(r.get("lc")), 2), "share": _pct(_num(r.get("usd")), total)}
+        for r in _q(f"""SELECT model, MAX(model_creator) AS creator, SUM({spend}) AS usd,
+                               SUM(CASE WHEN token_flavor = 'LONG_CONTEXT' THEN {spend} ELSE 0 END) AS lc
+                        FROM uag_cost_daily WHERE {w} AND model <> ''
+                        GROUP BY model ORDER BY usd DESC LIMIT 25""", p, "gateway cost by model")
+    ]
+    out["by_creator"] = [
+        {"creator": r.get("creator") or "Other", "spend_usd": round(_num(r.get("usd")), 2),
+         "share": _pct(_num(r.get("usd")), total)}
+        for r in _q(f"""SELECT COALESCE(NULLIF(model_creator, ''), 'Other') AS creator, SUM({spend}) AS usd
+                        FROM uag_cost_daily WHERE {w} GROUP BY 1 ORDER BY usd DESC""", p, "gateway cost by creator")
+    ]
+    cov = _q(f"""SELECT SUM(attributed_usd) AS attributed, SUM(billed_usd) AS billed,
+                        SUM(billed_gateway_usd) AS billed_gateway
+                 FROM uag_cost_coverage_daily WHERE {w}""", p, "gateway cost coverage")
+    c = cov[0] if cov else {}
+    attributed, billed = _num(c.get("attributed")), _num(c.get("billed"))
+    out["coverage"] = {
+        "attributed_usd": round(attributed, 2), "billed_usd": round(billed, 2),
+        "billed_gateway_usd": round(_num(c.get("billed_gateway")), 2),
+        "bypassed_usd": round(max(billed - _num(c.get("billed_gateway")), 0.0), 2),
+        "attributed_share": _pct(attributed, billed),
+    }
+    return out
+
+
+REQUEST_TAG_DAYS = 30  # window workflow 11 keeps in uag_request_tag_spend_daily
+
+
+def get_request_tag_spend(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    workspace_ids: Optional[List[str]] = None,
+    tag_key: Optional[str] = None,
+    allowed_workspace_ids: Optional[List[str]] = None,
+    days: int = 30,
+) -> Dict[str, Any]:
+    """Spend by request tag (tags the caller sends per request, e.g. app / case / step).
+    ``keys`` lists every key in range with its spend; with ``tag_key`` the values of
+    that key, by spend. A request with several tags counts once under each key."""
+    from backend.utils.time_window import resolve_window
+    win = resolve_window(start_date, end_date, days, "day", max_days=REQUEST_TAG_DAYS)
+    scope = _scope(workspace_ids or [], allowed_workspace_ids)
+    out: Dict[str, Any] = {"window": win.as_dict(), "window_days": REQUEST_TAG_DAYS, "spend_source": get_spend_source(),
+                           "tag_key": tag_key or None, "keys": [], "values": [], "truncated": False}
+    if scope is not None and not scope:
+        return out
+    p: Dict[str, Any] = {"lo": win.start, "hi": win.end}
+    w = "usage_date BETWEEN %(lo)s AND %(hi)s"
+    if scope is not None:
+        w += " AND workspace_id = ANY(%(ws)s)"
+        p["ws"] = scope
+    out["keys"] = [
+        {"tag_key": r["tag_key"], "values": _int(r.get("vals")), "requests": _int(r.get("requests")),
+         "tokens": _int(r.get("tokens")), "spend_usd": round(_num(r.get("usd")), 2)}
+        for r in _q(f"""SELECT tag_key, COUNT(DISTINCT tag_value) AS vals, SUM(requests) AS requests,
+                               SUM(tokens) AS tokens, SUM(spend_usd) AS usd
+                        FROM uag_request_tag_spend_daily WHERE {w}
+                        GROUP BY tag_key ORDER BY usd DESC, requests DESC LIMIT 200""", p, "request tag keys")
+        if r.get("tag_key")
+    ]
+    if tag_key:
+        p["tk"] = tag_key
+        vals = _q(f"""SELECT tag_value, SUM(requests) AS requests, SUM(tokens) AS tokens, SUM(spend_usd) AS usd
+                      FROM uag_request_tag_spend_daily WHERE {w} AND tag_key = %(tk)s
+                      GROUP BY tag_value ORDER BY usd DESC, requests DESC LIMIT 101""", p, "request tag values")
+        out["truncated"] = len(vals) > 100
+        key_total = sum(_num(r.get("usd")) for r in vals)
+        out["values"] = [{"tag_value": r.get("tag_value") or "", "requests": _int(r.get("requests")),
+                          "tokens": _int(r.get("tokens")), "spend_usd": round(_num(r.get("usd")), 2),
+                          "share": _pct(_num(r.get("usd")), key_total)} for r in vals[:100]]
+    return out
+
+
+def get_budget_spend(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    allowed_workspace_ids: Optional[List[str]] = None,
+    days: int = 30,
+) -> Dict[str, Any]:
+    """Actual spend attributed to each Unity Gateway budget over the range (a charge can
+    count toward several budgets), with the budget's name and limit where the budget
+    inventory has them, and the daily series per budget. Scoped callers see only the
+    spend from their workspaces."""
+    from backend.utils.time_window import resolve_window
+    win = resolve_window(start_date, end_date, days, "day")
+    out: Dict[str, Any] = {"window": win.as_dict(), "scoped": allowed_workspace_ids is not None,
+                           "budgets": [], "daily": []}
+    if allowed_workspace_ids is not None and not allowed_workspace_ids:
+        return out
+    p: Dict[str, Any] = {"lo": win.start, "hi": win.end}
+    w = "s.usage_date BETWEEN %(lo)s AND %(hi)s"
+    if allowed_workspace_ids is not None:
+        w += " AND s.workspace_id = ANY(%(ws)s)"
+        p["ws"] = list(allowed_workspace_ids)
+    rows = _q(f"""SELECT s.budget_id, SUM(s.spend_usd) AS usd, SUM(s.requests) AS requests,
+                         MIN(s.usage_date) AS first_day, MAX(s.usage_date) AS last_day
+                  FROM uag_cost_budget_daily s WHERE {w}
+                  GROUP BY s.budget_id ORDER BY usd DESC LIMIT 200""", p, "budget spend")
+    if not rows:
+        return out
+    ids = [r["budget_id"] for r in rows]
+    meta = {r["budget_id"]: r for r in _q(
+        """SELECT budget_id, display_name, max_threshold_usd, time_period, enforce
+           FROM uag_budget_status WHERE budget_id = ANY(%(ids)s)""", {"ids": ids}, "budget names")}
+    out["budgets"] = [
+        {"budget_id": r["budget_id"], "display_name": (meta.get(r["budget_id"]) or {}).get("display_name"),
+         "limit_usd": _num((meta.get(r["budget_id"]) or {}).get("max_threshold_usd")) or None,
+         "time_period": (meta.get(r["budget_id"]) or {}).get("time_period"),
+         "enforce": bool((meta.get(r["budget_id"]) or {}).get("enforce")),
+         "spend_usd": round(_num(r.get("usd")), 2), "requests": _int(r.get("requests")),
+         "first_day": str(r["first_day"]) if r.get("first_day") else None,
+         "last_day": str(r["last_day"]) if r.get("last_day") else None}
+        for r in rows
+    ]
+    p["ids"] = ids[:20]
+    out["daily"] = [{"usage_date": str(r["usage_date"]), "budget_id": r["budget_id"],
+                     "spend_usd": round(_num(r.get("usd")), 2)}
+                    for r in _q(f"""SELECT s.usage_date, s.budget_id, SUM(s.spend_usd) AS usd
+                                    FROM uag_cost_budget_daily s WHERE {w} AND s.budget_id = ANY(%(ids)s)
+                                    GROUP BY 1, 2 ORDER BY 1""", p, "budget spend daily")]
     return out
