@@ -293,14 +293,34 @@ SKILLS_SCHEMA = StructType([
 ])
 
 
+import time
+
+
+def _get_retry(url: str, params: dict, tries: int = 4):
+    """GET with backoff on 429 / 5xx (16 threads can hit the rate limit); honours Retry-After."""
+    for i in range(tries):
+        r = requests.get(url, headers=headers, params=params, timeout=30)
+        if r.status_code != 429 and r.status_code < 500:
+            return r
+        if i < tries - 1:
+            try:
+                wait = float(r.headers.get("Retry-After") or 0)
+            except ValueError:
+                wait = 0
+            time.sleep(min(max(wait, 2 ** i), 30))
+    return r
+
+
 def _schema_skills(full_schema: str):
     """(skills, ok) for one schema, paginated."""
     out, tok = [], None
     try:
         for _ in range(50):
             params = {"parent": f"schemas/{full_schema}", **({"page_token": tok} if tok else {})}
-            r = requests.get(f"{host}/api/2.1/unity-catalog/skills", headers=headers, params=params, timeout=30)
-            if r.status_code in (403, 404):   # schema gone or not readable: nothing to list
+            r = _get_retry(f"{host}/api/2.1/unity-catalog/skills", params)
+            # 400: a catalog the skills API doesn't serve (foreign / shared / hive_metastore);
+            # 403 / 404: schema gone or not readable. Nothing to list in all three.
+            if r.status_code in (400, 403, 404):
                 return [], True
             r.raise_for_status()
             body = r.json()
@@ -403,8 +423,11 @@ def _policy_row(p: dict):
         now)
 
 
-policy_rows, policies_status = [], "ok"
+policy_rows, policies_status, skipped_scopes = [], "ok", []
 try:
+    # The policies API takes the metastore NAME here (probed: the id is rejected with
+    # "invalid metastore name"). Service scopes use the lowercased securable type
+    # (mcp_service / model_service), also probed.
     scopes = {("metastore", r.name) for r in [w.metastores.summary()]}
     for r in spark.sql("""SELECT DISTINCT on_securable_type, catalog_name, schema_name, securable_name
                           FROM system.information_schema.abac_policy_definitions
@@ -415,11 +438,12 @@ try:
             scopes.add((t, name))
     seen = set()
     for t, name in sorted(scopes):
-        r = requests.get(f"{host}/api/2.1/unity-catalog/policies/{t}/{name}", headers=headers, timeout=30)
+        r = _get_retry(f"{host}/api/2.1/unity-catalog/policies/{t}/{name}", {})
         if not r.ok and t not in ("metastore", "catalog", "schema"):
-            # a policy attached to a single service: the path for that type is untested,
-            # so skip it (logged) instead of dropping every container-scope policy
+            # one service's policies unreadable (e.g. the service was just deleted): skip
+            # it rather than drop every container-scope policy, and say so in the status
             print(f"  WARNING: policies on {t} {name}: HTTP {r.status_code} — skipped")
+            skipped_scopes.append(f"{t} {name}")
             continue
         r.raise_for_status()
         for p in r.json().get("policies") or []:
@@ -427,6 +451,8 @@ try:
                 seen.add(p.get("id"))
                 policy_rows.append(_policy_row(p))
     print(f"  guardrail policies: {len(policy_rows)} across {len(scopes)} scopes")
+    if skipped_scopes:
+        policies_status = f"partial: skipped {len(skipped_scopes)} service scopes ({', '.join(skipped_scopes[:5])})"
     _write(policy_rows, POLICIES_SCHEMA, POLICIES_TABLE)
 except Exception as exc:
     policies_status = f"kept previous ({type(exc).__name__}: {str(exc)[:120]})"
