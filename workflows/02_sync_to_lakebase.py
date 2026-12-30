@@ -2927,6 +2927,17 @@ _PARITY = [
         CREATE INDEX IF NOT EXISTS idx_uscd_date ON uag_status_code_daily (usage_date)""",
      ["usage_date", "service_type", "service_name", "destination_model", "status_code", "requests",
       "discovered_at"]),
+    # Coding Agents › depth (30d): user-days per harness, session-days, session-days × model.
+    ("uag_coding_user_daily", f"""CREATE TABLE IF NOT EXISTS uag_coding_user_daily (
+        usage_date DATE NOT NULL, coding_agent TEXT NOT NULL, requester TEXT NOT NULL,
+        sessions BIGINT DEFAULT 0, requests BIGINT DEFAULT 0, input_tokens BIGINT DEFAULT 0,
+        output_tokens BIGINT DEFAULT 0, cost_usd DOUBLE PRECISION DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, coding_agent, requester));
+        CREATE INDEX IF NOT EXISTS idx_ucud_date ON uag_coding_user_daily (usage_date)""",
+     ["usage_date", "coding_agent", "requester", "sessions", "requests", "input_tokens", "output_tokens",
+      "cost_usd", "discovered_at"]),
+    # (uag_coding_session_daily / uag_coding_session_model_daily, ~83k / ~96k rows, are
+    #  mirrored after the legacy daily table below with 5,000-row pages.)
     # Spend per user, 30d (Governance › By Gateway Service).
     ("uag_user_spend", f"""CREATE TABLE IF NOT EXISTS uag_user_spend (
         requester TEXT NOT NULL, workspace_id TEXT NOT NULL, requests BIGINT DEFAULT 0, mcp_requests BIGINT DEFAULT 0,
@@ -3240,6 +3251,34 @@ legacy_endpoint_daily_count = _mirror(
         CREATE INDEX IF NOT EXISTS idx_letd_date ON legacy_endpoint_traffic_daily (usage_date)""",
     ["usage_date", "workspace_id", "endpoint_name", "requester", "is_pay_per_token", "request_count",
      "input_tokens", "output_tokens", "first_seen", "last_seen", "discovered_at"],
+    page_size=5000,
+)
+
+# Coding Agents › depth: per session-day (~83k rows / 30d) and per session-day × model
+# (~96k). Written by 11_discover_ai_gateway_usage; 5,000-row pages like the table above.
+coding_session_daily_count = _mirror(
+    f"{CATALOG}.{SCHEMA}.uag_coding_session_daily", "uag_coding_session_daily",
+    f"""CREATE TABLE IF NOT EXISTS uag_coding_session_daily (
+        usage_date DATE NOT NULL, session_id TEXT NOT NULL, coding_agent TEXT, surface TEXT, requester TEXT,
+        requests BIGINT DEFAULT 0, input_tokens BIGINT DEFAULT 0, output_tokens BIGINT DEFAULT 0,
+        reasoning_tokens BIGINT DEFAULT 0, cost_usd DOUBLE PRECISION DEFAULT 0, subagents BIGINT DEFAULT 0,
+        models BIGINT DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, session_id));
+        CREATE INDEX IF NOT EXISTS idx_ucsd_date ON uag_coding_session_daily (usage_date);
+        CREATE INDEX IF NOT EXISTS idx_ucsd_session ON uag_coding_session_daily (session_id)""",
+    ["usage_date", "session_id", "coding_agent", "surface", "requester", "requests", "input_tokens",
+     "output_tokens", "reasoning_tokens", "cost_usd", "subagents", "models", "discovered_at"],
+    page_size=5000,
+)
+coding_session_model_daily_count = _mirror(
+    f"{CATALOG}.{SCHEMA}.uag_coding_session_model_daily", "uag_coding_session_model_daily",
+    f"""CREATE TABLE IF NOT EXISTS uag_coding_session_model_daily (
+        usage_date DATE NOT NULL, session_id TEXT NOT NULL, model TEXT NOT NULL, model_creator TEXT,
+        requests BIGINT DEFAULT 0, tokens BIGINT DEFAULT 0, cost_usd DOUBLE PRECISION DEFAULT 0, {_TS},
+        PRIMARY KEY (usage_date, session_id, model));
+        CREATE INDEX IF NOT EXISTS idx_ucsmd_date ON uag_coding_session_model_daily (usage_date);
+        CREATE INDEX IF NOT EXISTS idx_ucsmd_session ON uag_coding_session_model_daily (session_id)""",
+    ["usage_date", "session_id", "model", "model_creator", "requests", "tokens", "cost_usd", "discovered_at"],
     page_size=5000,
 )
 try:

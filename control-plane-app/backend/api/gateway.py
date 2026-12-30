@@ -2,7 +2,7 @@
 from fastapi import APIRouter, HTTPException, Query, Depends, Request
 from pydantic import BaseModel
 from typing import Optional, List
-from backend.services import gateway_service, gateway_insights_service, gateway_performance_service
+from backend.services import gateway_service, gateway_insights_service, gateway_performance_service, gateway_coding_service
 from backend.utils.auth import get_current_user, require_admin, require_account_admin, UserInfo, _is_sp_fallback
 from backend.utils.access_scope import get_allowed_workspace_ids
 
@@ -562,6 +562,17 @@ def mcp_health(start_date: Optional[str] = _START, end_date: Optional[str] = _EN
     """MCP services: requests, error / 429 rate, latency p50 / p95, top failing status
     codes and trends (30 days kept). Account-wide: restricted for scoped callers."""
     return gateway_performance_service.get_mcp_health(get_allowed_workspace_ids(user), start_date, end_date, grain)
+
+
+@router.get("/coding-depth")
+def coding_depth(start_date: Optional[str] = _START, end_date: Optional[str] = _END, grain: str = _GRAIN,
+                 harness: Optional[str] = Query(None, description="one harness family, e.g. Claude Code; none = all"),
+                 user: UserInfo = Depends(get_current_user)):
+    """Coding agents in depth: KPIs, per-harness users / sessions / spend, active users over
+    time, sessions by model, per-session distributions and top users (30 days kept).
+    Account-wide: restricted for scoped callers."""
+    return gateway_coding_service.get_coding_depth(
+        get_allowed_workspace_ids(user), start_date, end_date, grain, harness or None)
 
 
 @router.get("/skills")
