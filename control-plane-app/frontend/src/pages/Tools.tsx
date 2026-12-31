@@ -450,6 +450,13 @@ export default function ToolsPage() {
   )
 }
 
+const SKILL_STATUS_LABEL: Record<string, string> = {
+  used: 'Used · registered', not_listed: 'Used · not listed', unused: 'Registered · unused',
+}
+/** Used = loaded in the last 30 days; not listed = loaded but outside what discovery can see. */
+const skillStatus = (r: SkillUsageRow) =>
+  (r.registered === false ? 'not_listed' : Number(r.loads || 0) > 0 ? 'used' : 'unused')
+
 /* Skills (Unity Gateway): loads / bundle fetches / adopting users from the audit log
  * (service aiGatewaySkills). Skills are UC securables used by coding agents. */
 function SkillsSection({ query }: { query: string }) {
@@ -496,16 +503,16 @@ function SkillsSection({ query }: { query: string }) {
           <CardContent>
             <SortablePagedTable rows={skills} defaultSort="loads" rowKey={(r) => r.skill_name}
               empty={query ? 'No skills match the search.' : 'No skills.'}
-              filter={inv ? { value: (r) => (r.registered === false ? 'not_listed' : Number(r.loads || 0) > 0 ? 'used' : 'unused'),
-                              labels: { used: 'Used', unused: 'Unused', not_listed: 'Not listed' } } : undefined}
+              filter={inv ? { value: skillStatus, labels: SKILL_STATUS_LABEL } : undefined}
               columns={[
                 { key: 'skill_name', label: 'Skill', className: 'font-mono text-xs truncate max-w-[340px]',
-                  render: (r) => (
-                    <span title={r.description || r.skill_name} className="inline-flex items-center gap-1.5">
-                      {r.skill_name}
-                      {r.delta_shared && <Badge variant="info" className="text-[10px] font-sans">shared</Badge>}
-                      {r.registered === false && <Badge variant="default" className="text-[10px] font-sans">not listed</Badge>}
-                    </span>) },
+                  render: (r) => <span title={r.description ? `${r.skill_name}\n${r.description}` : r.skill_name}>{r.skill_name}</span> },
+                ...(inv ? [{ key: 'status', label: 'Status', sortValue: skillStatus, className: 'whitespace-nowrap',
+                  render: (r: SkillUsageRow) => (
+                    <span className="inline-flex items-center gap-1">
+                      <Badge variant={skillStatus(r) === 'unused' ? 'warning' : 'default'} className="text-[10px]">{SKILL_STATUS_LABEL[skillStatus(r)]}</Badge>
+                      {r.delta_shared && <Badge variant="info" className="text-[10px]">shared</Badge>}
+                    </span>) }] : []),
                 { key: 'owner', label: 'Owner', className: 'text-xs text-gray-500 dark:text-gray-400 truncate max-w-[200px]',
                   render: (r) => r.owner || '—' },
                 { key: 'loads', label: 'Loads', align: 'right', sortValue: (r) => Number(r.loads || 0) },

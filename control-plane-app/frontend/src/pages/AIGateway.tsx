@@ -1001,7 +1001,8 @@ function GuardrailPoliciesCard({ policies }: { policies: GuardrailPolicy[] | nul
               { key: 'scope', label: 'Attached to', sortValue: scope, render: (p) => <span className="text-xs">{scope(p)}</span> },
               { key: 'for_securable_type', label: 'Applies to', render: (p) => SERVICE_TYPE_LABEL[p.for_securable_type || ''] || p.for_securable_type || 'any service' },
               { key: 'guardrail', label: 'Guardrail', render: (p) => <span className="font-mono text-xs">{p.guardrail || '—'}</span> },
-              { key: 'phases', label: 'Phases', render: (p) => (p.phases || '—').replace(/_/g, ' ').toLowerCase() },
+              { key: 'phases', label: 'Phases', className: 'whitespace-nowrap text-xs',
+                render: (p) => (p.phases ? p.phases.split(',').map((x) => x.trim().replace(/_/g, '-').toLowerCase()).join(' · ') : '—') },
               { key: 'mode', label: 'Mode', render: (p) => (p.mode ? <Badge variant={p.mode === 'ENFORCE' ? 'warning' : 'default'} className="text-[10px]">{p.mode.toLowerCase()}</Badge> : '—') },
               { key: 'services', label: 'Services covered', align: 'right' },
             ]} />
