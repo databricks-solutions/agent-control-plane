@@ -126,8 +126,6 @@ EXPECTED = [
     "uag_model_performance",         # per-model latency / TTFB / tokens-per-sec (7d)
     "uag_skill_usage",               # skill loads from audit (aiGatewaySkills); empty when skills unused
     "uag_skill_users",               # skill loads per user
-    "uc_skills_inventory",           # registered UC skills (wf15 schema scan); empty when none
-    "gateway_guardrail_policies",    # UC SERVICE (guardrail) policies; empty when none attached
     "billing_gateway_cost_daily",    # gateway-attributed MODEL_SERVING $ (ai_gateway.endpoint_id); empty without attributed billing
     "legacy_endpoint_traffic",       # v1 endpoint_usage traffic the gateway did not log (30d); empty when no legacy traffic
     "billing_ai_user_daily",           # AI-product spend per user per day (Cost Overview)
@@ -197,6 +195,10 @@ OPTIONAL = [
     # Created lazily by the app on first user action. Don't assert existence.
     "workspace_registry",
     "agent_permissions_cache",
+    # wf15 inventories: created only once a scan has succeeded, so "absent" means
+    # "not discovered yet" and the app shows unknown (an empty table means none).
+    "uc_skills_inventory",
+    "gateway_guardrail_policies",
 ]
 
 # COMMAND ----------

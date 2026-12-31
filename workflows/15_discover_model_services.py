@@ -359,9 +359,9 @@ try:
     _write(skill_rows, SKILLS_SCHEMA, SKILLS_TABLE)
 except Exception as exc:
     skills_status = f"kept previous ({type(exc).__name__}: {str(exc)[:120]})"
+    # No placeholder: a missing table means "not discovered yet" (the app shows unknown);
+    # an empty one would claim there are no skills.
     print(f"  WARNING: skills inventory not refreshed — {skills_status}")
-    if not spark.catalog.tableExists(SKILLS_TABLE):
-        _write([], SKILLS_SCHEMA, SKILLS_TABLE)
 
 # COMMAND ----------
 
@@ -456,9 +456,8 @@ try:
     _write(policy_rows, POLICIES_SCHEMA, POLICIES_TABLE)
 except Exception as exc:
     policies_status = f"kept previous ({type(exc).__name__}: {str(exc)[:120]})"
+    # No placeholder: an empty table would read as "no guardrails anywhere".
     print(f"  WARNING: guardrail policies not refreshed — {policies_status}")
-    if not spark.catalog.tableExists(POLICIES_TABLE):
-        _write([], POLICIES_SCHEMA, POLICIES_TABLE)
 
 # COMMAND ----------
 
