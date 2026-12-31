@@ -2569,12 +2569,71 @@ gw_services_count = _mirror(
         create_time             TEXT,
         update_time             TEXT,
         updated_by              TEXT,
+        suspended               BOOLEAN,
         discovered_at           TIMESTAMP WITH TIME ZONE,
         last_synced             TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
-        PRIMARY KEY (full_name, service_type))""",
+        PRIMARY KEY (full_name, service_type));
+    ALTER TABLE gateway_services_inventory ADD COLUMN IF NOT EXISTS suspended BOOLEAN""",
     ["full_name", "service_type", "owner", "comment", "supported_api_types", "provider_type",
      "source_connection", "destinations", "rate_limit_count", "rate_limits", "inference_table",
-     "inference_table_enabled", "create_time", "update_time", "updated_by", "discovered_at"],
+     "inference_table_enabled", "create_time", "update_time", "updated_by", "suspended", "discovered_at"],
+)
+
+# Registered UC skills (every schema) and guardrail policies — workflow 15. Mirrored only
+# once wf15 has written them: _mirror creates the Lakebase table before reading Delta, and
+# an empty table would tell the app "no skills / no guardrails" instead of "unknown".
+_wf15_written = {t: spark.catalog.tableExists(f"{CATALOG}.{SCHEMA}.{t}")
+                 for t in ("uc_skills_inventory", "gateway_guardrail_policies")}
+for _t, _ok in _wf15_written.items():
+    if not _ok:
+        print(f"  ↺ {_t}: not discovered yet (wf15) — not mirrored, app shows unknown")
+
+# Usage is uag_skill_usage (wf11).
+uc_skills_count = 0 if not _wf15_written["uc_skills_inventory"] else _mirror(
+    f"{CATALOG}.{SCHEMA}.uc_skills_inventory", "uc_skills_inventory",
+    """CREATE TABLE IF NOT EXISTS uc_skills_inventory (
+        full_name      TEXT PRIMARY KEY,
+        catalog_name   TEXT,
+        schema_name    TEXT,
+        bundle_name    TEXT,
+        description    TEXT,
+        comment        TEXT,
+        owner          TEXT,
+        created_by     TEXT,
+        create_time    TEXT,
+        update_time    TEXT,
+        finalized      BOOLEAN,
+        delta_shared   BOOLEAN,
+        discovered_at  TIMESTAMP WITH TIME ZONE,
+        last_synced    TIMESTAMP WITH TIME ZONE DEFAULT NOW())""",
+    ["full_name", "catalog_name", "schema_name", "bundle_name", "description", "comment", "owner",
+     "created_by", "create_time", "update_time", "finalized", "delta_shared", "discovered_at"],
+)
+
+# Guardrail policies (UC SERVICE policies) and where they are attached — workflow 15.
+guardrail_policies_count = 0 if not _wf15_written["gateway_guardrail_policies"] else _mirror(
+    f"{CATALOG}.{SCHEMA}.gateway_guardrail_policies", "gateway_guardrail_policies",
+    """CREATE TABLE IF NOT EXISTS gateway_guardrail_policies (
+        policy_id           TEXT PRIMARY KEY,
+        policy_name         TEXT,
+        scope_type          TEXT,
+        scope_name          TEXT,
+        for_securable_type  TEXT,
+        mode                TEXT,
+        phases              TEXT,
+        rank                INT,
+        guardrail           TEXT,
+        to_principals       TEXT,
+        except_principals   TEXT,
+        managed_by          TEXT,
+        comment             TEXT,
+        created_by          TEXT,
+        updated_at          TEXT,
+        discovered_at       TIMESTAMP WITH TIME ZONE,
+        last_synced         TIMESTAMP WITH TIME ZONE DEFAULT NOW())""",
+    ["policy_id", "policy_name", "scope_type", "scope_name", "for_securable_type", "mode", "phases",
+     "rank", "guardrail", "to_principals", "except_principals", "managed_by", "comment", "created_by",
+     "updated_at", "discovered_at"],
 )
 
 # Lakebase databases registered in Unity Catalog, metastore-wide — workflow 03.
@@ -4174,6 +4233,8 @@ result = {
     "vs_indexes": vs_idx_count,
     "lakebase_instances": lb_inst_count,
     "lakebase_uc_catalogs": lb_uc_catalogs_count,
+    "uc_skills_inventory": uc_skills_count,
+    "gateway_guardrail_policies": guardrail_policies_count,
     "kb_billing_vs": vs_billing_count,
     "kb_billing_lakebase": lb_billing_count,
     "ua_daily_rows": ua_daily_count,

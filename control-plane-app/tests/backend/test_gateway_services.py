@@ -24,8 +24,8 @@ def test_merges_inventory_with_traffic_and_traffic_only_services():
                 inference_table="cat.sch.m1_payload", inference_table_enabled=True),
            _inv("system.ai.slack", "MCP_SERVICE")]
     use = [_use("cat.sch.m1"), _use("cat.sch.unlisted", req=50, err=0, thr=0)]
-    # inventory, the daily_synced() probe, then the daily traffic
-    with patch("backend.database.execute_query", side_effect=[inv, [{"x": 1}], use]):
+    # inventory, guardrail policies, the daily_synced() probe, then the daily traffic
+    with patch("backend.database.execute_query", side_effect=[inv, [], [{"x": 1}], use]):
         out = g.get_gateway_services(allowed_workspace_ids=None)
 
     by = {s["full_name"]: s for s in out["services"]}
@@ -44,11 +44,52 @@ def test_merges_inventory_with_traffic_and_traffic_only_services():
 
 def test_scoped_caller_gets_inventory_but_no_traffic():
     from backend.services import gateway_service as g
-    with patch("backend.database.execute_query", side_effect=[[_inv("cat.sch.m1")]]) as q:
+    with patch("backend.database.execute_query", side_effect=[[_inv("cat.sch.m1")], []]) as q:
         out = g.get_gateway_services(allowed_workspace_ids=["ws1"])
-    assert q.call_count == 1                                       # usage table never read
+    sqls = [c.args[0] for c in q.call_args_list]
+    assert not any("uag_service" in s for s in sqls)               # usage table never read
     assert out["traffic_visible"] is False
     assert out["services"][0]["request_count"] is None
+
+
+def _pol(pid, scope_type, scope_name, target="MCP_SERVICE", mode="ENFORCE"):
+    return {"policy_id": pid, "policy_name": pid, "scope_type": scope_type, "scope_name": scope_name,
+            "for_securable_type": target, "mode": mode, "phases": "PRE_CALL", "rank": 1,
+            "guardrail": "custom: c.s.fn", "managed_by": "CUSTOMER", "comment": "", "updated_at": None}
+
+
+def test_suspended_and_guardrail_coverage():
+    from backend.services import gateway_service as g
+    inv = [_inv("cat.sch.mcp1", "MCP_SERVICE", suspended=True),
+           _inv("cat.other.mcp2", "MCP_SERVICE"),
+           _inv("cat.sch.m1", "MODEL_SERVICE")]
+    pols = [_pol("schema-mcp", "SCHEMA", "cat.sch"),                  # cat.sch.mcp1 only (type filter)
+            _pol("svc", "MCP_SERVICE", "cat.other.mcp2"),             # one service
+            _pol("ms-any", "METASTORE", "", target=""),               # everything
+            _pol("catalog-prefix", "CATALOG", "ca")]                  # "ca" must not match "cat."
+    with patch("backend.database.execute_query", side_effect=[inv, pols, [{"x": 1}], []]):
+        out = g.get_gateway_services(allowed_workspace_ids=None)
+    by = {s["full_name"]: {p["policy_id"] for p in s["guardrail_policies"]} for s in out["services"]}
+    assert by == {"cat.sch.mcp1": {"schema-mcp", "ms-any"}, "cat.other.mcp2": {"svc", "ms-any"},
+                  "cat.sch.m1": {"ms-any"}}
+    assert out["totals"]["suspended"] == 1 and out["totals"]["with_guardrail_policy"] == 3
+    counts = {p["policy_id"]: p["services"] for p in out["guardrail_policies"]}
+    assert counts == {"schema-mcp": 1, "svc": 1, "ms-any": 3, "catalog-prefix": 0}
+
+
+def test_unreadable_policies_mean_unknown_not_uncovered():
+    from backend.services import gateway_service as g
+
+    def q(sql, *a, **k):
+        if "gateway_guardrail_policies" in sql:
+            raise Exception("relation does not exist")
+        if "gateway_services_inventory" in sql:
+            return [_inv("cat.sch.m1")]
+        return []
+    with patch("backend.database.execute_query", side_effect=q):
+        out = g.get_gateway_services(allowed_workspace_ids=None)
+    assert out["guardrail_policies"] is None and out["totals"]["with_guardrail_policy"] is None
+    assert out["services"][0]["guardrail_policies"] is None and out["services"][0]["suspended"] is False
 
 
 def test_missing_tables_degrade_to_empty():
@@ -102,7 +143,8 @@ def test_services_route_passes_caller_scope(app_client):
         r = app_client.get("/api/v1/gateway/services")
     assert r.status_code == 200
     assert r.json()["traffic_visible"] is False
-    assert q.call_count == 1  # inventory only — account-wide usage never read
+    # inventory + guardrail policies only — account-wide usage never read
+    assert not any("uag_service" in c.args[0] for c in q.call_args_list)
 
 
 class TestSystemSqlChunking:

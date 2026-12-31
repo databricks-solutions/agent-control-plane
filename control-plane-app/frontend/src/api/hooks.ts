@@ -852,6 +852,9 @@ export interface GatewayService {
   inference_table: string
   inference_table_enabled: boolean | null
   update_time: string | null
+  suspended?: boolean
+  /** Guardrail (UC SERVICE) policies covering this service; null = coverage unknown. */
+  guardrail_policies?: Array<{ policy_id: string; policy_name: string | null; mode: string | null; scope_type: string }> | null
   in_inventory: boolean
   request_count: number | null
   error_count: number | null
@@ -876,8 +879,28 @@ export interface GatewayServicesResponse {
     with_inference_table?: number
     with_traffic?: number
     throttled?: number
+    suspended?: number
+    with_guardrail_policy?: number | null
   }
   services: GatewayService[]
+  /** null = the policies table isn't synced or couldn't be read. */
+  guardrail_policies?: GuardrailPolicy[] | null
+}
+
+export interface GuardrailPolicy {
+  policy_id: string
+  policy_name: string | null
+  scope_type: string | null
+  scope_name: string | null
+  for_securable_type: string | null
+  mode: string | null
+  phases: string | null
+  rank: number | null
+  guardrail: string | null
+  managed_by: string | null
+  comment: string | null
+  updated_at: string | null
+  services: number
 }
 
 /** Unity Gateway services hub (all UC service kinds + config + traffic). */
@@ -1234,13 +1257,20 @@ export function useCodingDepth(range: RangeParams, harness?: string) {
   })
 }
 
-export interface SkillUsageRow { skill_name: string; loads: number; bundle_fetches: number; users: number; last_used: string | null }
+export interface SkillUsageRow {
+  skill_name: string; loads: number; bundle_fetches: number; users: number; last_used: string | null
+  bundle_name?: string; description?: string; owner?: string; create_time?: string | null
+  finalized?: boolean | null; delta_shared?: boolean
+  /** true = registered in UC; false = loaded but not visible to discovery; null = inventory not synced */
+  registered?: boolean | null
+}
 export interface SkillUserRow { user_name: string; skills: number; loads: number; last_used: string | null }
 
 export function useGatewaySkills() {
   return useQuery({
     queryKey: ['gateway', 'skills'],
-    queryFn: async () => (await apiClient.get('/gateway/skills')).data as { restricted: boolean; skills: SkillUsageRow[]; users: SkillUserRow[] },
+    queryFn: async () => (await apiClient.get('/gateway/skills')).data as { restricted: boolean; inventory_available?: boolean; registered?: number | null;
+                                                                     unused?: number | null; skills: SkillUsageRow[]; users: SkillUserRow[] },
     staleTime: GW_STALE,
   })
 }

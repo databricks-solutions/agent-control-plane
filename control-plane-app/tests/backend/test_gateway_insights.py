@@ -653,3 +653,38 @@ def test_usage_fields_clamp_to_retention_and_coding_reasoning_effort():
         out = g.get_coding_sessions(allowed_workspace_ids=None)
     assert out["reasoning_effort"] == [{"key": "high", "request_count": 30, "share": 75.0},
                                        {"key": "low", "request_count": 10, "share": 25.0}]
+
+
+class TestSkillsInventory:
+    def test_merges_registered_with_usage(self):
+        from backend.services import gateway_insights_service as g
+        rec = _Recorder({
+            "FROM uag_skill_usage": [{"skill_name": "c.s.used", "loads": 9, "bundle_fetches": 2, "users": 3,
+                                      "last_used": "2026-12-30"},
+                                     {"skill_name": "hidden.s.other", "loads": 4, "bundle_fetches": 0, "users": 1,
+                                      "last_used": "2026-12-29"}],
+            "FROM uc_skills_inventory": [{"full_name": "c.s.used", "bundle_name": "used", "description": "d",
+                                          "owner": "o", "create_time": None, "finalized": True, "delta_shared": True},
+                                         {"full_name": "c.s.idle", "bundle_name": "idle", "description": "",
+                                          "owner": "o", "create_time": None, "finalized": True, "delta_shared": False}]})
+        with patch(f"{SVC}.execute_query", rec):
+            out = g.get_skills(allowed_workspace_ids=None)
+        by = {s["skill_name"]: s for s in out["skills"]}
+        assert by["c.s.used"]["registered"] is True and by["c.s.used"]["delta_shared"] is True
+        assert by["hidden.s.other"]["registered"] is False      # loaded, not visible in UC
+        assert by["c.s.idle"]["loads"] == 0 and by["c.s.idle"]["registered"] is True
+        assert out["inventory_available"] is True and out["registered"] == 2 and out["unused"] == 1
+
+    def test_missing_inventory_is_unknown(self):
+        from backend.services import gateway_insights_service as g
+
+        def q(sql, params=None):
+            if "uc_skills_inventory" in sql:
+                raise Exception("relation does not exist")
+            if "FROM uag_skill_usage" in sql:
+                return [{"skill_name": "c.s.used", "loads": 1, "bundle_fetches": 0, "users": 1, "last_used": None}]
+            return []
+        with patch(f"{SVC}.execute_query", q):
+            out = g.get_skills(allowed_workspace_ids=None)
+        assert out["inventory_available"] is False and out["unused"] is None
+        assert out["skills"][0]["registered"] is None

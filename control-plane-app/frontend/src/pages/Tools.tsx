@@ -450,12 +450,20 @@ export default function ToolsPage() {
   )
 }
 
+const SKILL_STATUS_LABEL: Record<string, string> = {
+  used: 'Used · registered', not_listed: 'Used · not listed', unused: 'Registered · unused',
+}
+/** Used = loaded in the last 30 days; not listed = loaded but outside what discovery can see. */
+const skillStatus = (r: SkillUsageRow) =>
+  (r.registered === false ? 'not_listed' : Number(r.loads || 0) > 0 ? 'used' : 'unused')
+
 /* Skills (Unity Gateway): loads / bundle fetches / adopting users from the audit log
  * (service aiGatewaySkills). Skills are UC securables used by coding agents. */
 function SkillsSection({ query }: { query: string }) {
   const { data, isLoading } = useGatewaySkills()
   // The page's search box filters skills too (shared with the MCP / function tabs).
-  const skills = useMemo(() => (data?.skills ?? []).filter((s) => !query || s.skill_name.toLowerCase().includes(query)),
+  const skills = useMemo(() => (data?.skills ?? []).filter((s) => !query
+    || `${s.skill_name} ${s.bundle_name || ''} ${s.description || ''} ${s.owner || ''}`.toLowerCase().includes(query)),
     [data, query])
   if (isLoading) return <div className="py-12 text-center text-gray-400 dark:text-gray-500">Loading…</div>
   if (data?.restricted) {
@@ -466,14 +474,18 @@ function SkillsSection({ query }: { query: string }) {
   const all = data?.skills ?? []
   if (all.length === 0) {
     return <Card><CardContent className="py-12 text-center text-gray-400 dark:text-gray-500">
-      No skill loads in the last 30 days. Skills are Unity Catalog securables that coding agents load through Unity Gateway.
+      No skills registered or loaded in the last 30 days. Skills are Unity Catalog securables that coding agents load through Unity Gateway.
     </CardContent></Card>
   }
   const users = data?.users ?? []
+  const inv = data?.inventory_available === true
+  const used = all.filter((s) => Number(s.loads || 0) > 0).length
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
-        <KpiCard title="Skills Used (30d)" value={all.length} format="number" />
+      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+        <KpiCard title="Registered Skills" value={inv ? (data?.registered ?? 0) : '—'} format={inv ? 'number' : undefined} />
+        <KpiCard title="Used (30d)" value={used} format="number" />
+        <KpiCard title="Unused (30d)" value={inv ? (data?.unused ?? 0) : '—'} format={inv ? 'number' : undefined} />
         <KpiCard title="Loads" value={all.reduce((t, s) => t + Number(s.loads || 0), 0)} format="number" />
         <KpiCard title="Bundle Fetches" value={all.reduce((t, s) => t + Number(s.bundle_fetches || 0), 0)} format="number" />
         <KpiCard title="Adopting Users" value={users.length} format="number" />
@@ -481,15 +493,28 @@ function SkillsSection({ query }: { query: string }) {
       <div>
         <Card>
           <CardHeader>
-            <CardTitle className="text-base">Skills by Adoption</CardTitle>
-            <p className="text-[11px] text-gray-400 dark:text-gray-500">From the audit log (service <code>aiGatewaySkills</code>), last 30 days.</p>
+            <CardTitle className="text-base">Skills</CardTitle>
+            <p className="text-[11px] text-gray-400 dark:text-gray-500">
+              Registered skills from Unity Catalog{inv ? '' : ' (not synced yet)'}, with loads from the audit log
+              (service <code>aiGatewaySkills</code>) over the last 30 days. “Not listed” skills are loaded but sit in a
+              schema the discovery identity can't see.
+            </p>
           </CardHeader>
           <CardContent>
             <SortablePagedTable rows={skills} defaultSort="loads" rowKey={(r) => r.skill_name}
               empty={query ? 'No skills match the search.' : 'No skills.'}
+              filter={inv ? { value: skillStatus, labels: SKILL_STATUS_LABEL } : undefined}
               columns={[
                 { key: 'skill_name', label: 'Skill', className: 'font-mono text-xs truncate max-w-[340px]',
-                  render: (r) => <span title={r.skill_name}>{r.skill_name}</span> },
+                  render: (r) => <span title={r.description ? `${r.skill_name}\n${r.description}` : r.skill_name}>{r.skill_name}</span> },
+                ...(inv ? [{ key: 'status', label: 'Status', sortValue: skillStatus, className: 'whitespace-nowrap',
+                  render: (r: SkillUsageRow) => (
+                    <span className="inline-flex items-center gap-1">
+                      <Badge variant={skillStatus(r) === 'unused' ? 'warning' : 'default'} className="text-[10px]">{SKILL_STATUS_LABEL[skillStatus(r)]}</Badge>
+                      {r.delta_shared && <Badge variant="info" className="text-[10px]">shared</Badge>}
+                    </span>) }] : []),
+                { key: 'owner', label: 'Owner', className: 'text-xs text-gray-500 dark:text-gray-400 truncate max-w-[200px]',
+                  render: (r) => r.owner || '—' },
                 { key: 'loads', label: 'Loads', align: 'right', sortValue: (r) => Number(r.loads || 0) },
                 { key: 'bundle_fetches', label: 'Bundle Fetches', align: 'right', sortValue: (r) => Number(r.bundle_fetches || 0) },
                 { key: 'users', label: 'Users', align: 'right', sortValue: (r) => Number(r.users || 0) },

@@ -195,6 +195,10 @@ OPTIONAL = [
     # Created lazily by the app on first user action. Don't assert existence.
     "workspace_registry",
     "agent_permissions_cache",
+    # wf15 inventories: created only once a scan has succeeded, so "absent" means
+    # "not discovered yet" and the app shows unknown (an empty table means none).
+    "uc_skills_inventory",
+    "gateway_guardrail_policies",
 ]
 
 # COMMAND ----------

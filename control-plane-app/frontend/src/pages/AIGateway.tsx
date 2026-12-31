@@ -15,6 +15,7 @@ import {
   type BudgetWritePayload,
   useGatewayServices,
   type GatewayService,
+  type GuardrailPolicy,
   type GrantKind,
   useRefreshGateway,
   useCurrentUser,
@@ -793,6 +794,13 @@ function ServiceDetail({ s }: { s: GatewayService }) {
           <span className="text-gray-400">Inference table:</span>{' '}
           {s.inference_table ? <span className="font-mono">{s.inference_table}{s.inference_table_enabled === false ? ' (disabled)' : ''}</span> : 'not configured'}
         </div>
+        {s.suspended && <div className="text-red-600 dark:text-red-400">Suspended: Unity Gateway rejects requests to this service until it's resumed.</div>}
+        <div>
+          <span className="text-gray-400">Guardrail policies:</span>{' '}
+          {s.guardrail_policies == null ? 'unknown (not synced yet)'
+            : s.guardrail_policies.length === 0 ? 'none'
+            : s.guardrail_policies.map((p) => `${p.policy_name || p.policy_id} (${(p.scope_type || '').toLowerCase()}${p.mode ? `, ${p.mode.toLowerCase()}` : ''})`).join(', ')}
+        </div>
         {!s.in_inventory && <div className="text-amber-600 dark:text-amber-400">Seen in traffic only — the discovery identity can't list this service, so its config isn't visible.</div>}
       </div>
       <div className="space-y-1.5">
@@ -821,31 +829,38 @@ function ServicesSection({ range }: { range: GwRange }) {
   const [pageSize, setPageSize] = useState(15)
   const [q, setQ] = useState('')
   const [type, setType] = useState<string>('all')
+  const [status, setStatus] = useState<'all' | 'suspended' | 'unguarded'>('all')
   const { sort, toggle } = useSort<string>('request_count', 'desc')
+  const coverageKnown = data?.guardrail_policies != null
 
   const filtered = useMemo(() => {
     const n = q.trim().toLowerCase()
     return services.filter((s) =>
       (type === 'all' || s.service_type === type) &&
+      (status === 'all' || (status === 'suspended' ? !!s.suspended : (s.guardrail_policies ?? null)?.length === 0)) &&
       (!n || s.full_name.toLowerCase().includes(n) || (s.owner || '').toLowerCase().includes(n)))
-  }, [services, q, type])
+  }, [services, q, type, status])
   const sorted = useMemo(() => sortRows(filtered, sort, (s: GatewayService, k) => {
     if (k === 'full_name' || k === 'owner' || k === 'service_type') return String((s as any)[k] || '').toLowerCase()
     if (k === 'rate_limits') return s.rate_limits.length
+    if (k === 'guardrails') return s.guardrail_policies == null ? -1 : s.guardrail_policies.length
     return Number((s as any)[k] ?? -1)
   }), [filtered, sort])
+  const unguarded = coverageKnown ? (totals.services ?? 0) - (totals.with_guardrail_policy ?? 0) : null
   const paged = sorted.slice(page * pageSize, (page + 1) * pageSize)
   const byType = totals.by_type || {}
 
   return (
     <div className="space-y-6">
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         <KpiCard title="Services" value={totals.services ?? 0} format="number" />
         <KpiCard title="Model / MCP" value={`${byType.MODEL_SERVICE ?? 0} / ${byType.MCP_SERVICE ?? 0}`} />
         <KpiCard title="Provider / Agent" value={`${byType.MODEL_PROVIDER_SERVICE ?? 0} / ${byType.AGENT_SERVICE ?? 0}`} />
         <KpiCard title="With Traffic" value={trafficVisible ? (totals.with_traffic ?? 0) : '—'} format={trafficVisible ? 'number' : undefined} />
         <KpiCard title="Rate-Limited" value={totals.with_rate_limits ?? 0} format="number" />
         <KpiCard title="Throttled Services" value={trafficVisible ? (totals.throttled ?? 0) : '—'} format={trafficVisible ? 'number' : undefined} />
+        <KpiCard title="Suspended" value={totals.suspended ?? 0} format="number" />
+        <KpiCard title="Covered by a Guardrail Policy" value={coverageKnown ? (totals.with_guardrail_policy ?? 0) : '—'} format={coverageKnown ? 'number' : undefined} />
       </div>
       <Card>
         <CardHeader>
@@ -886,6 +901,16 @@ function ServicesSection({ range }: { range: GwRange }) {
                     </button>
                   ))}
                 </div>
+                <div className="flex gap-1 ml-auto">
+                  {([['all', 'Any status', null], ['suspended', 'Suspended', totals.suspended ?? 0],
+                     ...(coverageKnown ? [['unguarded', 'No guardrail policy', unguarded]] : [])] as Array<[typeof status, string, number | null]>)
+                    .map(([k, label, n]) => (
+                      <button key={k} onClick={() => { setStatus(k); setPage(0) }}
+                        className={`px-2.5 py-1 rounded-md text-xs font-medium ${status === k ? 'bg-gray-900 text-white dark:bg-gray-100 dark:text-gray-900' : 'text-gray-500 hover:bg-gray-100 dark:text-gray-400 dark:hover:bg-gray-800'}`}>
+                        {label}{n != null ? ` ${n}` : ''}
+                      </button>
+                    ))}
+                </div>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-sm">
@@ -900,6 +925,7 @@ function ServicesSection({ range }: { range: GwRange }) {
                       <SortableHeader label="429s" sortKey="throttled_count" current={sort} onToggle={toggle} align="right" />
                       <SortableHeader label="p95" sortKey="p95_latency_ms" current={sort} onToggle={toggle} align="right" />
                       <SortableHeader label="Limits" sortKey="rate_limits" current={sort} onToggle={toggle} align="right" />
+                      <SortableHeader label="Guardrails" sortKey="guardrails" current={sort} onToggle={toggle} align="right" />
                     </tr>
                   </thead>
                   <tbody>
@@ -914,6 +940,7 @@ function ServicesSection({ range }: { range: GwRange }) {
                               <span className="inline-flex items-center gap-1">
                                 {open ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}
                                 {s.full_name}
+                                {s.suspended && <Badge variant="error" className="text-[10px] font-sans">Suspended</Badge>}
                               </span>
                             </td>
                             <td className="py-2 px-2"><Badge variant="default" className="text-[10px]">{SERVICE_TYPE_LABEL[s.service_type || ''] || s.service_type || '—'}</Badge></td>
@@ -924,10 +951,11 @@ function ServicesSection({ range }: { range: GwRange }) {
                             <td className={`py-2 px-2 text-right tabular-nums ${(s.throttled_count ?? 0) > 0 ? 'text-amber-600 dark:text-amber-400' : ''}`}>{num(s.throttled_count)}</td>
                             <td className="py-2 px-2 text-right tabular-nums">{num(s.p95_latency_ms, (x) => `${x.toLocaleString()} ms`)}</td>
                             <td className="py-2 px-2 text-right tabular-nums">{s.rate_limits.length || '—'}</td>
+                            <td className="py-2 px-2 text-right tabular-nums">{s.guardrail_policies == null ? '—' : (s.guardrail_policies.length || '—')}</td>
                           </tr>
                           {open && (
                             <tr className="bg-gray-50/60 dark:bg-gray-800/30">
-                              <td colSpan={9}><ServiceDetail s={s} /></td>
+                              <td colSpan={10}><ServiceDetail s={s} /></td>
                             </tr>
                           )}
                         </Fragment>
@@ -941,7 +969,46 @@ function ServicesSection({ range }: { range: GwRange }) {
           )}
         </CardContent>
       </Card>
+      <GuardrailPoliciesCard policies={data?.guardrail_policies} />
     </div>
+  )
+}
+
+/** UC SERVICE (guardrail) policies and how many services each covers. */
+function GuardrailPoliciesCard({ policies }: { policies: GuardrailPolicy[] | null | undefined }) {
+  const scope = (p: GuardrailPolicy) => (p.scope_type === 'METASTORE' ? 'metastore' : `${(p.scope_type || '').toLowerCase()} ${p.scope_name || ''}`)
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base flex items-center gap-2">
+          <ShieldAlert className="w-4 h-4 text-db-red" />
+          Guardrail Policies
+        </CardTitle>
+        <p className="text-xs text-gray-500 dark:text-gray-400">
+          Unity Catalog service policies (guardrails) and where they're attached. A policy on a metastore, catalog or
+          schema covers every service of its type inside it.
+        </p>
+      </CardHeader>
+      <CardContent>
+        {policies == null ? (
+          <div className="py-8 text-center text-gray-400 dark:text-gray-500">Guardrail policies aren't synced yet. They fill in after the next discovery run.</div>
+        ) : (
+          <SortablePagedTable rows={policies} rowKey={(p) => p.policy_id} defaultSort="services"
+            search={(p) => `${p.policy_name} ${p.scope_name} ${p.guardrail}`} searchPlaceholder="Search policies, scopes or guardrails…"
+            empty="No guardrail policies are attached anywhere in this metastore."
+            columns={[
+              { key: 'policy_name', label: 'Policy', render: (p) => <span className="font-mono text-xs">{p.policy_name || p.policy_id}</span> },
+              { key: 'scope', label: 'Attached to', sortValue: scope, render: (p) => <span className="text-xs">{scope(p)}</span> },
+              { key: 'for_securable_type', label: 'Applies to', render: (p) => SERVICE_TYPE_LABEL[p.for_securable_type || ''] || p.for_securable_type || 'any service' },
+              { key: 'guardrail', label: 'Guardrail', render: (p) => <span className="font-mono text-xs">{p.guardrail || '—'}</span> },
+              { key: 'phases', label: 'Phases', className: 'whitespace-nowrap text-xs',
+                render: (p) => (p.phases ? p.phases.split(',').map((x) => x.trim().replace(/_/g, '-').toLowerCase()).join(' · ') : '—') },
+              { key: 'mode', label: 'Mode', render: (p) => (p.mode ? <Badge variant={p.mode === 'ENFORCE' ? 'warning' : 'default'} className="text-[10px]">{p.mode.toLowerCase()}</Badge> : '—') },
+              { key: 'services', label: 'Services covered', align: 'right' },
+            ]} />
+        )}
+      </CardContent>
+    </Card>
   )
 }
 
